@@ -672,6 +672,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       firecrawlClient,
       cacheStore,
       dnsLookup: okDnsLookup,
+      fetchFn: async () => ({ ok: false, status: 504, headers: new Headers() }),
       options: { dryRun: false, maxDomains: 2, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -709,6 +710,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       firecrawlClient,
       cacheStore,
       dnsLookup: okDnsLookup,
+      fetchFn: async () => ({ ok: false, status: 504, headers: new Headers() }),
       options: { dryRun: false, maxDomains: 1, now: plus8Days },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -1243,6 +1245,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         adapter: createMemoryAdapter({ organizers, venues }),
         firecrawlClient,
         dnsLookup,
+        rawFetchFn: async () => ({ ok: false, status: 504, headers: new Headers() }),
         cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-unset.json')),
         logger: {
           log: msg => unsetLogs.push(msg),
@@ -1287,6 +1290,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-enabled.json')),
       dnsLookup,
+      fetchFn: async () => ({ ok: false, status: 504, headers: new Headers() }),
       options: { dryRun: false, maxDomains: 3, now },
       logger: {
         log: msg => enabledLogs.push(msg),
@@ -1553,5 +1557,239 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(await quotaCache.read('drip_checkpoint|https://club1-cb.org.au/'), null);
     assert.equal(await quotaCache.read('drip_checkpoint|https://club2-cb.org.au/'), null);
     assert.equal(await quotaCache.read('drip_checkpoint|https://club3-cb.org.au/'), null);
+  });
+
+  it('Seam 17 (Issue #72): probes Firecrawl /health at startup and aborts cleanly without scanning or checkpointing when unreachable or unhealthy', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-health-abort-'));
+
+    // 1. Unreachable /health (rejects)
+    let unreachableScanCalls = 0;
+    let unreachableMapCalls = 0;
+    let unreachableScrapeCalls = 0;
+    const unreachableWarnings = [];
+    const unreachableCache = createFileCacheStore(path.join(tmpDir, 'unreachable-cache.json'));
+
+    const unreachableSummary = await runOrganizerWebsiteSync({
+      adapter: {
+        async scanOrganizers() { unreachableScanCalls += 1; return []; },
+        async scanVenues() { unreachableScanCalls += 1; return []; },
+        async scanActivities() { unreachableScanCalls += 1; return []; }
+      },
+      firecrawlClient: {
+        async health() {
+          throw new Error('connect ECONNREFUSED 127.0.0.1:3002');
+        },
+        async map() { unreachableMapCalls += 1; return { links: [] }; },
+        async scrape() { unreachableScrapeCalls += 1; return {}; },
+        async flushCache() {}
+      },
+      cacheStore: unreachableCache,
+      options: { dryRun: false, maxDomains: 5 },
+      logger: { log() {}, warn: msg => unreachableWarnings.push(msg), error() {} }
+    });
+
+    assert.equal(unreachableSummary.firecrawlAvailable, false);
+    assert.equal(unreachableSummary.skippedReason, 'firecrawl_unavailable');
+    assert.equal(unreachableScanCalls, 0);
+    assert.equal(unreachableMapCalls, 0);
+    assert.equal(unreachableScrapeCalls, 0);
+    assert.ok(unreachableWarnings.some(w => /health|unavailable/i.test(w)));
+
+    // 2. Unhealthy /health payload ({ status: 'error' } and { ok: false })
+    for (const badPayload of [{ status: 'error' }, { ok: false }]) {
+      let badScanCalls = 0;
+      const badWarnings = [];
+      const badSummary = await runOrganizerWebsiteSync({
+        adapter: {
+          async scanOrganizers() { badScanCalls += 1; return []; },
+          async scanVenues() { badScanCalls += 1; return []; },
+          async scanActivities() { badScanCalls += 1; return []; }
+        },
+        firecrawlClient: {
+          async health() { return badPayload; },
+          async map() { throw new Error('map should not be called'); },
+          async scrape() { throw new Error('scrape should not be called'); },
+          async flushCache() {}
+        },
+        cacheStore: unreachableCache,
+        options: { dryRun: false, maxDomains: 5 },
+        logger: { log() {}, warn: msg => badWarnings.push(msg), error() {} }
+      });
+
+      assert.equal(badSummary.firecrawlAvailable, false);
+      assert.equal(badSummary.skippedReason, 'firecrawl_unhealthy');
+      assert.equal(badScanCalls, 0);
+      assert.ok(badWarnings.some(w => /unhealthy|health/i.test(w)));
+    }
+
+    // 3. Healthy /health ({ status: 'ok' }) proceeds normally
+    let healthChecks = 0;
+    const healthySummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({
+        organizers: [{ id: 'org_h1', name: 'Healthy Org', website: 'https://healthy.org.au/' }]
+      }),
+      firecrawlClient: {
+        async health() {
+          healthChecks += 1;
+          return { status: 'ok' };
+        },
+        async map(url) { return { url, links: [url], fromCache: false }; },
+        async scrape(url) { return { url, html: '<html><body>Brochure</body></html>', markdown: '# Brochure', links: [] }; },
+        async flushCache() {}
+      },
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'healthy-cache.json')),
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1 },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(healthChecks, 1);
+    assert.equal(healthySummary.firecrawlAvailable, true);
+    assert.equal(healthySummary.processedDomains, 1);
+  });
+
+  it('Seam 18 (Issue #72): falls back to raw HTTP fetch on RENDER_FAILED or timeout for HTML pages and runs JSON-LD and Gemini Flash extraction', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-raw-fallback-'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+    const organizers = [
+      { id: 'org_jsonld', name: 'JSON-LD Club', website: 'https://jsonld-fallback.org.au/' },
+      { id: 'org_llm', name: 'LLM Club', website: 'https://llm-fallback.org.au/' }
+    ];
+
+    const firecrawlClient = {
+      async health() { return { status: 'ok' }; },
+      async map(url) { return { url, links: [url], fromCache: false }; },
+      async scrape(url) {
+        if (url.includes('jsonld-fallback.org.au')) {
+          throw new Error('Firecrawl /v2/scrape failed: RENDER_FAILED: chrome-error://chromewebdata/');
+        }
+        const err = new Error('the page did not finish loading in time');
+        err.code = 'RENDER_FAILED';
+        throw err;
+      },
+      async flushCache() {}
+    };
+
+    const rawFetchCalls = [];
+    const fetchFn = async (url) => {
+      rawFetchCalls.push(url);
+      if (url.includes('jsonld-fallback.org.au')) {
+        return {
+          ok: true,
+          status: 200,
+          url,
+          headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+          async text() {
+            return `<html><head><script type="application/ld+json">${JSON.stringify({
+              '@type': 'SportsEvent',
+              name: 'Sunday Morning Run',
+              startDate: '2027-02-07T08:00:00+08:00',
+              location: { '@type': 'Place', name: 'Kings Park', geo: { latitude: -31.9615, longitude: 115.8435 } }
+            })}</script></head><body><p>Run</p></body></html>`;
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        async text() {
+          return `<html><body>
+            <style>.x{color:red}</style>
+            <script>console.log('noise')</script>
+            <noscript>Enable JS</noscript>
+            <svg><circle r="5"/><text>Icon</text></svg>
+            <p>Join <a href="/events/badminton">Social Badminton</a> every Tuesday at 7pm.</p>
+          </body></html>`;
+        }
+      };
+    };
+
+    const seenMarkdown = [];
+    const adapter = createMemoryAdapter({ organizers, venues });
+    const summary = await runOrganizerWebsiteSync({
+      adapter,
+      firecrawlClient,
+      geminiClient: {
+        async extractActivitiesFromMarkdown({ markdown }) {
+          seenMarkdown.push(markdown);
+          return {
+            activities: [{
+              title: 'Social Badminton',
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '19:00',
+              venue_name: 'Kings Park',
+              is_noise: false,
+              confidence: 'high'
+            }]
+          };
+        }
+      },
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'cache.json')),
+      dnsLookup: okDnsLookup,
+      fetchFn,
+      options: { dryRun: false, maxDomains: 2, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(rawFetchCalls.length, 2);
+    assert.equal(summary.rawHttpFallbackCalls, 2);
+    assert.equal(summary.rawHttpFallbackSuccesses, 2);
+    assert.equal(summary.failedDomains, 0);
+    assert.equal(summary.upsertedCount, 2);
+    assert.equal(seenMarkdown.length, 1);
+    assert.doesNotMatch(seenMarkdown[0], /console\.log|Enable JS|Icon|\.x\{/);
+    assert.match(seenMarkdown[0], /\[Social Badminton\]\(https:\/\/llm-fallback\.org\.au\/events\/badminton\)/);
+  });
+
+  it('Seam 19 (Issue #72): never invokes raw HTTP fallback for .pdf URLs or hard DNS / connection-refused failures', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-no-fallback-'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_refused', name: 'Refused Club', website: 'https://refused-fallback.org.au/' },
+      { id: 'org_dns_err', name: 'DNS Err Club', website: 'https://dns-err-fallback.org.au/' }
+    ];
+    const pdfSeeds = [
+      { organizerId: 'org_pdf', organizerName: 'Council PDF', url: 'https://council.wa.gov.au/timetable.pdf', venueName: 'Kings Park' }
+    ];
+
+    const firecrawlClient = {
+      async health() { return { status: 'ok' }; },
+      async map(url) { return { url, links: [url], fromCache: false }; },
+      async scrape(url) {
+        if (url.endsWith('.pdf')) {
+          throw new Error('Firecrawl /v2/scrape failed: RENDER_FAILED: timeout');
+        }
+        if (url.includes('refused-fallback.org.au')) {
+          throw new Error('Firecrawl /v2/scrape HTTP 502: {"success":false,"code":"RENDER_FAILED","error":"net::ERR_CONNECTION_REFUSED"}');
+        }
+        throw new Error('Firecrawl /v2/scrape HTTP 502: {"success":false,"code":"RENDER_FAILED","error":"net::ERR_NAME_NOT_RESOLVED"}');
+      },
+      async flushCache() {}
+    };
+
+    const rawFetchCalls = [];
+    const summary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers }),
+      firecrawlClient,
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'cache.json')),
+      dnsLookup: okDnsLookup,
+      fetchFn: async (url) => {
+        rawFetchCalls.push(url);
+        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'text/html' }), async text() { return '<html/>'; } };
+      },
+      options: { dryRun: false, maxDomains: 3, pdfTimetableSeeds: pdfSeeds, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(rawFetchCalls.length, 0);
+    assert.equal(summary.rawHttpFallbackCalls, 0);
+    assert.equal(summary.rawHttpFallbackSuccesses, 0);
+    assert.equal(summary.failedDomains, 3);
   });
 });

@@ -162,8 +162,12 @@ test('createFirecrawlClient surfaces HTTP and API errors cleanly', async () => {
     })
   });
 
-  await assert.rejects(
-    () => errorClient.scrape('https://slow.example.com'),
-    /RENDER_FAILED|did not finish loading in time/
-  );
+  try {
+    await errorClient.scrape('https://slow.example.com');
+    assert.fail('Expected scrape to reject');
+  } catch (err) {
+    assert.equal(err.code, 'RENDER_FAILED');
+    assert.match(err.message, /RENDER_FAILED/);
+    assert.match(err.message, /did not finish loading in time/);
+  }
 });

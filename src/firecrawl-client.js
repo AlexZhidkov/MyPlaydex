@@ -139,7 +139,15 @@ export function createFirecrawlClient({
 
     const parsed = await response.json();
     if (parsed && parsed.success === false) {
-      throw new Error(`Firecrawl ${endpoint} failed: ${parsed.error || parsed.code || 'unknown error'}`);
+      const codePrefix = parsed.code && (!parsed.error || !String(parsed.error).includes(parsed.code))
+        ? `${parsed.code}: `
+        : '';
+      const detail = parsed.error || parsed.code || 'unknown error';
+      const err = new Error(`Firecrawl ${endpoint} failed: ${codePrefix}${detail}`);
+      if (parsed.code) {
+        err.code = parsed.code;
+      }
+      throw err;
     }
     return parsed;
   }

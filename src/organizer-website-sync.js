@@ -57,6 +57,12 @@ import {
   scorePdfCandidateUrl
 } from './pdf-timetable-seeds.js';
 import {
+  fetchRawHtmlFallback,
+  isHardDeadDomainError,
+  isLocalSidecarUnavailableError,
+  isRawHttpFallbackEligibleError
+} from './raw-html-fallback.js';
+import {
   normalizeSport,
   parseSchedule,
   sanitizeActivity
@@ -323,12 +329,6 @@ function checkpointKeyForWebsite(websiteUrl) {
   return `drip_checkpoint|${websiteUrl}`;
 }
 
-function isHardDeadDomainError(errorMessage = '') {
-  return /ENOTFOUND|ERR_SOCKS_CONNECTION_FAILED|ERR_NAME_NOT_RESOLVED|ERR_CERT_COMMON_NAME_INVALID|ERR_CERT_DATE_INVALID|ERR_CERT_AUTHORITY_INVALID|ERR_CONNECTION_REFUSED|URLs with embedded credentials/i.test(
-    String(errorMessage || '')
-  );
-}
-
 async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage }) {
   if (!cacheStore) return;
   const key = checkpointKeyForWebsite(target.websiteUrl);
@@ -346,15 +346,6 @@ async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage
     consecutiveFailures: prevFailures + 1,
     lastError: String(errorMessage || 'scrape_failed').slice(0, 240)
   });
-}
-
-function isLocalSidecarUnavailableError(err) {
-  if (!err) return false;
-  if (err?.cause?.code === 'ECONNREFUSED' || err?.code === 'ECONNREFUSED') {
-    return true;
-  }
-  const msg = String(err?.message || err || '');
-  return !msg.startsWith('Firecrawl /v2/') && /\bfetch failed\b|\bECONNREFUSED\b/i.test(msg);
 }
 
 async function readDripTargetBackoffState({
@@ -786,6 +777,63 @@ function ingestWebsiteActivity(rawActivity, {
   return reconciled;
 }
 
+const HEALTHY_STATUS_VALUES = new Set(['ok', 'healthy', 'up', 'ready', 'pass']);
+
+function isFirecrawlHealthOk(healthResult) {
+  if (healthResult === false) return false;
+  if (healthResult && typeof healthResult === 'object') {
+    if (healthResult.ok === false || healthResult.healthy === false || healthResult.success === false) {
+      return false;
+    }
+    if (typeof healthResult.status === 'string') {
+      const normalizedStatus = healthResult.status.trim().toLowerCase();
+      if (normalizedStatus && !HEALTHY_STATUS_VALUES.has(normalizedStatus)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function buildEmptySyncSummary({
+  firecrawlAvailable,
+  skippedReason,
+  dryRun,
+  llmEnabled,
+  ...overrides
+}) {
+  return {
+    firecrawlAvailable,
+    skippedReason,
+    dryRun,
+    llmEnabled,
+    eligibleDomains: 0,
+    processedDomains: 0,
+    preflightRejectedDomains: 0,
+    dnsDeadDomains: 0,
+    dnsTransientFailures: 0,
+    dnsOutageAborted: false,
+    mappedUrls: 0,
+    scrapedUrls: 0,
+    failedDomains: 0,
+    rawHttpFallbackCalls: 0,
+    rawHttpFallbackSuccesses: 0,
+    llmFallbackCalls: 0,
+    llmCalls: 0,
+    llmFailures: 0,
+    llmCircuitBreakerTripped: false,
+    llmCircuitBreakerReason: null,
+    extractedCount: 0,
+    validCount: 0,
+    upsertedCount: 0,
+    deletedCount: 0,
+    prunedCount: 0,
+    wouldDeleteIds: [],
+    wouldPruneIds: [],
+    ...overrides
+  };
+}
+
 /**
  * Executes the Organizer website Firecrawl drip sync pipeline.
  *
@@ -798,6 +846,7 @@ export async function runOrganizerWebsiteSync({
   geminiClient = null,
   cacheStore = null,
   dnsLookup = defaultDnsLookup,
+  fetchFn = globalThis.fetch,
   options = {},
   logger = console
 } = {}) {
@@ -812,33 +861,37 @@ export async function runOrganizerWebsiteSync({
 
   if (!firecrawlClient) {
     logger?.warn?.('[Organizer Website Sync] FIRECRAWL_LOCAL_URL is unset or Firecrawl client is disabled; skipping run cleanly.');
-    return {
+    return buildEmptySyncSummary({
       firecrawlAvailable: false,
       skippedReason: 'firecrawl_unconfigured',
       dryRun,
-      llmEnabled,
-      eligibleDomains: 0,
-      processedDomains: 0,
-      preflightRejectedDomains: 0,
-      dnsDeadDomains: 0,
-      dnsTransientFailures: 0,
-      dnsOutageAborted: false,
-      mappedUrls: 0,
-      scrapedUrls: 0,
-      failedDomains: 0,
-      llmFallbackCalls: 0,
-      llmCalls: 0,
-      llmFailures: 0,
-      llmCircuitBreakerTripped: false,
-      llmCircuitBreakerReason: null,
-      extractedCount: 0,
-      validCount: 0,
-      upsertedCount: 0,
-      deletedCount: 0,
-      prunedCount: 0,
-      wouldDeleteIds: [],
-      wouldPruneIds: []
-    };
+      llmEnabled
+    });
+  }
+
+  if (typeof firecrawlClient.health === 'function') {
+    let healthResult;
+    try {
+      healthResult = await firecrawlClient.health(options.healthTimeoutMs);
+    } catch (err) {
+      logger?.warn?.(`[Organizer Website Sync] Firecrawl sidecar /health check failed (${err?.message || err}); aborting run cleanly without scanning or checkpointing.`);
+      return buildEmptySyncSummary({
+        firecrawlAvailable: false,
+        skippedReason: 'firecrawl_unavailable',
+        dryRun,
+        llmEnabled
+      });
+    }
+
+    if (!isFirecrawlHealthOk(healthResult)) {
+      logger?.warn?.(`[Organizer Website Sync] Firecrawl sidecar /health reported unhealthy (${JSON.stringify(healthResult)}); aborting run cleanly without scanning or checkpointing.`);
+      return buildEmptySyncSummary({
+        firecrawlAvailable: false,
+        skippedReason: 'firecrawl_unhealthy',
+        dryRun,
+        llmEnabled
+      });
+    }
   }
 
   if (!llmEnabled) {
@@ -902,6 +955,8 @@ export async function runOrganizerWebsiteSync({
   let mappedUrls = 0;
   let scrapedUrls = 0;
   let failedDomains = 0;
+  let rawHttpFallbackCalls = 0;
+  let rawHttpFallbackSuccesses = 0;
   let llmFallbackCalls = 0;
   let llmFailures = 0;
   let llmCircuitBreakerTripped = false;
@@ -937,34 +992,15 @@ export async function runOrganizerWebsiteSync({
     const startupCanary = await dnsGuard.checkCanary();
     if (!startupCanary.ok) {
       logger?.warn?.(`[Organizer Website Sync] DNS canary check failed (${startupCanary.code || 'ERROR'}: ${startupCanary.message}); aborting run cleanly without writing dead-domain checkpoints.`);
-      return {
+      return buildEmptySyncSummary({
         firecrawlAvailable: true,
         skippedReason: 'dns_outage',
         dryRun,
         llmEnabled,
         harvestedDomainsCount: harvestedDomains.length,
         eligibleDomains: targets.length,
-        processedDomains: 0,
-        preflightRejectedDomains: 0,
-        dnsDeadDomains: 0,
-        dnsTransientFailures: 0,
-        dnsOutageAborted: true,
-        mappedUrls: 0,
-        scrapedUrls: 0,
-        failedDomains: 0,
-        llmFallbackCalls: 0,
-        llmCalls: 0,
-        llmFailures: 0,
-        llmCircuitBreakerTripped: false,
-        llmCircuitBreakerReason: null,
-        extractedCount: 0,
-        validCount: 0,
-        upsertedCount: 0,
-        deletedCount: 0,
-        prunedCount: 0,
-        wouldDeleteIds: [],
-        wouldPruneIds: []
-      };
+        dnsOutageAborted: true
+      });
     }
   }
 
@@ -1046,7 +1082,29 @@ export async function runOrganizerWebsiteSync({
                 onlyMainContent: false,
                 refresh
               };
-          const scraped = await firecrawlClient.scrape(candidateUrl, scrapeOptions);
+          let scraped;
+          try {
+            scraped = await firecrawlClient.scrape(candidateUrl, scrapeOptions);
+          } catch (scrapeErr) {
+            if (!isRawHttpFallbackEligibleError(scrapeErr, candidateUrl)) {
+              throw scrapeErr;
+            }
+            rawHttpFallbackCalls += 1;
+            logger?.warn?.(
+              `[Organizer Website Sync] Firecrawl scrape failed for ${candidateUrl} (${scrapeErr?.message || scrapeErr}); falling back to raw HTTP fetch.`
+            );
+            try {
+              scraped = await fetchRawHtmlFallback(candidateUrl, {
+                fetchFn,
+                timeoutMs: options.rawHttpTimeoutMs
+              });
+              rawHttpFallbackSuccesses += 1;
+            } catch (fallbackErr) {
+              throw new Error(
+                `${scrapeErr?.message || scrapeErr} | raw HTTP fallback failed: ${fallbackErr?.message || fallbackErr}`
+              );
+            }
+          }
           scrapedUrls += 1;
           domainHadScrapeSuccess = true;
 
@@ -1227,6 +1285,8 @@ export async function runOrganizerWebsiteSync({
     mappedUrls,
     scrapedUrls,
     failedDomains,
+    rawHttpFallbackCalls,
+    rawHttpFallbackSuccesses,
     llmFallbackCalls,
     llmCalls: llmFallbackCalls,
     llmFailures,
@@ -1302,12 +1362,15 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         logger
       });
 
+  const rawFetchFn = options.rawFetchFn !== undefined ? options.rawFetchFn : options.fetchFn;
+
   return runOrganizerWebsiteSync({
     adapter,
     firecrawlClient,
     geminiClient,
     cacheStore,
     ...(options.dnsLookup !== undefined ? { dnsLookup: options.dnsLookup } : {}),
+    ...(rawFetchFn !== undefined ? { fetchFn: rawFetchFn } : {}),
     options: {
       ...parsedArgs,
       dryRun: effectiveDryRun
