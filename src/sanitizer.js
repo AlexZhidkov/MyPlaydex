@@ -10,6 +10,7 @@ import { isGenericDirectoryFallbackUrl, normalizeFacebookUrl } from './url-utils
 import {
   CANONICAL_CATEGORIES,
   computeActivityExpireAt,
+  mergeNotDuplicateIds,
   normalizeCuratedFields
 } from '../public/shared/listing-domain.js';
 
@@ -863,6 +864,15 @@ export function mergeActivityDocuments(prevDoc, nextDoc) {
     }
   } else if (Array.isArray(prevDoc.source_keys) || Array.isArray(nextDoc.source_keys)) {
     merged.source_keys = Array.from(new Set([...(prevDoc.source_keys || []), ...(nextDoc.source_keys || [])])).sort();
+  }
+
+  if (Array.isArray(prevDoc.not_duplicate_of) || Array.isArray(nextDoc.not_duplicate_of)) {
+    const mergedNotDup = mergeNotDuplicateIds(prevDoc.not_duplicate_of, nextDoc.not_duplicate_of, merged.id);
+    if (mergedNotDup.length > 0) {
+      merged.not_duplicate_of = mergedNotDup;
+    } else {
+      delete merged.not_duplicate_of;
+    }
   }
 
   return applyCuratedFieldsPreservation(

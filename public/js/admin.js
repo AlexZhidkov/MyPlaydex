@@ -38,6 +38,7 @@ import {
   closeDuplicateReview,
   shouldClearSurvivorDuplicateFlag,
   applyListingApproved,
+  applyDuplicateDismissed,
   applyListingDeleted,
   applyListingSaved
 } from './admin-state.js';
@@ -519,6 +520,20 @@ export function createAdminWorkspaceController({
       commit(setDuplicateReviewState(state, { status: 'dismissing', error: null }));
 
       try {
+        if (typeof repository.dismissDuplicate === 'function') {
+          const result = await repository.dismissDuplicate(review.flagged, review.candidate);
+          return commit(
+            closeDuplicateReview(
+              applyDuplicateDismissed(
+                state,
+                review.flagged.docId,
+                review.candidate?.docId || null,
+                result,
+                now()
+              )
+            )
+          );
+        }
         await repository.approveListing('activities', review.flagged.docId);
         return commit(
           closeDuplicateReview(

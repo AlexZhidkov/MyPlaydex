@@ -640,6 +640,78 @@ export function applyListingApproved(state, entityType, docId, nowMs = Date.now(
 }
 
 /**
+ * Applies a duplicate flag dismissal to local state: approves the flagged Activity,
+ * updates symmetric `not_duplicate_of` lists on both Activities if present, and
+ * clears any reciprocal `possible_duplicate` flag on the candidate Activity.
+ *
+ * @param {object} state
+ * @param {string} flaggedDocId
+ * @param {string | null} candidateDocId
+ * @param {{ flaggedNotDuplicateOf?: string[], candidateNotDuplicateOf?: string[] }} [result]
+ * @param {number} [nowMs=Date.now()]
+ * @returns {object}
+ */
+export function applyDuplicateDismissed(
+  state,
+  flaggedDocId,
+  candidateDocId = null,
+  { flaggedNotDuplicateOf = [], candidateNotDuplicateOf = [] } = {},
+  nowMs = Date.now()
+) {
+  const flaggedId = state.duplicateReview?.flagged?.id || flaggedDocId;
+  let nextState = applyListingApproved(state, 'activities', flaggedDocId, nowMs);
+
+  const patchNotDuplicateOf = (list, targetDocId, notDupList, clearDupCandidateId) => {
+    if (!targetDocId) return list;
+    const key = `activities:${targetDocId}`;
+    return (list || []).map((item) => {
+      if (item.key !== key && item.docId !== targetDocId) return item;
+      const nextRaw = { ...(item.raw || {}) };
+      if (Array.isArray(notDupList) && notDupList.length > 0) {
+        nextRaw.not_duplicate_of = notDupList;
+      }
+      if (clearDupCandidateId) {
+        delete nextRaw.duplicate_candidate_id;
+      }
+      return {
+        ...item,
+        updatedAtMs: nowMs,
+        raw: nextRaw
+      };
+    });
+  };
+
+  let clearedCandidateFlag = false;
+  if (candidateDocId) {
+    const candidateInUnreviewed = (nextState.unreviewed || []).find(
+      (item) =>
+        item.docId === candidateDocId &&
+        item.reviewReason === 'possible_duplicate' &&
+        (item.duplicateCandidateId === flaggedDocId || item.duplicateCandidateId === flaggedId)
+    );
+    if (candidateInUnreviewed) {
+      nextState = applyListingApproved(nextState, 'activities', candidateDocId, nowMs);
+      clearedCandidateFlag = true;
+    }
+  }
+
+  nextState = {
+    ...nextState,
+    unreviewed: candidateDocId
+      ? patchNotDuplicateOf(nextState.unreviewed, candidateDocId, candidateNotDuplicateOf, clearedCandidateFlag)
+      : nextState.unreviewed,
+    newLast24h: (() => {
+      const withFlagged = patchNotDuplicateOf(nextState.newLast24h, flaggedDocId, flaggedNotDuplicateOf, true);
+      return candidateDocId
+        ? patchNotDuplicateOf(withFlagged, candidateDocId, candidateNotDuplicateOf, clearedCandidateFlag)
+        : withFlagged;
+    })()
+  };
+
+  return nextState;
+}
+
+/**
  * Applies a successful Listing deletion to local state:
  * removes the row from both Unreviewed and New (Last 24h) and closes the dialog.
  *

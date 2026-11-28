@@ -730,3 +730,171 @@ test('createAdminWorkspaceController lazily loads canonical Venues/Organizers, a
   assert.equal(savedCalls[0].parsedValues.venue_google_place_id, 'ChIJ_loftus_123');
   assert.equal(savedCalls[0].parsedValues.organizer_id, 'org_perth_futsal');
 });
+
+test('createAdminWorkspaceController.dismissDuplicateFlag delegates to repository.dismissDuplicate and updates symmetric not_duplicate_of in state', async () => {
+  const nowMs = Date.UTC(2026, 10, 27, 12, 0, 0);
+  const dismissCalls = [];
+
+  const flagged = {
+    key: 'activities:dup_a',
+    docId: 'dup_a',
+    id: 'dup_a',
+    entityType: 'activities',
+    name: 'Morning Run',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'cand_b',
+    createdAtMs: nowMs - 1000,
+    raw: { id: 'dup_a' }
+  };
+  const candidate = {
+    key: 'activities:cand_b',
+    docId: 'cand_b',
+    id: 'cand_b',
+    entityType: 'activities',
+    name: 'Morning Jog',
+    needsReview: false,
+    reviewReason: null,
+    duplicateCandidateId: null,
+    createdAtMs: nowMs - 2000,
+    raw: { id: 'cand_b', not_duplicate_of: ['other_c'] }
+  };
+
+  const repository = {
+    async fetchUnreviewedListings() {
+      return [flagged];
+    },
+    async fetchNewListingsLast24h() {
+      return [flagged, candidate];
+    },
+    async fetchListingById(entityType, docId) {
+      assert.equal(entityType, 'activities');
+      return docId === 'cand_b' ? candidate : null;
+    },
+    async dismissDuplicate(flaggedArg, candidateArg) {
+      dismissCalls.push({ flaggedArg, candidateArg });
+      return {
+        flaggedNotDuplicateOf: ['cand_b'],
+        candidateNotDuplicateOf: ['dup_a', 'other_c']
+      };
+    }
+  };
+
+  const controller = createAdminWorkspaceController({ repository, now: () => nowMs });
+  await controller.loadAll();
+
+  await controller.openDuplicateReview('dup_a');
+  await controller.dismissDuplicateFlag();
+
+  assert.equal(dismissCalls.length, 1);
+  assert.equal(dismissCalls[0].flaggedArg.docId, 'dup_a');
+  assert.equal(dismissCalls[0].candidateArg.docId, 'cand_b');
+  assert.equal(controller.getState().duplicateReview, null);
+  assert.equal(controller.getState().unreviewed.length, 0);
+
+  const updatedFlagged = controller.getState().newLast24h.find((item) => item.docId === 'dup_a');
+  const updatedCandidate = controller.getState().newLast24h.find((item) => item.docId === 'cand_b');
+  assert.equal(updatedFlagged.needsReview, false);
+  assert.equal(updatedFlagged.reviewReason, null);
+  assert.equal(updatedFlagged.duplicateCandidateId, null);
+  assert.deepEqual(updatedFlagged.raw.not_duplicate_of, ['cand_b']);
+  assert.deepEqual(updatedCandidate.raw.not_duplicate_of, ['dup_a', 'other_c']);
+});
+
+test('createAdminWorkspaceController.dismissDuplicateFlag clears reciprocal candidate flag but preserves third-party duplicate_candidate_id', async () => {
+  const nowMs = Date.UTC(2026, 10, 27, 12, 0, 0);
+
+  const flagged1 = {
+    key: 'activities:dup_1',
+    docId: 'dup_1',
+    id: 'dup_1',
+    entityType: 'activities',
+    name: 'Session 1',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'cand_reciprocal',
+    createdAtMs: nowMs - 1000,
+    raw: { id: 'dup_1', duplicate_candidate_id: 'cand_reciprocal' }
+  };
+  const candReciprocal = {
+    key: 'activities:cand_reciprocal',
+    docId: 'cand_reciprocal',
+    id: 'cand_reciprocal',
+    entityType: 'activities',
+    name: 'Session 1B',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'dup_1',
+    createdAtMs: nowMs - 2000,
+    raw: { id: 'cand_reciprocal', duplicate_candidate_id: 'dup_1' }
+  };
+  const flagged2 = {
+    key: 'activities:dup_2',
+    docId: 'dup_2',
+    id: 'dup_2',
+    entityType: 'activities',
+    name: 'Session 2',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'cand_third_party',
+    createdAtMs: nowMs - 1000,
+    raw: { id: 'dup_2', duplicate_candidate_id: 'cand_third_party' }
+  };
+  const candThirdParty = {
+    key: 'activities:cand_third_party',
+    docId: 'cand_third_party',
+    id: 'cand_third_party',
+    entityType: 'activities',
+    name: 'Session 2B',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'other_z',
+    createdAtMs: nowMs - 2000,
+    raw: { id: 'cand_third_party', duplicate_candidate_id: 'other_z' }
+  };
+
+  const byId = {
+    cand_reciprocal: candReciprocal,
+    cand_third_party: candThirdParty
+  };
+
+  const repository = {
+    async fetchUnreviewedListings() {
+      return [flagged1, candReciprocal, flagged2, candThirdParty];
+    },
+    async fetchNewListingsLast24h() {
+      return [flagged1, candReciprocal, flagged2, candThirdParty];
+    },
+    async fetchListingById(entityType, docId) {
+      assert.equal(entityType, 'activities');
+      return byId[docId] || null;
+    },
+    async dismissDuplicate(f, c) {
+      return {
+        flaggedNotDuplicateOf: [c.id],
+        candidateNotDuplicateOf: [f.id]
+      };
+    }
+  };
+
+  const controller = createAdminWorkspaceController({ repository, now: () => nowMs });
+  await controller.loadAll();
+
+  // 1. Reciprocal candidate flag is cleared
+  await controller.openDuplicateReview('dup_1');
+  await controller.dismissDuplicateFlag();
+  assert.equal(controller.getState().unreviewed.some((i) => i.docId === 'cand_reciprocal'), false);
+  const recIn24h = controller.getState().newLast24h.find((i) => i.docId === 'cand_reciprocal');
+  assert.equal(recIn24h.needsReview, false);
+  assert.equal(recIn24h.raw.duplicate_candidate_id, undefined);
+  assert.deepEqual(recIn24h.raw.not_duplicate_of, ['dup_1']);
+
+  // 2. Third-party duplicate_candidate_id on candidate is preserved
+  await controller.openDuplicateReview('dup_2');
+  await controller.dismissDuplicateFlag();
+  const thirdInUnreviewed = controller.getState().unreviewed.find((i) => i.docId === 'cand_third_party');
+  assert.equal(thirdInUnreviewed.needsReview, true);
+  assert.equal(thirdInUnreviewed.duplicateCandidateId, 'other_z');
+  assert.equal(thirdInUnreviewed.raw.duplicate_candidate_id, 'other_z');
+  assert.deepEqual(thirdInUnreviewed.raw.not_duplicate_of, ['dup_2']);
+});

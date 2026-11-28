@@ -165,3 +165,21 @@ export function isValidHttpUrl(value) {
     return false;
   }
 }
+
+/**
+ * Normalizes, merges, deduplicates, and sorts `not_duplicate_of` Activity IDs,
+ * excluding empty values and `selfId`.
+ *
+ * @param {unknown} existingList
+ * @param {unknown} [addedList=[]]
+ * @param {string | null} [selfId=null]
+ * @returns {string[]}
+ */
+export function mergeNotDuplicateIds(existingList, addedList = [], selfId = null) {
+  const existing = Array.isArray(existingList) ? existingList : [];
+  const added = Array.isArray(addedList) ? addedList : (addedList ? [addedList] : []);
+  const combined = [...existing, ...added].filter(
+    (id) => typeof id === 'string' && id.trim() !== '' && id !== selfId
+  );
+  return Array.from(new Set(combined)).sort();
+}

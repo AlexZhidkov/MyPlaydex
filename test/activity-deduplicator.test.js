@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deduplicateActivities, getSourcePriority, planActivityDeduplication } from '../src/activity-deduplicator.js';
+import { deduplicateActivities, getSourcePriority, mergeMatchedActivities, planActivityDeduplication } from '../src/activity-deduplicator.js';
 import { runCrawlerHarness } from '../src/crawler-runner.js';
 import { runFacebookSync } from '../src/facebook-sync.js';
 
@@ -927,6 +927,128 @@ test('Issue #66: planActivityDeduplication preserves curated_fields when a newer
   assert.deepEqual(updated.cost, { is_free: true, display_price: 'Free' });
   assert.deepEqual(updated.curated_fields, ['description', 'cost']);
   assert.deepEqual(updated.source_keys, ['eventbrite_newer_66', 'facebook_older_66']);
+});
+
+test('Issue #77: deduplicateActivities and planActivityDeduplication skip merging or flagging pairs suppressed via not_duplicate_of', () => {
+  // 1. High-confidence match suppressed when existing lists incoming ID in not_duplicate_of
+  const existingA = makeActivity({
+    id: 'eventbrite_77_a',
+    source: 'eventbrite',
+    source_id: '77_a',
+    title: 'Perth Social Basketball',
+    not_duplicate_of: ['facebook_77_b'],
+    created_at: '2026-11-01T00:00:00.000Z'
+  });
+  const incomingB = makeActivity({
+    id: 'facebook_77_b',
+    source: 'facebook',
+    source_id: '77_b',
+    title: 'Perth Social Basketball',
+    created_at: '2026-11-02T00:00:00.000Z'
+  });
+
+  const ingestRes = deduplicateActivities([incomingB], [existingA]);
+  assert.equal(ingestRes.stats.merged, 0);
+  assert.equal(ingestRes.stats.flaggedBorderline, 0);
+  assert.equal(ingestRes.stats.distinct, 1);
+  assert.equal(ingestRes.activitiesToUpsert.length, 1);
+  assert.equal(ingestRes.activitiesToUpsert[0].id, 'facebook_77_b');
+  assert.notEqual(ingestRes.activitiesToUpsert[0].review_reason, 'possible_duplicate');
+  assert.equal(ingestRes.activitiesToUpsert[0].duplicate_candidate_id, undefined);
+
+  // 2. Borderline match suppressed in batch planActivityDeduplication when either side lists the other
+  const borderlineA = makeActivity({
+    id: 'eventbrite_77_c',
+    source: 'eventbrite',
+    source_id: '77_c',
+    title: 'Perth Badminton Social',
+    organizer: { id: 'org_1', name: 'Org 1' },
+    schedule: {
+      recurrence: 'none',
+      start_date: '2026-12-05',
+      start_time: '10:00',
+      end_date: '2026-12-05',
+      end_time: '12:00',
+      day_of_week: 6
+    },
+    created_at: '2026-11-01T00:00:00.000Z'
+  });
+  const borderlineB = makeActivity({
+    id: 'facebook_77_d',
+    source: 'facebook',
+    source_id: '77_d',
+    title: 'Perth Badminton Weekend Meetup',
+    organizer: { id: 'org_2', name: 'Org 2' },
+    schedule: {
+      recurrence: 'none',
+      start_date: '2026-12-05',
+      start_time: null,
+      end_date: '2026-12-05',
+      end_time: null,
+      day_of_week: 6
+    },
+    not_duplicate_of: ['eventbrite_77_c'],
+    created_at: '2026-11-02T00:00:00.000Z'
+  });
+
+  const plan = planActivityDeduplication([existingA, incomingB, borderlineA, borderlineB]);
+  assert.equal(plan.clusters.length, 0);
+  assert.equal(plan.borderlinePairs.length, 0);
+  assert.equal(plan.activitiesToUpdate.length, 0);
+  assert.equal(plan.activityIdsToDelete.length, 0);
+
+  // 3. Same-ID re-crawl still merges idempotently even when not_duplicate_of is populated
+  const recrawlA = makeActivity({
+    id: 'eventbrite_77_a',
+    source: 'eventbrite',
+    source_id: '77_a',
+    title: 'Perth Social Basketball Updated',
+    created_at: '2026-11-01T00:00:00.000Z'
+  });
+  const recrawlRes = deduplicateActivities([recrawlA], [existingA]);
+  assert.equal(recrawlRes.stats.merged, 1);
+  assert.equal(recrawlRes.stats.idempotentSourceHits, 1);
+  assert.equal(recrawlRes.activitiesToUpsert[0].id, 'eventbrite_77_a');
+});
+
+test('Issue #77: automated merges and re-crawls preserve and union not_duplicate_of entries', () => {
+  // 1. Re-crawl of existing doc preserves existing not_duplicate_of when incoming has none
+  const existing = makeActivity({
+    id: 'eventbrite_77_keep',
+    source: 'eventbrite',
+    source_id: '77_keep',
+    title: 'Perth Social Basketball',
+    not_duplicate_of: ['facebook_other_1', 'meetup_other_2'],
+    created_at: '2026-11-01T00:00:00.000Z'
+  });
+  const recrawl = makeActivity({
+    id: 'eventbrite_77_keep',
+    source: 'eventbrite',
+    source_id: '77_keep',
+    title: 'Perth Social Basketball Updated',
+    created_at: '2026-11-01T00:00:00.000Z'
+  });
+
+  const recrawlMerged = mergeMatchedActivities(existing, recrawl);
+  assert.deepEqual(recrawlMerged.not_duplicate_of, ['facebook_other_1', 'meetup_other_2']);
+
+  // 2. Cross-source merge unions not_duplicate_of from both existing and incoming without duplicates
+  const duplicateIncoming = makeActivity({
+    id: 'meetup_77_dup',
+    source: 'meetup',
+    source_id: '77_dup',
+    title: 'Perth Social Basketball',
+    not_duplicate_of: ['meetup_other_2', 'council_other_3'],
+    created_at: '2026-11-02T00:00:00.000Z'
+  });
+
+  const dedupeRes = deduplicateActivities([duplicateIncoming], [existing]);
+  assert.equal(dedupeRes.stats.merged, 1);
+  assert.deepEqual(dedupeRes.activitiesToUpsert[0].not_duplicate_of, [
+    'council_other_3',
+    'facebook_other_1',
+    'meetup_other_2'
+  ]);
 });
 
 

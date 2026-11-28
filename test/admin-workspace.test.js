@@ -1414,3 +1414,104 @@ test('renderCanonicalPickerResultsHtml and renderEditDrawerHtml render searchabl
   });
   assert.doesNotMatch(venueDrawerHtml, /data-role="picker-search"/);
 });
+
+test('createAdminFirestoreRepository.dismissDuplicate persists symmetric deduplicated not_duplicate_of and clears possible_duplicate flag', async () => {
+  const batchUpdates = [];
+  const updateDocs = [];
+  let batchCommits = 0;
+
+  const firestoreSdk = {
+    doc(db, colName, docId) {
+      return { db, colName, docId };
+    },
+    serverTimestamp() {
+      return { __type: 'serverTimestamp' };
+    },
+    deleteField() {
+      return { __type: 'deleteField' };
+    },
+    writeBatch() {
+      return {
+        update(docRef, payload) {
+          batchUpdates.push({ docRef, payload });
+        },
+        async commit() {
+          batchCommits += 1;
+        }
+      };
+    },
+    async updateDoc(docRef, payload) {
+      updateDocs.push({ docRef, payload });
+    }
+  };
+
+  const repo = createAdminFirestoreRepository({ db: { name: 'mock-db' }, firestoreSdk });
+
+  const flagged = {
+    docId: 'act_flagged',
+    id: 'act_flagged',
+    entityType: 'activities',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'act_cand',
+    raw: {
+      id: 'act_flagged',
+      not_duplicate_of: ['act_existing', 'act_cand']
+    }
+  };
+  const candidate = {
+    docId: 'act_cand',
+    id: 'act_cand',
+    entityType: 'activities',
+    needsReview: false,
+    reviewReason: null,
+    duplicateCandidateId: null,
+    raw: {
+      id: 'act_cand',
+      not_duplicate_of: ['act_other']
+    }
+  };
+
+  await repo.dismissDuplicate(flagged, candidate);
+  assert.equal(batchCommits, 1);
+  assert.equal(batchUpdates.length, 2);
+  assert.deepEqual(batchUpdates[0], {
+    docRef: { db: { name: 'mock-db' }, colName: 'activities', docId: 'act_flagged' },
+    payload: {
+      needs_review: false,
+      review_reason: null,
+      duplicate_candidate_id: { __type: 'deleteField' },
+      not_duplicate_of: ['act_cand', 'act_existing'],
+      updated_at: { __type: 'serverTimestamp' }
+    }
+  });
+  assert.deepEqual(batchUpdates[1], {
+    docRef: { db: { name: 'mock-db' }, colName: 'activities', docId: 'act_cand' },
+    payload: {
+      not_duplicate_of: ['act_flagged', 'act_other'],
+      updated_at: { __type: 'serverTimestamp' }
+    }
+  });
+
+  // Missing candidate fallback updates only the flagged Activity
+  await repo.dismissDuplicate(
+    {
+      docId: 'act_missing_cand',
+      id: 'act_missing_cand',
+      entityType: 'activities',
+      duplicateCandidateId: 'act_deleted',
+      raw: { id: 'act_missing_cand' }
+    },
+    null
+  );
+  assert.equal(updateDocs.length, 1);
+  assert.deepEqual(updateDocs[0], {
+    docRef: { db: { name: 'mock-db' }, colName: 'activities', docId: 'act_missing_cand' },
+    payload: {
+      needs_review: false,
+      review_reason: null,
+      duplicate_candidate_id: { __type: 'deleteField' },
+      updated_at: { __type: 'serverTimestamp' }
+    }
+  });
+});

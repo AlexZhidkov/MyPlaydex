@@ -302,10 +302,33 @@ function isCanonicalOrganizerMatch(a, b) {
   return true;
 }
 
+function isSuppressedDuplicatePair(a, b) {
+  const listA = Array.isArray(a?.not_duplicate_of) ? a.not_duplicate_of : [];
+  const listB = Array.isArray(b?.not_duplicate_of) ? b.not_duplicate_of : [];
+  if (listA.length === 0 && listB.length === 0) return false;
+
+  const idA = a?.id;
+  const keyA = buildSourceKey(a);
+  const idB = b?.id;
+  const keyB = buildSourceKey(b);
+
+  if ((idB && listA.includes(idB)) || (keyB && listA.includes(keyB))) {
+    return true;
+  }
+  if ((idA && listB.includes(idA)) || (keyA && listB.includes(keyA))) {
+    return true;
+  }
+  return false;
+}
+
 function evaluateCandidateMatch(incoming, candidate) {
   const incomingKey = buildSourceKey(incoming);
   if (hasSourceKey(candidate, incomingKey) || (incoming.id && candidate.id === incoming.id)) {
     return { action: 'merge', reason: 'source_key', score: 1000 };
+  }
+
+  if (isSuppressedDuplicatePair(incoming, candidate)) {
+    return { action: 'keep', reason: 'not_duplicate_of', score: 0 };
   }
 
   const schedA = incoming.schedule || {};

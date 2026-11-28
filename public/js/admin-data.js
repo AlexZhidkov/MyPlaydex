@@ -10,7 +10,7 @@ import {
   FIREBASE_APP_CDN_URL
 } from './analytics.js';
 import { FIREBASE_AUTH_CONFIG } from './auth-client.js';
-import { normalizeCuratedFields } from '../shared/listing-domain.js';
+import { mergeNotDuplicateIds, normalizeCuratedFields } from '../shared/listing-domain.js';
 import { buildListingSavePayload, buildCascadeActivityUpdate } from './admin-edit.js';
 
 export const FIREBASE_FIRESTORE_CDN_URL = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-firestore.js`;
@@ -274,6 +274,75 @@ export function createAdminFirestoreRepository({ db, firestoreSdk, now = () => D
         duplicate_candidate_id: firestoreSdk.deleteField(),
         updated_at: firestoreSdk.serverTimestamp()
       });
+    },
+
+    async dismissDuplicate(flaggedListing, candidateListing = null) {
+      const flaggedDocId = flaggedListing?.docId || flaggedListing?.id;
+      validateEntityAndDocId('activities', flaggedDocId);
+      const flaggedId = flaggedListing?.id || flaggedDocId;
+      const flaggedRef = firestoreSdk.doc(db, 'activities', flaggedDocId);
+
+      const candidateDocId = candidateListing?.docId || candidateListing?.id || null;
+      const candidateId = candidateListing?.id || candidateDocId;
+
+      const flaggedNotDuplicateOf = candidateId
+        ? mergeNotDuplicateIds(flaggedListing?.raw?.not_duplicate_of, candidateId, flaggedId)
+        : null;
+
+      const flaggedPayload = {
+        needs_review: false,
+        review_reason: null,
+        duplicate_candidate_id: firestoreSdk.deleteField(),
+        ...(flaggedNotDuplicateOf ? { not_duplicate_of: flaggedNotDuplicateOf } : {}),
+        updated_at: firestoreSdk.serverTimestamp()
+      };
+
+      if (!candidateDocId) {
+        await firestoreSdk.updateDoc(flaggedRef, flaggedPayload);
+        return {
+          flaggedNotDuplicateOf: flaggedNotDuplicateOf || [],
+          candidateNotDuplicateOf: []
+        };
+      }
+
+      const candidateRef = firestoreSdk.doc(db, 'activities', candidateDocId);
+      const candidateNotDuplicateOf = mergeNotDuplicateIds(
+        candidateListing?.raw?.not_duplicate_of,
+        flaggedId,
+        candidateId
+      );
+      const clearCandidateFlag =
+        candidateListing?.reviewReason === 'possible_duplicate' &&
+        (candidateListing?.duplicateCandidateId === flaggedId || candidateListing?.duplicateCandidateId === flaggedDocId);
+
+      const candidatePayload = {
+        ...(clearCandidateFlag
+          ? {
+              needs_review: false,
+              review_reason: null,
+              duplicate_candidate_id: firestoreSdk.deleteField()
+            }
+          : {}),
+        not_duplicate_of: candidateNotDuplicateOf,
+        updated_at: firestoreSdk.serverTimestamp()
+      };
+
+      if (typeof firestoreSdk.writeBatch === 'function') {
+        const batch = firestoreSdk.writeBatch(db);
+        batch.update(flaggedRef, flaggedPayload);
+        batch.update(candidateRef, candidatePayload);
+        await batch.commit();
+      } else {
+        await Promise.all([
+          firestoreSdk.updateDoc(flaggedRef, flaggedPayload),
+          firestoreSdk.updateDoc(candidateRef, candidatePayload)
+        ]);
+      }
+
+      return {
+        flaggedNotDuplicateOf: flaggedNotDuplicateOf || [],
+        candidateNotDuplicateOf
+      };
     },
 
     async findLinkedActivities(entityType, entityId) {
