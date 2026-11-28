@@ -142,8 +142,32 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   };
 }
 
+const FQDN_LABEL_REGEX = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const FQDN_TLD_REGEX = /^(?:[a-z]{2,}|xn--[a-z0-9]{2,})$/;
+
 /**
- * Normalizes an Organizer website URL to a canonical http(s) URL, or returns null.
+ * Checks whether a hostname is a valid, non-single-label FQDN with a valid domain suffix.
+ *
+ * @param {unknown} hostname
+ * @returns {boolean}
+ */
+function isValidFqdnHostname(hostname) {
+  if (typeof hostname !== 'string') return false;
+  const lower = hostname.toLowerCase();
+  if (!lower || lower.length > 253 || lower.startsWith('.') || lower.endsWith('.')) {
+    return false;
+  }
+  const labels = lower.split('.');
+  if (labels.length < 2) return false;
+  if (!labels.every(label => FQDN_LABEL_REGEX.test(label))) {
+    return false;
+  }
+  return FQDN_TLD_REGEX.test(labels[labels.length - 1]);
+}
+
+/**
+ * Normalizes an Organizer website URL to a canonical http(s) URL with a valid FQDN hostname,
+ * or returns null.
  *
  * @param {unknown} rawUrl
  * @returns {string|null}
@@ -152,12 +176,22 @@ export function normalizeWebsiteUrl(rawUrl) {
   if (typeof rawUrl !== 'string') return null;
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
+
+  // Reject whitespace (spaces, tabs, newlines) in authority before WHATWG URL strips control chars
+  const authorityMatch = trimmed.match(/^https?:\/\/([^/?#]*)/i);
+  if (!authorityMatch || !authorityMatch[1] || /\s/.test(authorityMatch[1])) {
+    return null;
+  }
+
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
     if (parsed.username || parsed.password) {
+      return null;
+    }
+    if (!isValidFqdnHostname(parsed.hostname)) {
       return null;
     }
     parsed.hash = '';
@@ -344,9 +378,10 @@ async function readDripTargetBackoffState({
 
 /**
  * Selects and prioritizes eligible Organizer website targets for the drip run,
- * putting Tier-1 Organizers (0 active Activities, no Eventbrite/Meetup/Facebook Source Reference)
- * first, followed by Tier-2 harvested directory domains and existing Tier-2 Organizers,
- * and enforcing 7-day productive / 30-day zero-yield backoff and failure backoff.
+ * putting unattempted Tier-1 PDF timetable seeds first, followed by Tier-1 Organizers
+ * (0 active Activities, no Eventbrite/Meetup/Facebook Source Reference),
+ * then Tier-2 harvested directory domains and existing Tier-2 Organizers,
+ * while enforcing 7-day productive / 30-day zero-yield backoff and failure backoff.
  *
  * @param {object} [params={}]
  * @returns {Promise<Array<object>>}
@@ -512,7 +547,7 @@ export async function selectDripOrganizerTargets({
   eligible.sort((a, b) => {
     if (a.tier !== b.tier) return a.tier - b.tier;
     if (a.lastAttemptAtMs !== b.lastAttemptAtMs) return a.lastAttemptAtMs - b.lastAttemptAtMs;
-    if (Boolean(a.isPdfSeed) !== Boolean(b.isPdfSeed)) return a.isPdfSeed ? 1 : -1;
+    if (Boolean(a.isPdfSeed) !== Boolean(b.isPdfSeed)) return a.isPdfSeed ? -1 : 1;
     const idCmp = String(a.organizer.id || '').localeCompare(String(b.organizer.id || ''));
     return idCmp !== 0 ? idCmp : a.websiteUrl.localeCompare(b.websiteUrl);
   });

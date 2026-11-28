@@ -82,12 +82,12 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
     });
 
     assert.equal(targets.length, 3);
-    assert.equal(targets[0].organizer.id, 'org_tier1');
+    assert.equal(targets[0].websiteUrl, 'https://www.cockburnarc.com.au/docs/group-fitness-timetable.pdf');
     assert.equal(targets[0].tier, 1);
-    assert.equal(targets[1].websiteUrl, 'https://www.cockburnarc.com.au/docs/group-fitness-timetable.pdf');
+    assert.equal(targets[0].isPdfSeed, true);
+    assert.equal(targets[0].venueName, 'Cockburn ARC');
+    assert.equal(targets[1].organizer.id, 'org_tier1');
     assert.equal(targets[1].tier, 1);
-    assert.equal(targets[1].isPdfSeed, true);
-    assert.equal(targets[1].venueName, 'Cockburn ARC');
     assert.equal(targets[2].organizer.id, 'org_tier2');
     assert.equal(targets[2].tier, 2);
   });

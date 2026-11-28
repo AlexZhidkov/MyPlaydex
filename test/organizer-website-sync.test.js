@@ -575,7 +575,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
 
     // When GEMINI_API_KEY is unset in main(), sync skips Gemini fallback cleanly
     const unsetSummary = await main(
-      ['--apply', '--max-domains', '1'],
+      ['--apply', '--max-domains', '1', '--no-pdf-seeds'],
       { FIRECRAWL_LOCAL_URL: 'http://127.0.0.1:3002' },
       {
         adapter: createMemoryAdapter({ organizers, venues }),
@@ -749,5 +749,125 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(await downCache.read('drip_checkpoint|https://sidecar-down.org.au/'), null);
     assert.equal(DEFAULT_FAILURE_BACKOFF_MS, 7 * 24 * 60 * 60 * 1000);
     assert.equal(DEFAULT_DEAD_DOMAIN_BACKOFF_MS, 30 * 24 * 60 * 60 * 1000);
+  });
+
+  it('Seam 8 (Issue #74): prioritizes unattempted Tier-1 PDF seeds before unattempted Tier-1 Organizers without starving Organizers after crawl', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-pdf-priority-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const nowMs = now.getTime();
+
+    const pdfSeeds = [
+      {
+        name: 'cockburn_arc_group_fitness',
+        url: 'https://www.cockburnarc.com.au/docs/group-fitness-timetable.pdf',
+        organizerName: 'City of Cockburn - Cockburn ARC',
+        venueName: 'Cockburn ARC'
+      },
+      {
+        name: 'beatty_park_group_fitness',
+        url: 'https://www.beattypark.com.au/docs/group-fitness-timetable.pdf',
+        organizerName: 'City of Vincent - Beatty Park Leisure Centre',
+        venueName: 'Beatty Park Leisure Centre'
+      }
+    ];
+    const organizersCatalog = [
+      { id: 'org_a_tier1', name: 'Alpha Tier 1 Club', website: 'https://alphaclub.org.au/' },
+      { id: 'org_b_tier1', name: 'Beta Tier 1 Club', website: 'https://betaclub.org.au/' }
+    ];
+
+    // Unattempted PDF seeds must be selected before unattempted Tier-1 Organizers even under maxDomains cap
+    const initialBatch = await selectDripOrganizerTargets({
+      organizersCatalog,
+      pdfTimetableSeeds: pdfSeeds,
+      cacheStore,
+      now,
+      maxDomains: 2
+    });
+    assert.equal(initialBatch.length, 2);
+    assert.ok(initialBatch.every(t => t.isPdfSeed === true));
+
+    // Once PDF seeds are crawled and within cooldown (2 days ago: 7d productive, 30d zero-yield),
+    // they are skipped and unattempted Tier-1 Organizers are selected
+    await cacheStore.write(`drip_checkpoint|${pdfSeeds[0].url}`, {
+      lastCrawledAt: new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      lastYieldCount: 5
+    });
+    await cacheStore.write(`drip_checkpoint|${pdfSeeds[1].url}`, {
+      lastCrawledAt: new Date(nowMs - 2 * 24 * 60 * 60 * 1000).toISOString(),
+      lastYieldCount: 0
+    });
+
+    const duringCooldownBatch = await selectDripOrganizerTargets({
+      organizersCatalog,
+      pdfTimetableSeeds: pdfSeeds,
+      cacheStore,
+      now,
+      maxDomains: 2
+    });
+    assert.deepEqual(
+      duringCooldownBatch.map(t => t.organizer.id),
+      ['org_a_tier1', 'org_b_tier1']
+    );
+
+    // Once a crawled PDF seed is past its 7-day productive cooldown, unattempted Tier-1 Organizers
+    // (lastAttemptAtMs === -Infinity) still precede the previously crawled PDF seed so Organizers are never starved
+    const plus8Days = new Date(nowMs + 8 * 24 * 60 * 60 * 1000);
+    const afterCooldownAll = await selectDripOrganizerTargets({
+      organizersCatalog,
+      pdfTimetableSeeds: pdfSeeds,
+      cacheStore,
+      now: plus8Days,
+      maxDomains: 10
+    });
+    assert.deepEqual(
+      afterCooldownAll.map(t => t.isPdfSeed ? t.websiteUrl : t.organizer.id),
+      ['org_a_tier1', 'org_b_tier1', pdfSeeds[0].url]
+    );
+  });
+
+  it('Seam 9 (Issue #74): rejects non-FQDN and malformed Organizer website URLs during normalization and target selection', async () => {
+    const invalidUrls = [
+      'https://nil/',
+      'http://localhost/',
+      'https://none/',
+      'https://nil./',
+      'https://.com/',
+      'https://club..org.au/',
+      'https://127.0.0.1/',
+      'https://[::1]/',
+      'https://club.a/',
+      'https://club.123/',
+      'https://my club.org.au/',
+      'https://my\tclub.org.au/',
+      'https://my\nclub.org.au/',
+      'https://bad_host.org.au/',
+      'https://-bad.org.au/',
+      'https://bad-.org.au/'
+    ];
+    for (const badUrl of invalidUrls) {
+      assert.equal(normalizeWebsiteUrl(badUrl), null, `Expected null for ${JSON.stringify(badUrl)}`);
+    }
+
+    assert.equal(
+      normalizeWebsiteUrl('https://www.cockburnarc.com.au/docs/Group-Fitness-Timetable.pdf'),
+      'https://www.cockburnarc.com.au/docs/Group-Fitness-Timetable.pdf'
+    );
+    assert.equal(
+      normalizeWebsiteUrl('https://sub.my-club.wa.gov.au/events#top'),
+      'https://sub.my-club.wa.gov.au/events'
+    );
+    assert.equal(normalizeWebsiteUrl('https://a.co/'), 'https://a.co/');
+
+    const targets = await selectDripOrganizerTargets({
+      organizersCatalog: [
+        { id: 'org_nil', name: 'Nil Host', website: 'https://nil/' },
+        { id: 'org_space', name: 'Space Host', website: 'https://my club.org.au/' },
+        { id: 'org_ip', name: 'IP Host', website: 'https://127.0.0.1/' },
+        { id: 'org_valid', name: 'Valid Club', website: 'https://validclub.org.au/' }
+      ],
+      now: new Date('2026-11-28T10:00:00+08:00')
+    });
+    assert.deepEqual(targets.map(t => t.organizer.id), ['org_valid']);
   });
 });
