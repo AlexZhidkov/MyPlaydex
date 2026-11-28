@@ -8,7 +8,9 @@
 import { pathToFileURL } from 'node:url';
 import { planActivityDeduplication } from './activity-deduplicator.js';
 import { resolveCliLogger } from './crawler-reporter.js';
+import { reviewBorderlineDuplicatePairs } from './duplicate-activity-reviewer.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
+import { createGeminiFlashClientFromEnv, DEFAULT_GEMINI_FLASH_MODEL } from './gemini-flash-client.js';
 import { loadDotEnv } from './places-sync.js';
 
 /**
@@ -27,11 +29,21 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const projectArgMatch = argv.find(a => a.startsWith('--project='));
   const project = projectArgMatch ? projectArgMatch.split('=')[1] : (env.FIREBASE_PROJECT_ID || 'myplaydex');
 
+  const noLlm = argv.includes('--no-llm');
+  const recheck = argv.includes('--recheck');
+  const modelArgMatch = argv.find(a => a.startsWith('--model='));
+  const model = (modelArgMatch ? modelArgMatch.slice('--model='.length).trim() : '') ||
+    env.GEMINI_FLASH_MODEL ||
+    DEFAULT_GEMINI_FLASH_MODEL;
+
   return {
     apply,
     dryRun,
     useAdc,
-    project
+    project,
+    noLlm,
+    recheck,
+    model
   };
 }
 
@@ -93,6 +105,31 @@ export function formatDeduplicationReport(summary = {}) {
     }
   }
 
+  const llm = summary.llmReview;
+  if (llm?.enabled) {
+    const lStats = llm.stats || {};
+    lines.push(
+      '',
+      `LLM Duplicate Review (${llm.model || 'gemini'}):`,
+      `  Evaluated / Skipped:           ${lStats.evaluated ?? 0} / ${lStats.skippedExistingReview ?? 0} (${lStats.batches ?? 0} batches, ${lStats.failedBatches ?? 0} failed)`,
+      `  Auto-Merged (duplicate):       ${lStats.merged ?? 0}`,
+      `  Auto-Dismissed (distinct):     ${lStats.markedDistinct ?? 0}`,
+      `  Retained for /admin (low):     ${lStats.flaggedForAdmin ?? 0}`
+    );
+    if (llm.circuitBreakerTripped) {
+      lines.push(`  Circuit Breaker Tripped:       ${llm.circuitBreakerReason || 'error'}`);
+    }
+    const pairResults = Array.isArray(llm.pairResults) ? llm.pairResults : [];
+    for (const item of pairResults) {
+      const conf = item.confidence ? `${item.confidence} ` : '';
+      const verd = item.verdict || 'none';
+      const detail = item.reason ? ` — ${item.reason}` : '';
+      lines.push(
+        `  * ${item.activityId} <-> ${item.candidateId}: [${conf}${verd}] -> ${item.action}${detail}`
+      );
+    }
+  }
+
   lines.push('------------------------------------------\n');
   return lines.join('\n');
 }
@@ -110,16 +147,27 @@ export function formatDeduplicationReport(summary = {}) {
 export async function runActivityDeduplication({
   adapter,
   options = {},
+  geminiClient = null,
   logger = console
 } = {}) {
   const isDryRun = options.dryRun !== false || Boolean(adapter?.isDryRun?.());
+  const noLlm = Boolean(options.noLlm);
+  const recheck = Boolean(options.recheck);
 
   logger.log?.(`[Dedupe CLI] Scanning /activities collection (dryRun: ${isDryRun})...`);
   const activities = typeof adapter?.scanActivities === 'function'
     ? await adapter.scanActivities()
     : [];
 
-  const plan = planActivityDeduplication(activities);
+  const basePlan = planActivityDeduplication(activities);
+  const activeGeminiClient = noLlm ? null : geminiClient;
+  const plan = await reviewBorderlineDuplicatePairs({
+    plan: basePlan,
+    activities,
+    geminiClient: activeGeminiClient,
+    recheck,
+    logger
+  });
 
   let commitResult = {
     updated: 0,
@@ -186,9 +234,22 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     logger.log?.(`[Dedupe CLI] Connected to Firestore project: ${firestoreEnv.projectId} (APPLY mode).`);
   }
 
+  const geminiClient = options.geminiClient !== undefined
+    ? options.geminiClient
+    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { model: parsedArgs.model, logger }));
+
+  if (!parsedArgs.noLlm && !geminiClient) {
+    logger.log?.('[Dedupe CLI] GEMINI_API_KEY is unset; skipping LLM duplicate review pass.');
+  }
+
   const summary = await runActivityDeduplication({
     adapter,
-    options: { dryRun: effectiveDryRun },
+    geminiClient,
+    options: {
+      dryRun: effectiveDryRun,
+      noLlm: parsedArgs.noLlm,
+      recheck: parsedArgs.recheck
+    },
     logger
   });
 

@@ -665,3 +665,113 @@ test('Slice 7: main integrates end-to-end with createFirestoreAdapter, fails on 
     /Deduplication failed with 2 failed Firestore operations: Firestore permission denied/
   );
 });
+
+test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDeduplicationReport, and main support --no-llm, --model=, --recheck, and Gemini duplicate review', async () => {
+  const defaultFlags = parseCliArgs([], {});
+  assert.equal(defaultFlags.noLlm, false);
+  assert.equal(defaultFlags.recheck, false);
+  assert.equal(defaultFlags.model, 'gemini-3.1-flash-lite');
+
+  const customFlags = parseCliArgs(['--apply', '--no-llm', '--recheck', '--model=gemini-2.5-flash-lite'], {
+    GEMINI_FLASH_MODEL: 'gemini-2.5-flash'
+  });
+  assert.equal(customFlags.apply, true);
+  assert.equal(customFlags.noLlm, true);
+  assert.equal(customFlags.recheck, true);
+  assert.equal(customFlags.model, 'gemini-2.5-flash-lite');
+
+  // Borderline pair: divergent title at same venue/time
+  const borderlineA = makeActivity({
+    id: 'meetup_border_1',
+    source: 'meetup',
+    source_id: 'b1',
+    title: 'Perth Social Pickleball',
+    created_at: '2026-11-01T00:00:00.000Z'
+  });
+  const borderlineB = makeActivity({
+    id: 'facebook_border_2',
+    source: 'facebook',
+    source_id: 'b2',
+    title: 'Loftus Community Racquet Night',
+    created_at: '2026-11-02T00:00:00.000Z'
+  });
+
+  // 1. Dry-run with geminiClient evaluates borderline pair and formats LLM report without mutating Firestore
+  const dryRunMock = createMockAdapter([borderlineA, borderlineB], { dryRun: true });
+  const drySummary = await runActivityDeduplication({
+    adapter: dryRunMock.adapter,
+    options: { dryRun: true },
+    geminiClient: {
+      model: 'gemini-2.5-flash-lite',
+      async reviewDuplicateActivityPairs({ pairs }) {
+        assert.equal(pairs.length, 1);
+        return {
+          verdicts: [
+            {
+              pair_id: pairs[0].pairId,
+              verdict: 'duplicate',
+              confidence: 'high',
+              reason: 'Same Tuesday evening session at Loftus.'
+            }
+          ]
+        };
+      }
+    },
+    logger: { log() {}, warn() {}, error() {} }
+  });
+  assert.equal(drySummary.dryRun, true);
+  assert.equal(dryRunMock.commits.length, 0);
+  assert.equal(drySummary.llmReview.stats.merged, 1);
+  const dryReport = formatDeduplicationReport(drySummary);
+  assert.match(dryReport, /LLM Duplicate Review/i);
+  assert.match(dryReport, /high/i);
+  assert.match(dryReport, /Same Tuesday evening session at Loftus/);
+  assert.match(dryReport, /merged/i);
+
+  // 2. --no-llm skips geminiClient even when provided
+  let llmCalled = false;
+  const noLlmMock = createMockAdapter([borderlineA, borderlineB], { dryRun: false });
+  const noLlmSummary = await runActivityDeduplication({
+    adapter: noLlmMock.adapter,
+    options: { dryRun: false, noLlm: true },
+    geminiClient: {
+      model: 'gemini-3.1-flash-lite',
+      async reviewDuplicateActivityPairs() {
+        llmCalled = true;
+        return { verdicts: [] };
+      }
+    },
+    logger: { log() {}, warn() {}, error() {} }
+  });
+  assert.equal(llmCalled, false);
+  assert.equal(noLlmSummary.llmReview.enabled, false);
+
+  // 3. --apply commits LLM resolution to Firestore
+  const applyMock = createMockAdapter([borderlineA, borderlineB], { dryRun: false });
+  const applySummary = await runActivityDeduplication({
+    adapter: applyMock.adapter,
+    options: { dryRun: false },
+    geminiClient: {
+      model: 'gemini-2.5-flash-lite',
+      async reviewDuplicateActivityPairs({ pairs }) {
+        return {
+          verdicts: [
+            {
+              pair_id: pairs[0].pairId,
+              verdict: 'distinct',
+              confidence: 'medium',
+              reason: 'Different sport/activity despite same venue.'
+            }
+          ]
+        };
+      }
+    },
+    logger: { log() {}, warn() {}, error() {} }
+  });
+  assert.equal(applyMock.commits.length, 1);
+  assert.equal(applySummary.llmReview.stats.markedDistinct, 1);
+  const updatedA = applyMock.commits[0].updates.find(u => u.id === 'meetup_border_1');
+  const updatedB = applyMock.commits[0].updates.find(u => u.id === 'facebook_border_2');
+  assert.deepEqual(updatedA.not_duplicate_of, ['facebook_border_2']);
+  assert.deepEqual(updatedB.not_duplicate_of, ['meetup_border_1']);
+});

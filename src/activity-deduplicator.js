@@ -302,7 +302,7 @@ function isCanonicalOrganizerMatch(a, b) {
   return true;
 }
 
-function isSuppressedDuplicatePair(a, b) {
+export function isSuppressedDuplicatePair(a, b) {
   const listA = Array.isArray(a?.not_duplicate_of) ? a.not_duplicate_of : [];
   const listB = Array.isArray(b?.not_duplicate_of) ? b.not_duplicate_of : [];
   if (listA.length === 0 && listB.length === 0) return false;
@@ -760,7 +760,7 @@ function flagBorderlineDoc(doc, candidate, dirtyIds, borderlinePairs) {
   return updatedDoc;
 }
 
-function mergeClusterPair(survivor, doc) {
+export function mergeClusterPair(survivor, doc) {
   const survivorCuratedCount = Array.isArray(survivor.curated_fields) ? survivor.curated_fields.length : 0;
   const docCuratedCount = Array.isArray(doc.curated_fields) ? doc.curated_fields.length : 0;
   const preferDocAsCuratedAnchor =
@@ -795,6 +795,17 @@ function mergeClusterPair(survivor, doc) {
  * @param {Array<object>} [existingActivities=[]]
  * @returns {object} Deduplication plan with clusters, borderlinePairs, updates, deletes, and stats
  */
+export function compareActivitySurvivorOrder(a, b) {
+  const aMs = toCreatedAtMillis(a?.created_at);
+  const bMs = toCreatedAtMillis(b?.created_at);
+  if (aMs !== bMs) return aMs < bMs ? -1 : 1;
+
+  const curationDiff = Number(b?.needs_review === false) - Number(a?.needs_review === false);
+  if (curationDiff !== 0) return curationDiff;
+
+  return String(a?.id || '').localeCompare(String(b?.id || ''));
+}
+
 export function planActivityDeduplication(existingActivities = []) {
   const count = Array.isArray(existingActivities) ? existingActivities.length : 0;
   if (count <= 1) {
@@ -816,16 +827,7 @@ export function planActivityDeduplication(existingActivities = []) {
     };
   }
 
-  const sorted = [...existingActivities].sort((a, b) => {
-    const aMs = toCreatedAtMillis(a?.created_at);
-    const bMs = toCreatedAtMillis(b?.created_at);
-    if (aMs !== bMs) return aMs < bMs ? -1 : 1;
-
-    const curationDiff = Number(b?.needs_review === false) - Number(a?.needs_review === false);
-    if (curationDiff !== 0) return curationDiff;
-
-    return String(a?.id || '').localeCompare(String(b?.id || ''));
-  });
+  const sorted = [...existingActivities].sort(compareActivitySurvivorOrder);
 
   const catalog = [];
   const clustersBySurvivorId = new Map();

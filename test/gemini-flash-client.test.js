@@ -331,4 +331,113 @@ describe('Gemini Flash Client (Issue #54)', () => {
       reason: 'transient_error'
     });
   });
+
+  it('Seam 5 (Issue #78): reviewDuplicateActivityPairs sends rubric + stored fields with strict JSON schema and handles empty/malformed responses', async () => {
+    const requests = [];
+    const client = createGeminiFlashClient({
+      apiKey: 'test-key',
+      fetchFn: async (url, init) => {
+        requests.push({ url, body: JSON.parse(init.body) });
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              candidates: [{
+                content: {
+                  parts: [{
+                    text: JSON.stringify({
+                      verdicts: [
+                        {
+                          pair_id: 'act_1::act_2',
+                          verdict: 'duplicate',
+                          confidence: 'high',
+                          reason: 'Same weekly Tuesday social badminton session at Loftus.'
+                        }
+                      ]
+                    })
+                  }]
+                }
+              }]
+            };
+          }
+        };
+      },
+      logger: { warn() {}, error() {} }
+    });
+
+    const empty = await client.reviewDuplicateActivityPairs({ pairs: [] });
+    assert.deepEqual(empty, { verdicts: [] });
+    assert.equal(requests.length, 0);
+
+    const result = await client.reviewDuplicateActivityPairs({
+      pairs: [
+        {
+          pairId: 'act_1::act_2',
+          activity: {
+            id: 'act_1',
+            title: 'Tuesday Social Badminton',
+            category: 'sports',
+            schedule: { recurrence: 'weekly', weekday: 'Tuesday', start_time: '19:00', end_time: '21:00' },
+            venue: { name: 'Loftus Recreation Centre', suburb: 'Leederville' },
+            organizer: { name: 'Perth Social Badminton' },
+            source: 'meetup',
+            source_url: 'https://meetup.com/badminton-1'
+          },
+          candidate: {
+            id: 'act_2',
+            title: 'Social Badminton - Tue Night',
+            category: 'sports',
+            schedule: { recurrence: 'none', start_date: '2026-12-01', start_time: '19:00' },
+            venue: { name: 'Loftus Rec Centre', suburb: 'Leederville' },
+            organizer: { name: 'Perth Social Badminton' },
+            source: 'eventbrite',
+            source_url: 'https://eventbrite.com.au/e/badminton-2'
+          }
+        }
+      ]
+    });
+
+    assert.equal(requests.length, 1);
+    const body = requests[0].body;
+    const promptText = body.contents[0].parts[0].text;
+    assert.match(promptText, /Tuesday Social Badminton/);
+    assert.match(promptText, /Social Badminton - Tue Night/);
+    assert.match(promptText, /cross-source/i);
+    assert.match(promptText, /skill level/i);
+    assert.match(promptText, /age group/i);
+    assert.match(promptText, /gender/i);
+    assert.match(promptText, /concurrent/i);
+    assert.match(promptText, /low/i);
+
+    const schema = body.generationConfig.responseSchema;
+    assert.equal(body.generationConfig.responseMimeType, 'application/json');
+    assert.ok(schema.properties.verdicts);
+    assert.deepEqual(schema.properties.verdicts.items.properties.verdict.enum, ['duplicate', 'distinct']);
+    assert.deepEqual(schema.properties.verdicts.items.properties.confidence.enum, ['high', 'medium', 'low']);
+
+    assert.equal(result.verdicts.length, 1);
+    assert.deepEqual(result.verdicts[0], {
+      pair_id: 'act_1::act_2',
+      verdict: 'duplicate',
+      confidence: 'high',
+      reason: 'Same weekly Tuesday social badminton session at Loftus.'
+    });
+
+    const malformedClient = createGeminiFlashClient({
+      apiKey: 'test-key',
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return { candidates: [{ content: { parts: [{ text: '{not json' }] } }] };
+        }
+      }),
+      logger: { warn() {}, error() {} }
+    });
+    const malformed = await malformedClient.reviewDuplicateActivityPairs({
+      pairs: [{ pairId: 'a::b', activity: { id: 'a', title: 'A' }, candidate: { id: 'b', title: 'B' } }]
+    });
+    assert.deepEqual(malformed, { verdicts: [] });
+  });
 });

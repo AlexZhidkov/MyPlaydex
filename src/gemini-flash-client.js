@@ -81,6 +81,109 @@ export const ACTIVITY_EXTRACTION_RESPONSE_SCHEMA = {
   required: ['activities']
 };
 
+export const DUPLICATE_REVIEW_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    verdicts: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          pair_id: { type: 'STRING' },
+          verdict: { type: 'STRING', enum: ['duplicate', 'distinct'] },
+          confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
+          reason: { type: 'STRING' }
+        },
+        required: ['pair_id', 'verdict', 'confidence', 'reason']
+      }
+    }
+  },
+  required: ['verdicts']
+};
+
+function summarizeActivityForDuplicateReview(activity = {}) {
+  const description = typeof activity.description === 'string'
+    ? activity.description.replace(/\s+/g, ' ').trim().slice(0, 400)
+    : null;
+
+  return {
+    id: activity.id || null,
+    title: activity.title || null,
+    description: description || null,
+    category: activity.category || null,
+    subcategory: activity.subcategory || null,
+    schedule: activity.schedule
+      ? {
+          recurrence: activity.schedule.recurrence || 'none',
+          weekday: activity.schedule.weekday || null,
+          start_date: activity.schedule.start_date || null,
+          end_date: activity.schedule.end_date || null,
+          start_time: activity.schedule.start_time || null,
+          end_time: activity.schedule.end_time || null
+        }
+      : null,
+    venue: activity.venue
+      ? {
+          id: activity.venue.id || null,
+          name: activity.venue.name || null,
+          suburb: activity.venue.suburb || null,
+          address: activity.venue.address || null
+        }
+      : null,
+    organizer: activity.organizer
+      ? {
+          id: activity.organizer.id || null,
+          name: activity.organizer.name || null
+        }
+      : null,
+    cost: activity.cost
+      ? {
+          is_free: activity.cost.is_free ?? null,
+          description: activity.cost.description || null
+        }
+      : null,
+    demographics: activity.demographics || null,
+    source: activity.source || null,
+    source_url: activity.source_url || null
+  };
+}
+
+export function buildDuplicatePairId(activityId, candidateId) {
+  return `${activityId}::${candidateId}`;
+}
+
+function buildDuplicateReviewPrompt(pairs = []) {
+  const serializedPairs = pairs.map((pair, idx) => ({
+    pair_id: pair.pairId || buildDuplicatePairId(pair.activity?.id || idx, pair.candidate?.id || idx),
+    activity_a: summarizeActivityForDuplicateReview(pair.activity),
+    activity_b: summarizeActivityForDuplicateReview(pair.candidate)
+  }));
+
+  return [
+    'You are reviewing borderline duplicate Activity pairs for MyPlaydex (an amateur sports, fitness, cultural, and community activity discovery platform in Greater Perth, Western Australia).',
+    'Evaluate ONLY the stored Firestore fields provided below. Do not assume or invent external page details.',
+    '',
+    'Rubric:',
+    '- Return verdict "duplicate" for:',
+    '  * Cross-source matches of the same Activity (e.g., listed on Eventbrite, Humanitix, Meetup, Facebook, council, venue, or organizer website).',
+    '  * Minor title, punctuation, or time/end-time wording variance for the same session at the same Venue.',
+    '  * A dated occurrence of the same weekly recurring Activity at the same Venue and time.',
+    '- Return verdict "distinct" for:',
+    '  * Different skill levels (e.g., Beginner vs Intermediate/Advanced).',
+    '  * Different age groups (e.g., Kids/Juniors vs Adults/Seniors).',
+    '  * Different gender divisions (e.g., Men\'s vs Women\'s vs Mixed).',
+    '  * Concurrent multi-room, multi-court, or separate-class sessions at the same Venue.',
+    '  * Distinct dates of a multi-date series or separate sessions.',
+    '- Confidence tiers:',
+    '  * "high" or "medium": Stored fields clearly support "duplicate" or "distinct".',
+    '  * "low": Stored fields are sparse, truncated, or ambiguous so a human Admin should inspect the external links.',
+    '- Provide a concise 1-sentence reason for every pair.',
+    '',
+    'Pairs JSON:',
+    JSON.stringify(serializedPairs, null, 2)
+  ].join('\n');
+}
+
 function buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst }) {
   const truncated = markdown.length > DEFAULT_MAX_MARKDOWN_CHARS
     ? markdown.slice(0, DEFAULT_MAX_MARKDOWN_CHARS)
@@ -143,32 +246,18 @@ export function createGeminiFlashClient({
     : DEFAULT_GEMINI_RETRY_BASE_DELAY_MS;
   const effectiveSleep = typeof sleepFn === 'function' ? sleepFn : defaultSleep;
 
-  async function extractActivitiesFromMarkdown({
-    markdown = '',
-    sourceUrl = '',
-    organizerName = '',
-    venueName = '',
-    todayAwst = ''
-  } = {}) {
-    if (typeof markdown !== 'string' || !markdown.trim()) {
-      return { activities: [] };
-    }
-
+  async function generateStructuredJson({ prompt, responseSchema, contextLabel = 'unknown' }) {
     const endpoint = `${normalizedBaseUrl}/models/${encodeURIComponent(cleanModel)}:generateContent`;
     const requestBody = JSON.stringify({
       contents: [
         {
           role: 'user',
-          parts: [
-            {
-              text: buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst })
-            }
-          ]
+          parts: [{ text: prompt }]
         }
       ],
       generationConfig: {
         responseMimeType: 'application/json',
-        responseSchema: ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
+        responseSchema,
         temperature: 0.1
       }
     });
@@ -206,7 +295,7 @@ export function createGeminiFlashClient({
       if (err.retryable && attempt < effectiveMaxRetries) {
         const delayMs = effectiveRetryBaseDelayMs * (2 ** attempt);
         logger?.warn?.(
-          `[Gemini Flash] Transient HTTP ${response.status} for ${sourceUrl || 'unknown'}; retrying in ${delayMs}ms (attempt ${attempt + 1}/${effectiveMaxRetries})`
+          `[Gemini Flash] Transient HTTP ${response.status} for ${contextLabel}; retrying in ${delayMs}ms (attempt ${attempt + 1}/${effectiveMaxRetries})`
         );
         await effectiveSleep(delayMs);
         continue;
@@ -222,22 +311,55 @@ export function createGeminiFlashClient({
       .trim();
 
     if (!rawText) {
-      return { activities: [] };
+      return null;
     }
 
     try {
-      const parsed = JSON.parse(rawText);
-      const activities = Array.isArray(parsed?.activities) ? parsed.activities : [];
-      return { activities };
+      return JSON.parse(rawText);
     } catch (err) {
-      logger?.warn?.(`[Gemini Flash] Failed to parse structured JSON response for ${sourceUrl}: ${err.message}`);
+      logger?.warn?.(`[Gemini Flash] Failed to parse structured JSON response for ${contextLabel}: ${err.message}`);
+      return null;
+    }
+  }
+
+  async function extractActivitiesFromMarkdown({
+    markdown = '',
+    sourceUrl = '',
+    organizerName = '',
+    venueName = '',
+    todayAwst = ''
+  } = {}) {
+    if (typeof markdown !== 'string' || !markdown.trim()) {
       return { activities: [] };
     }
+
+    const parsed = await generateStructuredJson({
+      prompt: buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst }),
+      responseSchema: ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
+      contextLabel: sourceUrl || 'unknown'
+    });
+    const activities = Array.isArray(parsed?.activities) ? parsed.activities : [];
+    return { activities };
+  }
+
+  async function reviewDuplicateActivityPairs({ pairs = [] } = {}) {
+    if (!Array.isArray(pairs) || pairs.length === 0) {
+      return { verdicts: [] };
+    }
+
+    const parsed = await generateStructuredJson({
+      prompt: buildDuplicateReviewPrompt(pairs),
+      responseSchema: DUPLICATE_REVIEW_RESPONSE_SCHEMA,
+      contextLabel: `duplicate-review (${pairs.length} pairs)`
+    });
+    const verdicts = Array.isArray(parsed?.verdicts) ? parsed.verdicts : [];
+    return { verdicts };
   }
 
   return {
     model: cleanModel,
-    extractActivitiesFromMarkdown
+    extractActivitiesFromMarkdown,
+    reviewDuplicateActivityPairs
   };
 }
 
