@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { createFileCacheStore } from '../src/file-cache.js';
+import { createGeminiFlashClient } from '../src/gemini-flash-client.js';
 import {
   DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
   DEFAULT_FAILURE_BACKOFF_MS,
@@ -1191,5 +1192,366 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(await midRunCache.read('drip_checkpoint|https://club1.org.au/'), null);
     assert.equal(await midRunCache.read('drip_checkpoint|https://club2.org.au/'), null);
     assert.equal(await midRunCache.read('drip_checkpoint|https://club3.org.au/'), null);
+  });
+
+  it('Seam 14 (Issue #71): emits startup warning when Gemini is unconfigured and logs llmEnabled, llmCalls, failedDomains, and dnsDeadDomains in run summary', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-obs-'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_dead', name: 'Dead Organizer', website: 'https://dead-obs.org.au/' },
+      { id: 'org_fail', name: 'Fail Organizer', website: 'https://fail-obs.org.au/' },
+      { id: 'org_ok', name: 'OK Organizer', website: 'https://ok-obs.org.au/' }
+    ];
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+
+    const firecrawlClient = {
+      async map(url) {
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        if (url.includes('fail-obs.org.au')) {
+          throw new Error('Firecrawl /v2/scrape HTTP 502: timeout');
+        }
+        return {
+          url,
+          html: '<html><body><p>Tuesday Social Tennis 7pm</p></body></html>',
+          markdown: '# Tuesday Social Tennis 7pm',
+          links: []
+        };
+      },
+      async flushCache() {}
+    };
+
+    const dnsLookup = async (hostname) => {
+      if (hostname === 'dead-obs.org.au') {
+        const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.code = 'ENOTFOUND';
+        throw err;
+      }
+      return { address: '93.184.216.34', family: 4 };
+    };
+
+    // 1. Unconfigured Gemini -> explicit startup warning + llmEnabled=false in summary log & return object
+    const unsetLogs = [];
+    const unsetWarnings = [];
+    const unsetSummary = await main(
+      ['--apply', '--max-domains', '3', '--no-pdf-seeds', '--no-directories'],
+      { FIRECRAWL_LOCAL_URL: 'http://127.0.0.1:3002' },
+      {
+        adapter: createMemoryAdapter({ organizers, venues }),
+        firecrawlClient,
+        dnsLookup,
+        cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-unset.json')),
+        logger: {
+          log: msg => unsetLogs.push(msg),
+          warn: msg => unsetWarnings.push(msg),
+          error: () => {}
+        }
+      }
+    );
+
+    assert.ok(unsetWarnings.some(w => /GEMINI_API_KEY/i.test(w) && /JSON-LD/i.test(w)));
+    assert.equal(unsetSummary.llmEnabled, false);
+    assert.equal(unsetSummary.llmCalls, 0);
+    assert.equal(unsetSummary.failedDomains, 1);
+    assert.equal(unsetSummary.dnsDeadDomains, 1);
+    const unsetSummaryLine = unsetLogs.find(l => l.includes('[Organizer Website Sync] Domains:'));
+    assert.ok(unsetSummaryLine);
+    assert.match(unsetSummaryLine, /llmEnabled=false/);
+    assert.match(unsetSummaryLine, /llmCalls=0/);
+    assert.match(unsetSummaryLine, /failedDomains=1/);
+    assert.match(unsetSummaryLine, /dnsDeadDomains=1/);
+
+    // 2. Configured Gemini -> NO startup warning + llmEnabled=true, llmCalls=1 in summary log & return object
+    const enabledLogs = [];
+    const enabledWarnings = [];
+    const enabledSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          return {
+            activities: [{
+              title: 'Tuesday Social Tennis',
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '19:00',
+              venue_name: 'Kings Park',
+              is_noise: false,
+              confidence: 'high'
+            }]
+          };
+        }
+      },
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-enabled.json')),
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 3, now },
+      logger: {
+        log: msg => enabledLogs.push(msg),
+        warn: msg => enabledWarnings.push(msg),
+        error: () => {}
+      }
+    });
+
+    assert.equal(enabledWarnings.some(w => /GEMINI_API_KEY/i.test(w)), false);
+    assert.equal(enabledSummary.llmEnabled, true);
+    assert.equal(enabledSummary.llmCalls, 1);
+    assert.equal(enabledSummary.failedDomains, 1);
+    assert.equal(enabledSummary.dnsDeadDomains, 1);
+    const enabledSummaryLine = enabledLogs.find(l => l.includes('[Organizer Website Sync] Domains:'));
+    assert.ok(enabledSummaryLine);
+    assert.match(enabledSummaryLine, /llmEnabled=true/);
+    assert.match(enabledSummaryLine, /llmCalls=1/);
+    assert.match(enabledSummaryLine, /failedDomains=1/);
+    assert.match(enabledSummaryLine, /dnsDeadDomains=1/);
+  });
+
+  it('Seam 15 (Issue #71): records llmEnabled on drip checkpoints and invalidates legacy/false zero-yield checkpoints when Gemini is enabled', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-llmenabled-cp-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const nowMs = now.getTime();
+    const fiveDaysAgo = new Date(nowMs - 5 * 24 * 60 * 60 * 1000).toISOString();
+
+    // 1. Legacy zero-yield checkpoint (lacking llmEnabled)
+    await cacheStore.write('drip_checkpoint|https://zero-legacy.org.au/', {
+      lastCrawledAt: fiveDaysAgo,
+      lastYieldCount: 0
+    });
+    // 2. Explicit llmEnabled: false zero-yield checkpoint
+    await cacheStore.write('drip_checkpoint|https://zero-no-llm.org.au/', {
+      lastCrawledAt: fiveDaysAgo,
+      lastYieldCount: 0,
+      llmEnabled: false
+    });
+    // 3. Explicit llmEnabled: true zero-yield checkpoint (must still wait 30 days)
+    await cacheStore.write('drip_checkpoint|https://zero-with-llm.org.au/', {
+      lastCrawledAt: fiveDaysAgo,
+      lastYieldCount: 0,
+      llmEnabled: true
+    });
+    // 4. Productive checkpoint lacking llmEnabled (must still respect 7-day productive cooldown)
+    await cacheStore.write('drip_checkpoint|https://prod-legacy.org.au/', {
+      lastCrawledAt: fiveDaysAgo,
+      lastYieldCount: 2
+    });
+
+    const organizers = [
+      { id: 'org_zero_legacy', name: 'Zero Legacy', website: 'https://zero-legacy.org.au/' },
+      { id: 'org_zero_no_llm', name: 'Zero No LLM', website: 'https://zero-no-llm.org.au/' },
+      { id: 'org_zero_with_llm', name: 'Zero With LLM', website: 'https://zero-with-llm.org.au/' },
+      { id: 'org_prod_legacy', name: 'Prod Legacy', website: 'https://prod-legacy.org.au/' }
+    ];
+
+    // With llmEnabled: false -> all 4 remain in backoff
+    const targetsWithoutLlm = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      cacheStore,
+      now,
+      llmEnabled: false
+    });
+    assert.deepEqual(targetsWithoutLlm, []);
+
+    // With llmEnabled: true -> zero-yield checkpoints lacking llmEnabled: true become eligible
+    const targetsWithLlm = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      cacheStore,
+      now,
+      llmEnabled: true
+    });
+    assert.deepEqual(
+      targetsWithLlm.map(t => t.organizer.id).sort(),
+      ['org_zero_legacy', 'org_zero_no_llm']
+    );
+
+    // runOrganizerWebsiteSync persists llmEnabled: false when Gemini is disabled,
+    // and llmEnabled: true when Gemini is enabled
+    const syncCache = createFileCacheStore(path.join(tmpDir, 'sync-cache.json'));
+    const firecrawlClient = {
+      async map(url) {
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        return { url, html: '<html><body>Brochure</body></html>', markdown: '# Brochure', links: [] };
+      },
+      async flushCache() {}
+    };
+
+    await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({
+        organizers: [{ id: 'org_1', name: 'Organizer 1', website: 'https://club1-cp.org.au/' }]
+      }),
+      firecrawlClient,
+      geminiClient: null,
+      cacheStore: syncCache,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    const cpWithoutLlm = await syncCache.read('drip_checkpoint|https://club1-cp.org.au/');
+    assert.equal(cpWithoutLlm.llmEnabled, false);
+    assert.equal(cpWithoutLlm.lastYieldCount, 0);
+
+    // Re-running with Gemini enabled picks up club1-cp immediately and updates checkpoint to llmEnabled: true
+    const rerunSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({
+        organizers: [{ id: 'org_1', name: 'Organizer 1', website: 'https://club1-cp.org.au/' }]
+      }),
+      firecrawlClient,
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          return { activities: [] };
+        }
+      },
+      cacheStore: syncCache,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(rerunSummary.processedDomains, 1);
+    const cpWithLlm = await syncCache.read('drip_checkpoint|https://club1-cp.org.au/');
+    assert.equal(cpWithLlm.llmEnabled, true);
+    assert.equal(cpWithLlm.lastYieldCount, 0);
+  });
+
+  it('Seam 16 (Issue #71): skips 30-day zero-yield checkpoint on LLM failure and trips per-run circuit breaker on 401/403/429', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-llm-cb-'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+    const organizers = [
+      { id: 'org_1', name: 'Organizer 1', website: 'https://club1-cb.org.au/' },
+      { id: 'org_2', name: 'Organizer 2', website: 'https://club2-cb.org.au/' },
+      { id: 'org_3', name: 'Organizer 3', website: 'https://club3-cb.org.au/' }
+    ];
+
+    const firecrawlClient = {
+      async map(url) {
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        return {
+          url,
+          html: '<html><body><p>Tuesday Social Badminton 7pm</p></body></html>',
+          markdown: '# Tuesday Social Badminton 7pm',
+          links: []
+        };
+      },
+      async flushCache() {}
+    };
+
+    // 1. Transient 503 on org_1 -> does NOT checkpoint org_1 as 30-day zero-yield, does NOT trip circuit breaker
+    const transientCache = createFileCacheStore(path.join(tmpDir, 'transient-cache.json'));
+    let transientCalls = 0;
+    const transientSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: organizers.slice(0, 2), venues }),
+      firecrawlClient,
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          transientCalls += 1;
+          if (transientCalls === 1) {
+            const err = new Error('Gemini Flash HTTP 503: Service Unavailable');
+            err.status = 503;
+            throw err;
+          }
+          return {
+            activities: [{
+              title: 'Tuesday Social Badminton',
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '19:00',
+              venue_name: 'Kings Park',
+              is_noise: false,
+              confidence: 'high'
+            }]
+          };
+        }
+      },
+      cacheStore: transientCache,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 2, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(transientCalls, 2);
+    assert.equal(transientSummary.llmCalls, 2);
+    assert.equal(transientSummary.llmFailures, 1);
+    assert.equal(transientSummary.llmCircuitBreakerTripped, false);
+    assert.equal(transientSummary.upsertedCount, 1);
+    assert.equal(await transientCache.read('drip_checkpoint|https://club1-cb.org.au/'), null);
+    const club2Cp = await transientCache.read('drip_checkpoint|https://club2-cb.org.au/');
+    assert.equal(club2Cp.lastYieldCount, 1);
+    assert.equal(club2Cp.llmEnabled, true);
+
+    // 2. Fatal auth errors (401 and 403) trip the per-run circuit breaker and skip subsequent LLM calls & 0-yield checkpoints
+    for (const authStatus of [401, 403]) {
+      const authCache = createFileCacheStore(path.join(tmpDir, `auth-${authStatus}-cache.json`));
+      let authCalls = 0;
+      const authSummary = await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({ organizers, venues }),
+        firecrawlClient,
+        geminiClient: {
+          async extractActivitiesFromMarkdown() {
+            authCalls += 1;
+            const err = new Error(`Gemini Flash HTTP ${authStatus}: Unauthorized`);
+            err.status = authStatus;
+            throw err;
+          }
+        },
+        cacheStore: authCache,
+        dnsLookup: okDnsLookup,
+        options: { dryRun: false, maxDomains: 3, now },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+
+      assert.equal(authCalls, 1);
+      assert.equal(authSummary.llmCalls, 1);
+      assert.equal(authSummary.llmFailures, 1);
+      assert.equal(authSummary.llmCircuitBreakerTripped, true);
+      assert.equal(authSummary.llmCircuitBreakerReason, 'auth_error');
+      assert.equal(await authCache.read('drip_checkpoint|https://club1-cb.org.au/'), null);
+      assert.equal(await authCache.read('drip_checkpoint|https://club2-cb.org.au/'), null);
+      assert.equal(await authCache.read('drip_checkpoint|https://club3-cb.org.au/'), null);
+    }
+
+    // 3. End-to-end with real createGeminiFlashClient returning persistent 429:
+    // retries 1st domain (3 fetch calls), trips circuit breaker on persistent 429, skips 2nd & 3rd domains
+    const quotaCache = createFileCacheStore(path.join(tmpDir, 'quota-cache.json'));
+    let fetchCalls = 0;
+    const sleepCalls = [];
+    const realQuotaClient = createGeminiFlashClient({
+      apiKey: 'test-key',
+      sleepFn: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      fetchFn: async () => {
+        fetchCalls += 1;
+        return { ok: false, status: 429, async text() { return 'Quota exceeded'; } };
+      },
+      logger: { warn() {}, error() {} }
+    });
+
+    const quotaSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      geminiClient: realQuotaClient,
+      cacheStore: quotaCache,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 3, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(fetchCalls, 3);
+    assert.deepEqual(sleepCalls, [500, 1000]);
+    assert.equal(quotaSummary.llmCalls, 1);
+    assert.equal(quotaSummary.llmFailures, 1);
+    assert.equal(quotaSummary.llmCircuitBreakerTripped, true);
+    assert.equal(quotaSummary.llmCircuitBreakerReason, 'quota_exceeded');
+    assert.equal(await quotaCache.read('drip_checkpoint|https://club1-cb.org.au/'), null);
+    assert.equal(await quotaCache.read('drip_checkpoint|https://club2-cb.org.au/'), null);
+    assert.equal(await quotaCache.read('drip_checkpoint|https://club3-cb.org.au/'), null);
   });
 });

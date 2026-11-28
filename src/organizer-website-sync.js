@@ -37,7 +37,7 @@ import {
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { classifyGeminiError, createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
@@ -341,6 +341,7 @@ async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage
     websiteUrl: target.websiteUrl,
     ...(prev?.lastCrawledAt ? { lastCrawledAt: prev.lastCrawledAt } : {}),
     ...(Number.isFinite(prev?.lastYieldCount) ? { lastYieldCount: prev.lastYieldCount } : {}),
+    ...(typeof prev?.llmEnabled === 'boolean' ? { llmEnabled: prev.llmEnabled } : {}),
     lastFailedAt: now.toISOString(),
     consecutiveFailures: prevFailures + 1,
     lastError: String(errorMessage || 'scrape_failed').slice(0, 240)
@@ -362,6 +363,7 @@ async function readDripTargetBackoffState({
   nowMs,
   force,
   refresh,
+  llmEnabled = false,
   productiveCooldownMs,
   zeroYieldBackoffMs,
   failureBackoffMs = DEFAULT_FAILURE_BACKOFF_MS,
@@ -371,6 +373,7 @@ async function readDripTargetBackoffState({
   const lastCrawledAtMs = checkpoint?.lastCrawledAt ? Date.parse(checkpoint.lastCrawledAt) : -Infinity;
   const lastFailedAtMs = checkpoint?.lastFailedAt ? Date.parse(checkpoint.lastFailedAt) : -Infinity;
   const lastYieldCount = Number.isFinite(checkpoint?.lastYieldCount) ? checkpoint.lastYieldCount : null;
+  const checkpointLlmEnabled = checkpoint?.llmEnabled === true;
   const consecutiveFailures = Number.isFinite(checkpoint?.consecutiveFailures) ? checkpoint.consecutiveFailures : 0;
   const lastError = typeof checkpoint?.lastError === 'string' ? checkpoint.lastError : '';
   const lastAttemptAtMs = Math.max(
@@ -380,10 +383,10 @@ async function readDripTargetBackoffState({
 
   if (!force && !refresh) {
     if (Number.isFinite(lastCrawledAtMs)) {
-      const cooldownMs = (lastYieldCount !== null && lastYieldCount > 0)
-        ? productiveCooldownMs
-        : zeroYieldBackoffMs;
-      if ((nowMs - lastCrawledAtMs) < cooldownMs) {
+      const isProductive = lastYieldCount !== null && lastYieldCount > 0;
+      const invalidatedByLlmUpgrade = !isProductive && llmEnabled && !checkpointLlmEnabled;
+      const cooldownMs = isProductive ? productiveCooldownMs : zeroYieldBackoffMs;
+      if (!invalidatedByLlmUpgrade && (nowMs - lastCrawledAtMs) < cooldownMs) {
         return { skip: true, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
       }
     }
@@ -420,6 +423,7 @@ export async function selectDripOrganizerTargets({
   now = new Date(),
   force = false,
   refresh = false,
+  llmEnabled = false,
   organizerId = undefined,
   maxDomains = DEFAULT_MAX_DOMAINS,
   productiveCooldownMs = DEFAULT_PRODUCTIVE_COOLDOWN_MS,
@@ -458,6 +462,7 @@ export async function selectDripOrganizerTargets({
       nowMs,
       force,
       refresh,
+      llmEnabled,
       productiveCooldownMs,
       zeroYieldBackoffMs,
       failureBackoffMs,
@@ -499,6 +504,7 @@ export async function selectDripOrganizerTargets({
         nowMs,
         force,
         refresh,
+        llmEnabled,
         productiveCooldownMs,
         zeroYieldBackoffMs,
         failureBackoffMs,
@@ -542,6 +548,7 @@ export async function selectDripOrganizerTargets({
         nowMs,
         force,
         refresh,
+        llmEnabled,
         productiveCooldownMs,
         zeroYieldBackoffMs,
         failureBackoffMs,
@@ -801,6 +808,7 @@ export async function runOrganizerWebsiteSync({
   const maxUrlsPerDomain = options.maxUrlsPerDomain ?? DEFAULT_MAX_URLS_PER_DOMAIN;
   const maxPreflightRejections = options.maxPreflightRejections ?? (maxDomains * DEFAULT_PREFLIGHT_REJECTION_MULTIPLIER);
   const now = options.now instanceof Date ? options.now : (options.now ? new Date(options.now) : new Date());
+  const llmEnabled = Boolean(geminiClient);
 
   if (!firecrawlClient) {
     logger?.warn?.('[Organizer Website Sync] FIRECRAWL_LOCAL_URL is unset or Firecrawl client is disabled; skipping run cleanly.');
@@ -808,6 +816,7 @@ export async function runOrganizerWebsiteSync({
       firecrawlAvailable: false,
       skippedReason: 'firecrawl_unconfigured',
       dryRun,
+      llmEnabled,
       eligibleDomains: 0,
       processedDomains: 0,
       preflightRejectedDomains: 0,
@@ -818,6 +827,10 @@ export async function runOrganizerWebsiteSync({
       scrapedUrls: 0,
       failedDomains: 0,
       llmFallbackCalls: 0,
+      llmCalls: 0,
+      llmFailures: 0,
+      llmCircuitBreakerTripped: false,
+      llmCircuitBreakerReason: null,
       extractedCount: 0,
       validCount: 0,
       upsertedCount: 0,
@@ -826,6 +839,10 @@ export async function runOrganizerWebsiteSync({
       wouldDeleteIds: [],
       wouldPruneIds: []
     };
+  }
+
+  if (!llmEnabled) {
+    logger?.warn?.('[Organizer Website Sync] GEMINI_API_KEY is unset or Gemini Flash client is unavailable; running in JSON-LD-only mode (Markdown/PDF LLM extraction disabled).');
   }
 
   const [organizersCatalog, venuesCatalog, initialActivities] = await Promise.all([
@@ -871,6 +888,7 @@ export async function runOrganizerWebsiteSync({
     now,
     force,
     refresh,
+    llmEnabled,
     organizerId: options.organizer,
     maxDomains: maxDomains + maxPreflightRejections,
     ...(options.skipDomains !== undefined ? { skipDomains: options.skipDomains } : {})
@@ -885,6 +903,9 @@ export async function runOrganizerWebsiteSync({
   let scrapedUrls = 0;
   let failedDomains = 0;
   let llmFallbackCalls = 0;
+  let llmFailures = 0;
+  let llmCircuitBreakerTripped = false;
+  let llmCircuitBreakerReason = null;
   let extractedCount = 0;
   const validActivities = [];
   const cleanUrlSourceKeys = new Map();
@@ -920,6 +941,7 @@ export async function runOrganizerWebsiteSync({
         firecrawlAvailable: true,
         skippedReason: 'dns_outage',
         dryRun,
+        llmEnabled,
         harvestedDomainsCount: harvestedDomains.length,
         eligibleDomains: targets.length,
         processedDomains: 0,
@@ -931,6 +953,10 @@ export async function runOrganizerWebsiteSync({
         scrapedUrls: 0,
         failedDomains: 0,
         llmFallbackCalls: 0,
+        llmCalls: 0,
+        llmFailures: 0,
+        llmCircuitBreakerTripped: false,
+        llmCircuitBreakerReason: null,
         extractedCount: 0,
         validCount: 0,
         upsertedCount: 0,
@@ -1001,6 +1027,8 @@ export async function runOrganizerWebsiteSync({
       mappedUrls += candidateUrls.length;
       let domainYield = 0;
       let domainHadScrapeSuccess = false;
+      let domainHadLlmFailure = false;
+      let domainSkippedLlmDueToCircuitBreaker = false;
       let lastDomainError = '';
       let hadLocalSidecarError = false;
 
@@ -1029,20 +1057,34 @@ export async function runOrganizerWebsiteSync({
             now
           });
           if (rawActivities.length === 0 && geminiClient && typeof scraped?.markdown === 'string' && scraped.markdown.trim()) {
-            llmFallbackCalls += 1;
-            try {
-              rawActivities = await extractMarkdownActivities({
-                markdown: scraped.markdown,
-                scrapedUrl: candidateUrl,
-                organizer: target.organizer,
-                geminiClient,
-                now,
-                logger,
-                throwOnError: true
-              });
-            } catch {
-              llmFailed = true;
-              rawActivities = [];
+            if (llmCircuitBreakerTripped) {
+              domainSkippedLlmDueToCircuitBreaker = true;
+            } else {
+              llmFallbackCalls += 1;
+              try {
+                rawActivities = await extractMarkdownActivities({
+                  markdown: scraped.markdown,
+                  scrapedUrl: candidateUrl,
+                  organizer: target.organizer,
+                  geminiClient,
+                  now,
+                  logger,
+                  throwOnError: true
+                });
+              } catch (err) {
+                llmFailed = true;
+                domainHadLlmFailure = true;
+                llmFailures += 1;
+                rawActivities = [];
+                const classification = classifyGeminiError(err);
+                if (classification.tripCircuitBreaker && !llmCircuitBreakerTripped) {
+                  llmCircuitBreakerTripped = true;
+                  llmCircuitBreakerReason = classification.reason;
+                  logger?.warn?.(
+                    `[Organizer Website Sync] Tripping per-run Gemini Flash circuit breaker (${classification.reason}, HTTP ${classification.status}); skipping further LLM calls for this run.`
+                  );
+                }
+              }
             }
           }
           extractedCount += rawActivities.length;
@@ -1090,6 +1132,10 @@ export async function runOrganizerWebsiteSync({
             errorMessage: lastDomainError || 'scrape_failed'
           });
         }
+      } else if (domainYield === 0 && (domainHadLlmFailure || domainSkippedLlmDueToCircuitBreaker)) {
+        logger?.warn?.(
+          `[Organizer Website Sync] Skipping 30-day zero-yield checkpoint for ${target.websiteUrl} due to ${domainHadLlmFailure ? 'LLM extraction failure' : 'LLM circuit breaker'}.`
+        );
       } else if (!dryRun && cacheStore) {
         await cacheStore.write(checkpointKeyForWebsite(target.websiteUrl), {
           organizerId: target.organizer.id,
@@ -1098,6 +1144,7 @@ export async function runOrganizerWebsiteSync({
           websiteUrl: target.websiteUrl,
           lastCrawledAt: now.toISOString(),
           lastYieldCount: domainYield,
+          llmEnabled: llmEnabled && !domainHadLlmFailure && !domainSkippedLlmDueToCircuitBreaker,
           lastFailedAt: null,
           consecutiveFailures: 0,
           lastError: null,
@@ -1162,13 +1209,14 @@ export async function runOrganizerWebsiteSync({
     ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedToApply.length}`
     : `Deleted: ${deletedCount}, Pruned: ${prunedCount}`;
   logger?.log?.(
-    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, ${staleLogSummary} (dryRun=${dryRun})`
+    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains} (dryRun=${dryRun})`
   );
 
   return {
     firecrawlAvailable: true,
     skippedReason: dnsOutageAborted ? 'dns_outage' : null,
     dryRun,
+    llmEnabled,
     harvestedDomainsCount: harvestedDomains.length,
     eligibleDomains: targets.length,
     processedDomains,
@@ -1180,6 +1228,10 @@ export async function runOrganizerWebsiteSync({
     scrapedUrls,
     failedDomains,
     llmFallbackCalls,
+    llmCalls: llmFallbackCalls,
+    llmFailures,
+    llmCircuitBreakerTripped,
+    llmCircuitBreakerReason,
     extractedCount,
     validCount: validActivities.length,
     upsertedCount,
@@ -1246,6 +1298,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     ? options.geminiClient
     : createGeminiFlashClientFromEnv(env, {
         fetchFn: options.fetchFn,
+        ...(options.sleepFn !== undefined ? { sleepFn: options.sleepFn } : {}),
         logger
       });
 

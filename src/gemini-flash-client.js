@@ -10,6 +10,39 @@ export const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-2.5-flash-lite';
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
 export const DEFAULT_MAX_MARKDOWN_CHARS = 30000;
+export const DEFAULT_GEMINI_MAX_RETRIES = 2;
+export const DEFAULT_GEMINI_RETRY_BASE_DELAY_MS = 500;
+export const RETRYABLE_GEMINI_HTTP_STATUSES = new Set([429, 503]);
+export const FATAL_GEMINI_AUTH_STATUSES = new Set([401, 403]);
+
+function defaultSleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Classifies a Gemini Flash error to determine whether it should trip the per-run
+ * LLM circuit breaker (`401`/`403` auth errors or persistent `429` quota errors).
+ *
+ * @param {unknown} err
+ * @returns {{ status: number | null, tripCircuitBreaker: boolean, reason: 'auth_error' | 'quota_exceeded' | 'transient_error' }}
+ */
+export function classifyGeminiError(err) {
+  let status = Number.isInteger(err?.status) ? err.status : null;
+  if (status === null && typeof err?.message === 'string') {
+    const match = err.message.match(/\bHTTP\s+(\d{3})\b/i);
+    if (match) {
+      status = parseInt(match[1], 10);
+    }
+  }
+
+  if (status !== null && FATAL_GEMINI_AUTH_STATUSES.has(status)) {
+    return { status, tripCircuitBreaker: true, reason: 'auth_error' };
+  }
+  if (status === 429) {
+    return { status, tripCircuitBreaker: true, reason: 'quota_exceeded' };
+  }
+  return { status: status ?? null, tripCircuitBreaker: false, reason: 'transient_error' };
+}
 
 export const ACTIVITY_EXTRACTION_RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -90,6 +123,9 @@ export function createGeminiFlashClient({
   baseUrl = DEFAULT_GEMINI_API_BASE_URL,
   fetchFn = globalThis.fetch,
   timeoutMs = DEFAULT_GEMINI_TIMEOUT_MS,
+  maxRetries = DEFAULT_GEMINI_MAX_RETRIES,
+  retryBaseDelayMs = DEFAULT_GEMINI_RETRY_BASE_DELAY_MS,
+  sleepFn = defaultSleep,
   logger = console
 } = {}) {
   const cleanKey = typeof apiKey === 'string' ? apiKey.trim() : '';
@@ -99,6 +135,13 @@ export function createGeminiFlashClient({
 
   const normalizedBaseUrl = String(baseUrl || DEFAULT_GEMINI_API_BASE_URL).replace(/\/+$/, '');
   const cleanModel = String(model || DEFAULT_GEMINI_FLASH_MODEL).trim();
+  const effectiveMaxRetries = Number.isFinite(maxRetries) && maxRetries >= 0
+    ? Math.floor(maxRetries)
+    : DEFAULT_GEMINI_MAX_RETRIES;
+  const effectiveRetryBaseDelayMs = Number.isFinite(retryBaseDelayMs) && retryBaseDelayMs >= 0
+    ? retryBaseDelayMs
+    : DEFAULT_GEMINI_RETRY_BASE_DELAY_MS;
+  const effectiveSleep = typeof sleepFn === 'function' ? sleepFn : defaultSleep;
 
   async function extractActivitiesFromMarkdown({
     markdown = '',
@@ -112,45 +155,64 @@ export function createGeminiFlashClient({
     }
 
     const endpoint = `${normalizedBaseUrl}/models/${encodeURIComponent(cleanModel)}:generateContent`;
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller && timeoutMs > 0
-      ? setTimeout(() => controller.abort(new Error(`Gemini Flash request timed out after ${timeoutMs}ms`)), timeoutMs)
-      : null;
+    const requestBody = JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst })
+            }
+          ]
+        }
+      ],
+      generationConfig: {
+        responseMimeType: 'application/json',
+        responseSchema: ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
+        temperature: 0.1
+      }
+    });
 
     let response;
-    try {
-      response = await fetchFn(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': cleanKey
-        },
-        body: JSON.stringify({
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst })
-                }
-              ]
-            }
-          ],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema: ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
-            temperature: 0.1
-          }
-        }),
-        ...(controller ? { signal: controller.signal } : {})
-      });
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller && timeoutMs > 0
+        ? setTimeout(() => controller.abort(new Error(`Gemini Flash request timed out after ${timeoutMs}ms`)), timeoutMs)
+        : null;
 
-    if (!response.ok) {
+      try {
+        response = await fetchFn(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': cleanKey
+          },
+          body: requestBody,
+          ...(controller ? { signal: controller.signal } : {})
+        });
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+
+      if (response.ok) {
+        break;
+      }
+
       const errorText = await response.text().catch(() => '');
-      throw new Error(`Gemini Flash HTTP ${response.status}: ${errorText.slice(0, 300)}`);
+      const err = new Error(`Gemini Flash HTTP ${response.status}: ${errorText.slice(0, 300)}`);
+      err.status = response.status;
+      err.retryable = RETRYABLE_GEMINI_HTTP_STATUSES.has(response.status);
+
+      if (err.retryable && attempt < effectiveMaxRetries) {
+        const delayMs = effectiveRetryBaseDelayMs * (2 ** attempt);
+        logger?.warn?.(
+          `[Gemini Flash] Transient HTTP ${response.status} for ${sourceUrl || 'unknown'}; retrying in ${delayMs}ms (attempt ${attempt + 1}/${effectiveMaxRetries})`
+        );
+        await effectiveSleep(delayMs);
+        continue;
+      }
+
+      throw err;
     }
 
     const payload = await response.json();
