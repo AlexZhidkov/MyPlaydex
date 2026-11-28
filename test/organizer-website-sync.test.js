@@ -1703,7 +1703,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
             <script>console.log('noise')</script>
             <noscript>Enable JS</noscript>
             <svg><circle r="5"/><text>Icon</text></svg>
-            <p>Join <a href="/events/badminton">Social Badminton</a> every Tuesday at 7pm.</p>
+            <p>Join <a href="/club/badminton">Social Badminton</a> every Tuesday at 7pm.</p>
           </body></html>`;
         }
       };
@@ -1744,7 +1744,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(summary.upsertedCount, 2);
     assert.equal(seenMarkdown.length, 1);
     assert.doesNotMatch(seenMarkdown[0], /console\.log|Enable JS|Icon|\.x\{/);
-    assert.match(seenMarkdown[0], /\[Social Badminton\]\(https:\/\/llm-fallback\.org\.au\/events\/badminton\)/);
+    assert.match(seenMarkdown[0], /\[Social Badminton\]\(https:\/\/llm-fallback\.org\.au\/club\/badminton\)/);
   });
 
   it('Seam 19 (Issue #72): never invokes raw HTTP fallback for .pdf URLs or hard DNS / connection-refused failures', async () => {
@@ -1791,5 +1791,141 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(summary.rawHttpFallbackCalls, 0);
     assert.equal(summary.rawHttpFallbackSuccesses, 0);
     assert.equal(summary.failedDomains, 3);
+  });
+
+  it('Seam 20 (Issue #73): filterCandidateUrls matches expanded club schedule keywords', () => {
+    const baseUrl = 'https://www.perthclub.org.au/';
+    const expandedPaths = [
+      '/training',
+      '/programs',
+      '/programmes',
+      '/play',
+      '/social',
+      '/competitions',
+      '/workshops',
+      '/activities'
+    ];
+
+    for (const p of expandedPaths) {
+      const candidate = `https://www.perthclub.org.au${p}`;
+      const result = filterCandidateUrls([candidate, 'https://www.perthclub.org.au/about'], baseUrl, { maxUrls: 5 });
+      assert.deepEqual(result, [candidate], `Expected ${p} to match candidate filter`);
+    }
+  });
+
+  it('Seam 21 (Issue #73): falls back to homepage HTML link discovery when /v2/map yields only homepage, excluding off-domain and already-scraped URLs', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-home-links-'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_home_only', name: 'Perth Rowing Club', website: 'https://rowingwa.org.au/' },
+      { id: 'org_no_links', name: 'Quiet Club', website: 'https://quietclub.org.au/' },
+      { id: 'org_has_map', name: 'Mapped Club', website: 'https://mappedclub.org.au/' }
+    ];
+
+    const scrapedOrder = [];
+    const firecrawlClient = {
+      async health() { return { status: 'ok' }; },
+      async map(url) {
+        if (url.includes('rowingwa.org.au')) {
+          return { url, links: ['https://rowingwa.org.au/', 'https://rowingwa.org.au/about'], fromCache: false };
+        }
+        if (url.includes('quietclub.org.au')) {
+          return { url, links: ['https://quietclub.org.au/'], fromCache: false };
+        }
+        return {
+          url,
+          links: ['https://mappedclub.org.au/', 'https://mappedclub.org.au/events'],
+          fromCache: false
+        };
+      },
+      async scrape(url) {
+        scrapedOrder.push(url);
+        if (url === 'https://rowingwa.org.au/') {
+          return {
+            url,
+            html: `<html><body>
+              <nav>
+                <a href="/">Home</a>
+                <a href="https://rowingwa.org.au/">Home Full</a>
+                <a href="/about">About</a>
+                <a href="/training">Training</a>
+                <a href="/training">Training Duplicate</a>
+                <a href="https://rowingwa.org.au/programs">Programs</a>
+                <a href="/workshops">Workshops</a>
+                <a href="https://external-club.org.au/events">External Events</a>
+                <a href="mailto:info@rowingwa.org.au">Email</a>
+              </nav>
+            </body></html>`,
+            markdown: '# Perth Rowing Club'
+          };
+        }
+        if (url === 'https://rowingwa.org.au/training') {
+          return {
+            url,
+            html: `<html><body><script type="application/ld+json">${JSON.stringify({
+              '@context': 'https://schema.org',
+              '@type': 'Event',
+              name: 'Morning Squad Training',
+              startDate: '2026-12-01T06:00:00+08:00',
+              location: { '@type': 'Place', name: 'Swan River Shed', address: 'Perth WA 6000' }
+            })}</script></body></html>`,
+            markdown: 'Morning Squad Training'
+          };
+        }
+        if (url === 'https://rowingwa.org.au/programs') {
+          return {
+            url,
+            html: `<html><body><script type="application/ld+json">${JSON.stringify({
+              '@context': 'https://schema.org',
+              '@type': 'Event',
+              name: 'Learn to Row Program',
+              startDate: '2026-12-02T07:00:00+08:00',
+              location: { '@type': 'Place', name: 'Swan River Shed', address: 'Perth WA 6000' }
+            })}</script></body></html>`,
+            markdown: 'Learn to Row Program'
+          };
+        }
+        if (url === 'https://quietclub.org.au/') {
+          return {
+            url,
+            html: '<html><body><a href="/">Home</a><a href="/contact">Contact</a><a href="https://other.org.au/events">Other</a></body></html>',
+            markdown: '# Quiet Club'
+          };
+        }
+        if (url === 'https://mappedclub.org.au/events') {
+          return {
+            url,
+            html: '<html><body><a href="/training">Training</a></body></html>',
+            markdown: '# Mapped Club Events'
+          };
+        }
+        return { url, html: '<html></html>', markdown: '' };
+      },
+      async flushCache() {}
+    };
+
+    const summary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers }),
+      firecrawlClient,
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'cache.json')),
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    // rowingwa: homepage + 2 highest-scoring discovered subpages (/training, /programs) = 3 total (workshops capped out by maxUrlsPerDomain: 3)
+    const rowingScrapes = scrapedOrder.filter(u => u.includes('rowingwa.org.au'));
+    assert.deepEqual(rowingScrapes, [
+      'https://rowingwa.org.au/',
+      'https://rowingwa.org.au/training',
+      'https://rowingwa.org.au/programs'
+    ]);
+    // Off-domain never scraped
+    assert.equal(scrapedOrder.some(u => u.includes('external-club.org.au') || u.includes('other.org.au')), false);
+    // quietclub: only homepage scraped, no re-scrape
+    assert.deepEqual(scrapedOrder.filter(u => u.includes('quietclub.org.au')), ['https://quietclub.org.au/']);
+    // mappedclub: /v2/map returned /events, so homepage link-discovery fallback is not triggered
+    assert.deepEqual(scrapedOrder.filter(u => u.includes('mappedclub.org.au')), ['https://mappedclub.org.au/events']);
+    assert.equal(summary.upsertedCount, 2);
   });
 });

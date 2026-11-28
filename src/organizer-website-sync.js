@@ -21,6 +21,7 @@ import {
   parseActivityCost,
   resolvePerthCoordinates
 } from './crawlers/eventbrite-parser.js';
+import { resolveUrl } from './crawlers/html-utils.js';
 import {
   collectKnownOrganizerHosts,
   DEFAULT_DIRECTORY_SOURCES,
@@ -91,7 +92,15 @@ const HIGH_SIGNAL_KEYWORDS = [
   '/schedule',
   '/classes',
   '/sessions',
-  '/fixtures'
+  '/fixtures',
+  '/training',
+  '/programs',
+  '/programmes',
+  '/play',
+  '/social',
+  '/competitions',
+  '/workshops',
+  '/activities'
 ];
 
 const EXTERNAL_PLATFORM_SOURCES = new Set(['eventbrite', 'meetup', 'facebook']);
@@ -244,25 +253,32 @@ function scoreCandidateUrl(parsedUrl) {
 }
 
 /**
- * Filters `/v2/map` links to same-site high-signal activity/timetable/PDF URLs,
- * capped at `maxUrls` (default 5), falling back to `[baseUrl]` when none match.
+ * Filters `/v2/map` (or extracted HTML) links to same-site high-signal activity/timetable/PDF URLs,
+ * capped at `maxUrls` (default 5), falling back to `[baseUrl]` when `fallbackToBase` is true and none match.
  *
  * @param {Array<string>} [links=[]]
  * @param {string} baseUrl
  * @param {object} [options={}]
  * @returns {Array<string>}
  */
-export function filterCandidateUrls(links = [], baseUrl, { maxUrls = DEFAULT_MAX_URLS_PER_DOMAIN } = {}) {
+export function filterCandidateUrls(
+  links = [],
+  baseUrl,
+  { maxUrls = DEFAULT_MAX_URLS_PER_DOMAIN, fallbackToBase = true, excludeUrls = null } = {}
+) {
   const normalizedBase = normalizeWebsiteUrl(baseUrl);
   if (!normalizedBase) return [];
 
   const baseHost = normalizeHost(new URL(normalizedBase).hostname);
   const cap = Number.isFinite(maxUrls) && maxUrls > 0 ? Math.floor(maxUrls) : DEFAULT_MAX_URLS_PER_DOMAIN;
+  const excluded = excludeUrls instanceof Set
+    ? excludeUrls
+    : new Set(Array.isArray(excludeUrls) ? excludeUrls.map(normalizeWebsiteUrl).filter(Boolean) : []);
 
   const scoredByUrl = new Map();
   for (const rawLink of Array.isArray(links) ? links : []) {
     const normalized = normalizeWebsiteUrl(rawLink);
-    if (!normalized) continue;
+    if (!normalized || excluded.has(normalized)) continue;
     let parsed;
     try {
       parsed = new URL(normalized);
@@ -280,13 +296,66 @@ export function filterCandidateUrls(links = [], baseUrl, { maxUrls = DEFAULT_MAX
   }
 
   if (scoredByUrl.size === 0) {
-    return [normalizedBase];
+    return fallbackToBase ? [normalizedBase] : [];
   }
 
   return Array.from(scoredByUrl.entries())
     .sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]))
     .slice(0, cap)
     .map(([url]) => url);
+}
+
+const ANCHOR_HREF_REGEX = /<a\b[^>]*?\s+href\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+
+/**
+ * Extracts resolved http(s) URLs from `<a href="...">` attributes in HTML.
+ *
+ * @param {string} html
+ * @param {string} baseUrl
+ * @returns {Array<string>}
+ */
+export function extractHtmlLinks(html, baseUrl) {
+  if (typeof html !== 'string' || !html) return [];
+  const normalizedBase = normalizeWebsiteUrl(baseUrl);
+  if (!normalizedBase) return [];
+
+  const links = [];
+  ANCHOR_HREF_REGEX.lastIndex = 0;
+  let match;
+  while ((match = ANCHOR_HREF_REGEX.exec(html)) !== null) {
+    const rawHref = match[1] ?? match[2] ?? match[3] ?? '';
+    const resolved = resolveUrl(normalizedBase, rawHref);
+    if (resolved) {
+      links.push(resolved);
+    }
+  }
+  return links;
+}
+
+/**
+ * Discovers same-domain high-signal subpage URLs from scraped homepage HTML,
+ * excluding `baseUrl` and any URLs in `excludeUrls`.
+ *
+ * @param {string} html
+ * @param {string} baseUrl
+ * @param {object} [options={}]
+ * @returns {Array<string>}
+ */
+export function discoverHomepageCandidateUrls(
+  html,
+  baseUrl,
+  { maxUrls = DEFAULT_MAX_URLS_PER_DOMAIN - 1, excludeUrls = null } = {}
+) {
+  if (!Number.isFinite(maxUrls) || maxUrls <= 0) return [];
+  const normalizedBase = normalizeWebsiteUrl(baseUrl);
+  if (!normalizedBase) return [];
+
+  const links = extractHtmlLinks(html, normalizedBase);
+  return filterCandidateUrls(links, normalizedBase, {
+    maxUrls,
+    fallbackToBase: false,
+    excludeUrls: [normalizedBase, ...(excludeUrls || [])]
+  });
 }
 
 function hasExternalPlatformSource(organizer, orgActivities = []) {
@@ -1045,6 +1114,7 @@ export async function runOrganizerWebsiteSync({
 
       processedDomains += 1;
       let candidateUrls = [target.websiteUrl];
+      let fellBackToHomepageOnly = false;
 
       if (!target.isPdfSeed && !isPdfUrl(target.websiteUrl)) {
         try {
@@ -1055,12 +1125,16 @@ export async function runOrganizerWebsiteSync({
           candidateUrls = filterCandidateUrls(mapResult?.links || [], target.websiteUrl, {
             maxUrls: maxUrlsPerDomain
           });
+          fellBackToHomepageOnly =
+            candidateUrls.length === 1 &&
+            normalizeWebsiteUrl(candidateUrls[0]) === normalizeWebsiteUrl(target.websiteUrl);
         } catch (err) {
+          fellBackToHomepageOnly = true;
           logger?.warn?.(`[Organizer Website Sync] /v2/map failed for ${target.websiteUrl}, falling back to homepage: ${err.message}`);
         }
       }
 
-      mappedUrls += candidateUrls.length;
+      const scrapedUrlSet = new Set();
       let domainYield = 0;
       let domainHadScrapeSuccess = false;
       let domainHadLlmFailure = false;
@@ -1068,7 +1142,8 @@ export async function runOrganizerWebsiteSync({
       let lastDomainError = '';
       let hadLocalSidecarError = false;
 
-      for (const candidateUrl of candidateUrls) {
+      for (let idx = 0; idx < candidateUrls.length; idx++) {
+        const candidateUrl = candidateUrls[idx];
         try {
           const scrapeOptions = isPdfUrl(candidateUrl)
             ? {
@@ -1107,6 +1182,23 @@ export async function runOrganizerWebsiteSync({
           }
           scrapedUrls += 1;
           domainHadScrapeSuccess = true;
+          scrapedUrlSet.add(normalizeWebsiteUrl(candidateUrl) || candidateUrl);
+
+          if (
+            idx === 0 &&
+            fellBackToHomepageOnly &&
+            maxUrlsPerDomain > 1 &&
+            typeof scraped?.html === 'string' &&
+            scraped.html.trim()
+          ) {
+            const additionalUrls = discoverHomepageCandidateUrls(scraped.html, candidateUrl, {
+              maxUrls: maxUrlsPerDomain - 1,
+              excludeUrls: scrapedUrlSet
+            });
+            if (additionalUrls.length > 0) {
+              candidateUrls.push(...additionalUrls);
+            }
+          }
 
           let llmFailed = false;
           let rawActivities = extractOrganizerWebsiteActivities(scraped?.html || '', {
@@ -1179,6 +1271,8 @@ export async function runOrganizerWebsiteSync({
           logger?.warn?.(`[Organizer Website Sync] Scrape failed for ${candidateUrl}: ${lastDomainError}`);
         }
       }
+
+      mappedUrls += candidateUrls.length;
 
       if (!domainHadScrapeSuccess) {
         failedDomains += 1;
