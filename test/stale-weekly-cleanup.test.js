@@ -10,6 +10,8 @@ import {
   runOrganizerWebsiteSync
 } from '../src/organizer-website-sync.js';
 
+const okDnsLookup = async () => ({ address: '93.184.216.34', family: 4 });
+
 describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
   it('Seam 1 (Slice 1): marks absent single-source weekly Activities from a cleanly re-scraped URL for deletion while keeping present, non-weekly, and other-URL records', () => {
     const scrapedUrl = 'https://club.org.au/timetable';
@@ -327,6 +329,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
       firecrawlClient,
       geminiClient,
       cacheStore: createFileCacheStore(path.join(tmpDir, 'dry-cache.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: true, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -342,6 +345,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
       firecrawlClient,
       geminiClient,
       cacheStore: createFileCacheStore(path.join(tmpDir, 'apply-cache.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -438,6 +442,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async extractActivitiesFromMarkdown() { return { activities: [] }; }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'err.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, pdfTimetableSeeds: pdfSeeds, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -454,6 +459,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async extractActivitiesFromMarkdown() { return { activities: [] }; }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'empty.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, pdfTimetableSeeds: pdfSeeds, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -470,6 +476,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async extractActivitiesFromMarkdown() { throw new Error('Gemini 429 rate limit'); }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'llm-err.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, pdfTimetableSeeds: pdfSeeds, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -500,6 +507,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'clean-pdf.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, pdfTimetableSeeds: pdfSeeds, now },
       logger: { log() {}, warn() {}, error() {} }
     });

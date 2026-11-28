@@ -17,6 +17,8 @@ import {
   selectDripOrganizerTargets
 } from '../src/organizer-website-sync.js';
 
+const okDnsLookup = async () => ({ address: '93.184.216.34', family: 4 });
+
 describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
   it('Seam 1: selects /v2/map-discovered timetable PDFs, filters non-activity PDFs, and prioritizes Tier-1 PDF seeds', async () => {
     assert.ok(Array.isArray(DEFAULT_PDF_TIMETABLE_SEEDS) && DEFAULT_PDF_TIMETABLE_SEEDS.length > 0);
@@ -255,6 +257,7 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
       firecrawlClient,
       geminiClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: {
         dryRun: false,
         maxDomains: 5,
@@ -394,6 +397,7 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
       firecrawlClient,
       geminiClient,
       cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-1.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, now, pdfTimetableSeeds: seeds },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -420,6 +424,7 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
       firecrawlClient,
       geminiClient,
       cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-2.json')),
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, now, pdfTimetableSeeds: seeds },
       logger: { log() {}, warn() {}, error() {} }
     });

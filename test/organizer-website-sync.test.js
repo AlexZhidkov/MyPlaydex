@@ -23,6 +23,8 @@ import {
   selectDripOrganizerTargets
 } from '../src/organizer-website-sync.js';
 
+const okDnsLookup = async () => ({ address: '93.184.216.34', family: 4 });
+
 function createMemoryAdapter({ organizers = [], venues = [], activities = [] } = {}) {
   const upsertedBatches = [];
   return {
@@ -309,6 +311,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: dryAdapter,
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: true, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -327,6 +330,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: applyAdapter,
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -347,6 +351,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: secondAdapter,
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -385,6 +390,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: mixedAdapter,
       firecrawlClient: zeroAndDateOnlyClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -533,6 +539,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       firecrawlClient,
       geminiClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -580,6 +587,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       {
         adapter: createMemoryAdapter({ organizers, venues }),
         firecrawlClient,
+        dnsLookup: okDnsLookup,
         cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-unset.json')),
         logger: { log() {}, warn() {}, error() {} }
       }
@@ -662,6 +670,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers, venues }),
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 2, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -678,6 +687,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers, venues }),
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 2, now: plus1Day },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -697,6 +707,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers: [organizers[3]], venues }),
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 1, now: plus8Days },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -718,6 +729,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers: [organizers[3]], venues }),
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 1, now: plus40Days },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -743,6 +755,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers: [{ id: 'org_sidecar_down', name: 'Down', website: 'https://sidecar-down.org.au/' }], venues }),
       firecrawlClient: downSidecarClient,
       cacheStore: downCache,
+      dnsLookup: okDnsLookup,
       options: { dryRun: false, maxDomains: 1, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -869,5 +882,314 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       now: new Date('2026-11-28T10:00:00+08:00')
     });
     assert.deepEqual(targets.map(t => t.organizer.id), ['org_valid']);
+  });
+
+  it('Seam 10 (Issue #75): ENOTFOUND pre-flight checkpoints 30-day dead-domain backoff, skips Firecrawl, preserves --max-domains budget, and never mutates /organizers', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-enotfound-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+    const nowMs = now.getTime();
+
+    const organizers = [
+      { id: 'org_dead_dns', name: 'Dead DNS Club', website: 'https://dead-dns-club.org.au/' },
+      { id: 'org_healthy_1', name: 'Healthy Club 1', website: 'https://healthy1.org.au/' },
+      { id: 'org_healthy_2', name: 'Healthy Club 2', website: 'https://healthy2.org.au/' }
+    ];
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+
+    const mapCalls = [];
+    const scrapeCalls = [];
+    const firecrawlClient = {
+      async map(url) {
+        mapCalls.push(url);
+        return { url, links: [`${url.replace(/\/$/, '')}/events`], fromCache: false };
+      },
+      async scrape(url) {
+        scrapeCalls.push(url);
+        return {
+          url,
+          html: `<script type="application/ld+json">${JSON.stringify({
+            '@type': 'Event',
+            name: 'Healthy Session',
+            startDate: '2026-12-05T08:00:00',
+            location: { '@type': 'Place', name: 'Kings Park', geo: { latitude: -31.9615, longitude: 115.8435 } }
+          })}</script>`,
+          links: []
+        };
+      },
+      async flushCache() {}
+    };
+
+    const upsertedOrganizerBatches = [];
+    const adapter = {
+      ...createMemoryAdapter({ organizers, venues }),
+      async batchUpsertOrganizers(items) {
+        upsertedOrganizerBatches.push(items);
+        return { upserted: items.length };
+      }
+    };
+
+    const dnsLookup = async (hostname) => {
+      if (hostname === 'dead-dns-club.org.au') {
+        const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.code = 'ENOTFOUND';
+        throw err;
+      }
+      return { address: '93.184.216.34', family: 4 };
+    };
+
+    const summary = await runOrganizerWebsiteSync({
+      adapter,
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 2, maxUrlsPerDomain: 2, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(summary.preflightRejectedDomains, 1);
+    assert.equal(summary.dnsDeadDomains, 1);
+    assert.equal(summary.processedDomains, 2);
+    assert.equal(summary.upsertedCount, 2);
+    assert.equal(upsertedOrganizerBatches.length, 0);
+    assert.ok(!mapCalls.some(u => u.includes('dead-dns-club.org.au')));
+    assert.ok(!scrapeCalls.some(u => u.includes('dead-dns-club.org.au')));
+    assert.equal(mapCalls.length, 2);
+
+    const deadCp = await cacheStore.read('drip_checkpoint|https://dead-dns-club.org.au/');
+    assert.equal(deadCp.consecutiveFailures, 1);
+    assert.match(deadCp.lastError, /ENOTFOUND/);
+
+    // At +15 days (< 30d dead-domain backoff), dead domain is still skipped
+    const plus15Days = new Date(nowMs + 15 * 24 * 60 * 60 * 1000);
+    const midTargets = await selectDripOrganizerTargets({
+      organizersCatalog: [organizers[0]],
+      cacheStore,
+      now: plus15Days
+    });
+    assert.equal(midTargets.length, 0);
+
+    // At +31 days (> 30d dead-domain backoff), dead domain is eligible again
+    const plus31Days = new Date(nowMs + 31 * 24 * 60 * 60 * 1000);
+    const afterTargets = await selectDripOrganizerTargets({
+      organizersCatalog: [organizers[0]],
+      cacheStore,
+      now: plus31Days
+    });
+    assert.equal(afterTargets.length, 1);
+    assert.equal(afterTargets[0].organizer.id, 'org_dead_dns');
+  });
+
+  it('Seam 11 (Issue #75): caps pre-flight rejections at maxDomains * 5 so a large dead backlog cannot stall a run', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-cap-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+
+    const organizers = [];
+    for (let i = 1; i <= 12; i++) {
+      organizers.push({
+        id: `org_dead_${String(i).padStart(2, '0')}`,
+        name: `Dead Club ${i}`,
+        website: `https://dead-${i}.org.au/`
+      });
+    }
+    organizers.push({
+      id: 'org_z_healthy',
+      name: 'Healthy Tail Club',
+      website: 'https://healthy-tail.org.au/'
+    });
+
+    const firecrawlCalls = [];
+    const firecrawlClient = {
+      async map(url) {
+        firecrawlCalls.push(`map:${url}`);
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        firecrawlCalls.push(`scrape:${url}`);
+        return { url, html: '<html></html>', links: [] };
+      },
+      async flushCache() {}
+    };
+
+    const dnsLookup = async (hostname) => {
+      if (hostname.startsWith('dead-')) {
+        const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.code = 'ENOTFOUND';
+        throw err;
+      }
+      return { address: '93.184.216.34', family: 4 };
+    };
+
+    const summary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 2, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(summary.preflightRejectedDomains, 10);
+    assert.equal(summary.dnsDeadDomains, 10);
+    assert.equal(summary.processedDomains, 0);
+    assert.equal(summary.dnsOutageAborted, false);
+    assert.equal(firecrawlCalls.length, 0);
+  });
+
+  it('Seam 12 (Issue #75): transient DNS errors (EAI_AGAIN, ETIMEDOUT) do not trigger 30-day dead-domain backoff or consume drip budget', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-transient-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+
+    const organizers = [
+      { id: 'org_eai_again', name: 'Temp DNS Club', website: 'https://temp-eai.org.au/' },
+      { id: 'org_etimedout', name: 'Slow DNS Club', website: 'https://slow-timeout.org.au/' },
+      { id: 'org_healthy', name: 'Healthy Club', website: 'https://healthy-after-transient.org.au/' }
+    ];
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+
+    const firecrawlClient = {
+      async map(url) {
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        return {
+          url,
+          html: `<script type="application/ld+json">${JSON.stringify({
+            '@type': 'Event',
+            name: 'Healthy Event',
+            startDate: '2026-12-05T08:00:00',
+            location: { '@type': 'Place', name: 'Kings Park', geo: { latitude: -31.9615, longitude: 115.8435 } }
+          })}</script>`,
+          links: []
+        };
+      },
+      async flushCache() {}
+    };
+
+    const dnsLookup = async (hostname) => {
+      if (hostname === 'temp-eai.org.au') {
+        const err = new Error(`getaddrinfo EAI_AGAIN ${hostname}`);
+        err.code = 'EAI_AGAIN';
+        throw err;
+      }
+      if (hostname === 'slow-timeout.org.au') {
+        const err = new Error(`DNS lookup timed out for ${hostname}`);
+        err.code = 'ETIMEDOUT';
+        throw err;
+      }
+      return { address: '93.184.216.34', family: 4 };
+    };
+
+    const summary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(summary.preflightRejectedDomains, 2);
+    assert.equal(summary.dnsTransientFailures, 2);
+    assert.equal(summary.dnsDeadDomains, 0);
+    assert.equal(summary.processedDomains, 1);
+    assert.equal(summary.upsertedCount, 1);
+
+    assert.equal(await cacheStore.read('drip_checkpoint|https://temp-eai.org.au/'), null);
+    assert.equal(await cacheStore.read('drip_checkpoint|https://slow-timeout.org.au/'), null);
+
+    // Transient-error domains remain immediately eligible on the next run
+    const nextTargets = await selectDripOrganizerTargets({
+      organizersCatalog: organizers.slice(0, 2),
+      cacheStore,
+      now
+    });
+    assert.deepEqual(nextTargets.map(t => t.organizer.id), ['org_eai_again', 'org_etimedout']);
+  });
+
+  it('Seam 13 (Issue #75): aborts cleanly without writing dead-domain checkpoints when startup or mid-run canary DNS check fails', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-outage-'));
+    const startupCache = createFileCacheStore(path.join(tmpDir, 'startup-cache.json'));
+    const now = new Date('2026-11-28T10:00:00+08:00');
+
+    const organizers = [
+      { id: 'org_1', name: 'Club 1', website: 'https://club1.org.au/' },
+      { id: 'org_2', name: 'Club 2', website: 'https://club2.org.au/' },
+      { id: 'org_3', name: 'Club 3', website: 'https://club3.org.au/' }
+    ];
+
+    const firecrawlCalls = [];
+    const firecrawlClient = {
+      async map(url) {
+        firecrawlCalls.push(url);
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        firecrawlCalls.push(url);
+        return { url, html: '<html></html>', links: [] };
+      },
+      async flushCache() {}
+    };
+
+    // 1. Startup canary failure
+    const startupSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers }),
+      firecrawlClient,
+      cacheStore: startupCache,
+      dnsLookup: async (hostname) => {
+        const err = new Error(`getaddrinfo EAI_AGAIN ${hostname}`);
+        err.code = 'EAI_AGAIN';
+        throw err;
+      },
+      options: { dryRun: false, maxDomains: 3, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(startupSummary.dnsOutageAborted, true);
+    assert.equal(startupSummary.skippedReason, 'dns_outage');
+    assert.equal(startupSummary.processedDomains, 0);
+    assert.equal(startupSummary.dnsDeadDomains, 0);
+    assert.equal(firecrawlCalls.length, 0);
+    assert.equal(await startupCache.read('drip_checkpoint|https://club1.org.au/'), null);
+
+    // 2. Mid-run outage: startup canary succeeds, then 3 consecutive ENOTFOUND failures occur and canary fails
+    const midRunCache = createFileCacheStore(path.join(tmpDir, 'midrun-cache.json'));
+    let canaryChecks = 0;
+    const midRunSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers }),
+      firecrawlClient,
+      cacheStore: midRunCache,
+      dnsLookup: async (hostname) => {
+        if (hostname === 'google.com') {
+          canaryChecks += 1;
+          if (canaryChecks === 1) {
+            return { address: '142.250.70.46', family: 4 };
+          }
+          const err = new Error('getaddrinfo EAI_AGAIN google.com');
+          err.code = 'EAI_AGAIN';
+          throw err;
+        }
+        const err = new Error(`getaddrinfo ENOTFOUND ${hostname}`);
+        err.code = 'ENOTFOUND';
+        throw err;
+      },
+      options: { dryRun: false, maxDomains: 3, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(midRunSummary.dnsOutageAborted, true);
+    assert.equal(midRunSummary.skippedReason, 'dns_outage');
+    assert.equal(midRunSummary.dnsDeadDomains, 0);
+    assert.equal(firecrawlCalls.length, 0);
+    // Buffered ENOTFOUND checkpoints must be discarded on outage
+    assert.equal(await midRunCache.read('drip_checkpoint|https://club1.org.au/'), null);
+    assert.equal(await midRunCache.read('drip_checkpoint|https://club2.org.au/'), null);
+    assert.equal(await midRunCache.read('drip_checkpoint|https://club3.org.au/'), null);
   });
 });

@@ -15,6 +15,8 @@ import {
   selectDripOrganizerTargets
 } from '../src/organizer-website-sync.js';
 
+const okDnsLookup = async () => ({ address: '93.184.216.34', family: 4 });
+
 describe('Directory Harvester (Issue #55)', () => {
   it('Seam 1: extracts and normalizes outbound club links, filters social/directories, and deduplicates against /organizers', () => {
     const directoryUrl = 'https://www.stirling.wa.gov.au/services-and-support/community/clubs-and-groups/a-z-club-directory';
@@ -273,6 +275,7 @@ describe('Directory Harvester (Issue #55)', () => {
       adapter,
       firecrawlClient,
       cacheStore,
+      dnsLookup: okDnsLookup,
       options: {
         dryRun: false,
         maxDomains: 5,

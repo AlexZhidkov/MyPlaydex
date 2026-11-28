@@ -28,6 +28,12 @@ import {
   normalizeDomainHost
 } from './directory-harvester.js';
 import { matchVenueByNameOnly, reconcileListingWithCatalog } from './entity-matcher.js';
+import {
+  DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
+  DEFAULT_DNS_CANARY_HOST,
+  createDnsPreflightGuard,
+  defaultDnsLookup
+} from './dns-preflight.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
@@ -63,6 +69,7 @@ export const DEFAULT_ORGANIZER_WEBSITE_CACHE_PATH = path.resolve(
 );
 export const DEFAULT_MAX_DOMAINS = 10;
 export const DEFAULT_MAX_URLS_PER_DOMAIN = 5;
+export const DEFAULT_PREFLIGHT_REJECTION_MULTIPLIER = 5;
 export const DEFAULT_MAP_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export const DEFAULT_PRODUCTIVE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_ZERO_YIELD_BACKOFF_MS = 30 * 24 * 60 * 60 * 1000;
@@ -317,9 +324,27 @@ function checkpointKeyForWebsite(websiteUrl) {
 }
 
 function isHardDeadDomainError(errorMessage = '') {
-  return /ERR_SOCKS_CONNECTION_FAILED|ERR_NAME_NOT_RESOLVED|ERR_CERT_COMMON_NAME_INVALID|ERR_CERT_DATE_INVALID|ERR_CERT_AUTHORITY_INVALID|ERR_CONNECTION_REFUSED|URLs with embedded credentials/i.test(
+  return /ENOTFOUND|ERR_SOCKS_CONNECTION_FAILED|ERR_NAME_NOT_RESOLVED|ERR_CERT_COMMON_NAME_INVALID|ERR_CERT_DATE_INVALID|ERR_CERT_AUTHORITY_INVALID|ERR_CONNECTION_REFUSED|URLs with embedded credentials/i.test(
     String(errorMessage || '')
   );
+}
+
+async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage }) {
+  if (!cacheStore) return;
+  const key = checkpointKeyForWebsite(target.websiteUrl);
+  const prev = await cacheStore.read(key);
+  const prevFailures = Number.isFinite(prev?.consecutiveFailures) ? prev.consecutiveFailures : 0;
+  await cacheStore.write(key, {
+    organizerId: target.organizer.id,
+    organizerName: target.organizer.name,
+    isHarvestedDomain: Boolean(target.isHarvestedDomain),
+    websiteUrl: target.websiteUrl,
+    ...(prev?.lastCrawledAt ? { lastCrawledAt: prev.lastCrawledAt } : {}),
+    ...(Number.isFinite(prev?.lastYieldCount) ? { lastYieldCount: prev.lastYieldCount } : {}),
+    lastFailedAt: now.toISOString(),
+    consecutiveFailures: prevFailures + 1,
+    lastError: String(errorMessage || 'scrape_failed').slice(0, 240)
+  });
 }
 
 function isLocalSidecarUnavailableError(err) {
@@ -765,6 +790,7 @@ export async function runOrganizerWebsiteSync({
   firecrawlClient = null,
   geminiClient = null,
   cacheStore = null,
+  dnsLookup = defaultDnsLookup,
   options = {},
   logger = console
 } = {}) {
@@ -773,6 +799,7 @@ export async function runOrganizerWebsiteSync({
   const force = Boolean(options.force);
   const maxDomains = options.maxDomains ?? DEFAULT_MAX_DOMAINS;
   const maxUrlsPerDomain = options.maxUrlsPerDomain ?? DEFAULT_MAX_URLS_PER_DOMAIN;
+  const maxPreflightRejections = options.maxPreflightRejections ?? (maxDomains * DEFAULT_PREFLIGHT_REJECTION_MULTIPLIER);
   const now = options.now instanceof Date ? options.now : (options.now ? new Date(options.now) : new Date());
 
   if (!firecrawlClient) {
@@ -783,6 +810,10 @@ export async function runOrganizerWebsiteSync({
       dryRun,
       eligibleDomains: 0,
       processedDomains: 0,
+      preflightRejectedDomains: 0,
+      dnsDeadDomains: 0,
+      dnsTransientFailures: 0,
+      dnsOutageAborted: false,
       mappedUrls: 0,
       scrapedUrls: 0,
       failedDomains: 0,
@@ -841,11 +872,15 @@ export async function runOrganizerWebsiteSync({
     force,
     refresh,
     organizerId: options.organizer,
-    maxDomains,
+    maxDomains: maxDomains + maxPreflightRejections,
     ...(options.skipDomains !== undefined ? { skipDomains: options.skipDomains } : {})
   });
 
   let processedDomains = 0;
+  let preflightRejectedDomains = 0;
+  let dnsDeadDomains = 0;
+  let dnsTransientFailures = 0;
+  let dnsOutageAborted = false;
   let mappedUrls = 0;
   let scrapedUrls = 0;
   let failedDomains = 0;
@@ -853,9 +888,99 @@ export async function runOrganizerWebsiteSync({
   let extractedCount = 0;
   const validActivities = [];
   const cleanUrlSourceKeys = new Map();
+  const pendingDeadCheckpoints = [];
+
+  async function flushPendingDeadCheckpoints() {
+    if (pendingDeadCheckpoints.length === 0) return;
+    if (!dryRun && cacheStore) {
+      for (const item of pendingDeadCheckpoints) {
+        await writeDeadDomainCheckpoint({
+          cacheStore,
+          target: item.target,
+          now,
+          errorMessage: item.errorMessage
+        });
+      }
+    }
+    dnsDeadDomains += pendingDeadCheckpoints.length;
+    pendingDeadCheckpoints.length = 0;
+  }
+
+  const dnsGuard = createDnsPreflightGuard({
+    lookupFn: dnsLookup,
+    canaryHost: options.dnsCanaryHost ?? DEFAULT_DNS_CANARY_HOST,
+    consecutiveFailureThreshold: options.dnsConsecutiveFailureThreshold ?? DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD
+  });
+
+  if (targets.length > 0) {
+    const startupCanary = await dnsGuard.checkCanary();
+    if (!startupCanary.ok) {
+      logger?.warn?.(`[Organizer Website Sync] DNS canary check failed (${startupCanary.code || 'ERROR'}: ${startupCanary.message}); aborting run cleanly without writing dead-domain checkpoints.`);
+      return {
+        firecrawlAvailable: true,
+        skippedReason: 'dns_outage',
+        dryRun,
+        harvestedDomainsCount: harvestedDomains.length,
+        eligibleDomains: targets.length,
+        processedDomains: 0,
+        preflightRejectedDomains: 0,
+        dnsDeadDomains: 0,
+        dnsTransientFailures: 0,
+        dnsOutageAborted: true,
+        mappedUrls: 0,
+        scrapedUrls: 0,
+        failedDomains: 0,
+        llmFallbackCalls: 0,
+        extractedCount: 0,
+        validCount: 0,
+        upsertedCount: 0,
+        deletedCount: 0,
+        prunedCount: 0,
+        wouldDeleteIds: [],
+        wouldPruneIds: []
+      };
+    }
+  }
 
   try {
     for (const target of targets) {
+      if (processedDomains >= maxDomains || preflightRejectedDomains >= maxPreflightRejections) {
+        break;
+      }
+
+      const preflight = await dnsGuard.checkUrl(target.websiteUrl);
+      if (preflight.status === 'outage') {
+        pendingDeadCheckpoints.length = 0;
+        dnsOutageAborted = true;
+        logger?.warn?.(`[Organizer Website Sync] DNS outage detected during pre-flight (${preflight.code || 'ERROR'}: ${preflight.message}); aborting run cleanly without writing dead-domain checkpoints.`);
+        break;
+      }
+      if (preflight.status === 'not_found') {
+        preflightRejectedDomains += 1;
+        pendingDeadCheckpoints.push({
+          target,
+          errorMessage: `DNS pre-flight ${preflight.code || 'ENOTFOUND'}: ${preflight.message || target.websiteUrl}`
+        });
+        if (preflight.flushPending) {
+          await flushPendingDeadCheckpoints();
+        }
+        logger?.warn?.(`[Organizer Website Sync] DNS pre-flight ${preflight.code || 'ENOTFOUND'} for ${target.websiteUrl}; skipping Chromium scrape.`);
+        continue;
+      }
+      if (preflight.status === 'transient') {
+        preflightRejectedDomains += 1;
+        dnsTransientFailures += 1;
+        if (preflight.flushPending) {
+          await flushPendingDeadCheckpoints();
+        }
+        logger?.warn?.(`[Organizer Website Sync] Transient DNS error (${preflight.code || 'DNS_ERROR'}) for ${target.websiteUrl}; skipping without dead-domain backoff.`);
+        continue;
+      }
+
+      if (pendingDeadCheckpoints.length > 0) {
+        await flushPendingDeadCheckpoints();
+      }
+
       processedDomains += 1;
       let candidateUrls = [target.websiteUrl];
 
@@ -958,18 +1083,11 @@ export async function runOrganizerWebsiteSync({
       if (!domainHadScrapeSuccess) {
         failedDomains += 1;
         if (!dryRun && cacheStore && !hadLocalSidecarError) {
-          const prev = await cacheStore.read(checkpointKeyForWebsite(target.websiteUrl));
-          const prevFailures = Number.isFinite(prev?.consecutiveFailures) ? prev.consecutiveFailures : 0;
-          await cacheStore.write(checkpointKeyForWebsite(target.websiteUrl), {
-            organizerId: target.organizer.id,
-            organizerName: target.organizer.name,
-            isHarvestedDomain: Boolean(target.isHarvestedDomain),
-            websiteUrl: target.websiteUrl,
-            ...(prev?.lastCrawledAt ? { lastCrawledAt: prev.lastCrawledAt } : {}),
-            ...(Number.isFinite(prev?.lastYieldCount) ? { lastYieldCount: prev.lastYieldCount } : {}),
-            lastFailedAt: now.toISOString(),
-            consecutiveFailures: prevFailures + 1,
-            lastError: String(lastDomainError || 'scrape_failed').slice(0, 240)
+          await writeDeadDomainCheckpoint({
+            cacheStore,
+            target,
+            now,
+            errorMessage: lastDomainError || 'scrape_failed'
           });
         }
       } else if (!dryRun && cacheStore) {
@@ -985,6 +1103,16 @@ export async function runOrganizerWebsiteSync({
           lastError: null,
           mappedUrls: candidateUrls
         });
+      }
+    }
+    if (!dnsOutageAborted && pendingDeadCheckpoints.length > 0) {
+      const finalCanary = await dnsGuard.checkCanary();
+      if (finalCanary.ok) {
+        await flushPendingDeadCheckpoints();
+      } else {
+        pendingDeadCheckpoints.length = 0;
+        dnsOutageAborted = true;
+        logger?.warn?.(`[Organizer Website Sync] Post-run DNS canary check failed (${finalCanary.code || 'ERROR'}: ${finalCanary.message}); discarding buffered dead-domain checkpoints.`);
       }
     }
   } finally {
@@ -1039,11 +1167,15 @@ export async function runOrganizerWebsiteSync({
 
   return {
     firecrawlAvailable: true,
-    skippedReason: null,
+    skippedReason: dnsOutageAborted ? 'dns_outage' : null,
     dryRun,
     harvestedDomainsCount: harvestedDomains.length,
     eligibleDomains: targets.length,
     processedDomains,
+    preflightRejectedDomains,
+    dnsDeadDomains,
+    dnsTransientFailures,
+    dnsOutageAborted,
     mappedUrls,
     scrapedUrls,
     failedDomains,
@@ -1122,6 +1254,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     firecrawlClient,
     geminiClient,
     cacheStore,
+    ...(options.dnsLookup !== undefined ? { dnsLookup: options.dnsLookup } : {}),
     options: {
       ...parsedArgs,
       dryRun: effectiveDryRun
