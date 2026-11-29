@@ -17,6 +17,7 @@ import {
   createSuggestActivityMailtoUrl,
   sanitizeHttpUrl
 } from './discovery-ui.js';
+import { isAdminHintActive } from './admin-hint.js';
 
 const STORAGE_KEY_LOCATION = 'myplaydex_location';
 const STORAGE_KEY_SPORTS = 'myplaydex_sports_filters';
@@ -620,6 +621,7 @@ export function initApp(options = {}) {
   const inFlightLoads = new Map();
 
   const renderReferenceDate = options.referenceDate || options.todayAwst;
+  const shouldShowAdminEdit = () => isAdminHintActive(options.storage);
 
   const TAB_CONFIG = {
     activities: {
@@ -628,7 +630,7 @@ export function initApp(options = {}) {
       setRecords: (records) => store.setActivities(records),
       getRecords: (state) => state.activities,
       getFiltered: (state) => state.filteredActivities,
-      renderCard: (activity) => renderActivityCard(activity, renderReferenceDate)
+      renderCard: (activity) => renderActivityCard(activity, renderReferenceDate, { showAdminEdit: shouldShowAdminEdit() })
     },
     organizers: {
       loadingText: 'Loading organizers...',
@@ -636,7 +638,7 @@ export function initApp(options = {}) {
       setRecords: (records) => store.setOrganizers(records),
       getRecords: (state) => state.organizers,
       getFiltered: (state) => state.filteredOrganizers,
-      renderCard: renderOrganizerCard
+      renderCard: (organizer) => renderOrganizerCard(organizer, { showAdminEdit: shouldShowAdminEdit() })
     },
     venues: {
       loadingText: 'Loading venues...',
@@ -644,7 +646,7 @@ export function initApp(options = {}) {
       setRecords: (records) => store.setVenues(records),
       getRecords: (state) => state.venues,
       getFiltered: (state) => state.filteredVenues,
-      renderCard: renderVenueCard
+      renderCard: (venue) => renderVenueCard(venue, { showAdminEdit: shouldShowAdminEdit() })
     }
   };
 

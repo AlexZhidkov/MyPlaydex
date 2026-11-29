@@ -127,6 +127,40 @@ test('runAdminController authorizes verified Admin, surfaces email, and handles 
   assert.equal(calls.statuses.at(-1), 'Signed out.');
 });
 
+test('runAdminController manages localStorage Admin hint across authorized, sign-out, access-denied, and unauthenticated loads', async () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k)
+  };
+
+  const adminUser = createMockUser({ uid: 'admin-1', email: 'alex@myplaydex.com', claims: { admin: true } });
+  const authorizedRun = createDeps({
+    auth: { currentUser: adminUser, async authStateReady() {} },
+    storage
+  });
+  const authRes = await runAdminController(authorizedRun.deps);
+  assert.equal(store.get('myplaydex_admin_hint'), '1');
+
+  await authRes.handleSignOut();
+  assert.equal(store.has('myplaydex_admin_hint'), false);
+
+  store.set('myplaydex_admin_hint', '1');
+  const unauthRun = createDeps({ storage });
+  await runAdminController(unauthRun.deps);
+  assert.equal(store.has('myplaydex_admin_hint'), false);
+
+  store.set('myplaydex_admin_hint', '1');
+  const nonAdminUser = createMockUser({ uid: 'user-2', claims: { admin: false } });
+  const deniedRun = createDeps({
+    auth: { currentUser: nonAdminUser, async authStateReady() {} },
+    storage
+  });
+  await runAdminController(deniedRun.deps);
+  assert.equal(store.has('myplaydex_admin_hint'), false);
+});
+
 test('runAdminController handles auth errors gracefully without rendering workspace', async () => {
   const { deps, calls } = createDeps({
     async setPersistence() {

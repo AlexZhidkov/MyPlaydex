@@ -1046,4 +1046,76 @@ test('renderActivityCard omits cost badge when cost is unknown, and preserves Fr
   assert.ok(paidHtml.includes('>$15<'), 'Priced activity must render price label');
 });
 
+test('Issue #82: renderActivityCard, renderOrganizerCard, and renderVenueCard render pencil Edit link only when showAdminEdit is true', () => {
+  const activity = {
+    id: 'act-82',
+    title: 'Social Basketball',
+    sports: ['basketball'],
+    schedule: { recurrence: 'weekly', day_of_week: 3, time_display: '7:00 PM' },
+    venue: { name: 'Bendat Centre', latitude: -31.95, longitude: 115.83 },
+    source_url: 'https://example.com/basketball'
+  };
+  const organizer = {
+    id: 'org-82',
+    name: 'Perth Hoops',
+    sports: ['basketball'],
+    latitude: -31.95,
+    longitude: 115.83,
+    source_url: 'https://example.com/hoops'
+  };
+  const venue = {
+    id: 'ven-82',
+    name: 'Bendat Basketball Centre',
+    sports: ['basketball'],
+    latitude: -31.95,
+    longitude: 115.83
+  };
+
+  for (const [label, html] of [
+    ['activity', renderActivityCard(activity, new Date('2026-03-10T10:00:00+08:00'))],
+    ['organizer', renderOrganizerCard(organizer)],
+    ['venue', renderVenueCard(venue)]
+  ]) {
+    assert.ok(!html.includes('admin-edit-link'), `${label} card without showAdminEdit must omit admin-edit-link`);
+    assert.ok(!html.includes('/admin?edit='), `${label} card without showAdminEdit must omit /admin?edit=`);
+  }
+
+  const cases = [
+    {
+      label: 'activity',
+      html: renderActivityCard(activity, new Date('2026-03-10T10:00:00+08:00'), { showAdminEdit: true }),
+      expectedHref: '/admin?edit=activities:act-82'
+    },
+    {
+      label: 'organizer',
+      html: renderOrganizerCard(organizer, { showAdminEdit: true }),
+      expectedHref: '/admin?edit=organizers:org-82'
+    },
+    {
+      label: 'venue',
+      html: renderVenueCard(venue, { showAdminEdit: true }),
+      expectedHref: '/admin?edit=venues:ven-82'
+    }
+  ];
+
+  for (const { label, html, expectedHref } of cases) {
+    assert.ok(html.includes('class="admin-edit-link"'), `${label} card must include admin-edit-link`);
+    assert.ok(html.includes(`href="${expectedHref}"`), `${label} card must link to ${expectedHref}`);
+    assert.ok(
+      html.includes('target="_blank" rel="noopener noreferrer"'),
+      `${label} admin-edit-link must open in new tab safely`
+    );
+    assert.ok(html.includes('<svg'), `${label} admin-edit-link must render pencil SVG icon`);
+
+    const tier4Idx = html.indexOf('card-tier-4');
+    const adminEditIdx = html.indexOf('admin-edit-link');
+    const suggestEditIdx = html.indexOf('suggest-edit-link');
+    assert.ok(tier4Idx !== -1 && adminEditIdx > tier4Idx && adminEditIdx < suggestEditIdx,
+      `${label} admin-edit-link must appear in card-tier-4 before suggest-edit-link`);
+
+    assert.ok(!html.includes('Approve'), `${label} card must not render Approve button`);
+    assert.ok(!html.includes('Delete'), `${label} card must not render Delete button`);
+  }
+});
+
 

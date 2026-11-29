@@ -263,3 +263,28 @@ test('runLoginController preserves validated /admin deep-link target across sign
   assert.equal(unsafeRes.status, 'redirected-admin');
   assert.deepEqual(unsafeRun.calls.navigate, ['/admin']);
 });
+
+test('runLoginController sets localStorage Admin hint on verified admin and clears it on access denied', async () => {
+  const store = new Map();
+  const storage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k)
+  };
+
+  const adminUser = createMockUser({ uid: 'admin-hint-1', claims: { admin: true } });
+  const adminRun = createDeps({
+    auth: { currentUser: adminUser, async authStateReady() {} },
+    storage
+  });
+  await runLoginController(adminRun.deps);
+  assert.equal(store.get('myplaydex_admin_hint'), '1');
+
+  const nonAdminUser = createMockUser({ uid: 'user-hint-2', claims: { admin: false } });
+  const deniedRun = createDeps({
+    auth: { currentUser: nonAdminUser, async authStateReady() {} },
+    storage
+  });
+  await runLoginController(deniedRun.deps);
+  assert.equal(store.has('myplaydex_admin_hint'), false);
+});

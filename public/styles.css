@@ -828,6 +828,25 @@ body.modal-open {
   text-underline-offset: 2px;
 }
 
+.admin-edit-link {
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  padding: 0.15rem;
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color var(--duration-fast) var(--ease-out);
+}
+
+.admin-edit-link:hover,
+.admin-edit-link:focus-visible {
+  color: var(--accent-text);
+}
+
 /* Buttons */
 .btn {
   display: inline-flex;

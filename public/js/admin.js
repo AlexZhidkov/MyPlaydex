@@ -13,6 +13,7 @@ import {
   defaultNavigate,
   onDomReady
 } from './auth-client.js';
+import { setAdminHint, clearAdminHint } from './admin-hint.js';
 import {
   ENTITY_TYPES,
   loadFirebaseFirestoreClient,
@@ -130,6 +131,7 @@ export async function runAdminController(deps) {
     signOut,
     onAuthStateChanged,
     currentPath,
+    storage,
     navigate = defaultNavigate,
     setStatus = () => {},
     onAuthorized = () => {},
@@ -147,6 +149,7 @@ export async function runAdminController(deps) {
     const user = await resolveCurrentUser(auth, onAuthStateChanged);
 
     if (!user) {
+      clearAdminHint(storage);
       setStatus('Redirecting to sign in...');
       navigate(buildLoginRedirectUrl(resolvedPath));
       return { status: 'redirected-to-login' };
@@ -154,18 +157,21 @@ export async function runAdminController(deps) {
 
     const tokenResult = await user.getIdTokenResult();
     if (tokenResult?.claims?.admin !== true) {
+      clearAdminHint(storage);
       await signOut(auth);
       setStatus('Access denied.');
       return { status: 'access-denied' };
     }
 
     const email = user.email ?? '';
+    setAdminHint(true, storage);
     setStatus('');
     onAuthorized({ email });
 
     const handleSignOut = async () => {
       try {
         await signOut(auth);
+        clearAdminHint(storage);
         onSignedOut();
         setStatus('Signed out.');
       } catch {

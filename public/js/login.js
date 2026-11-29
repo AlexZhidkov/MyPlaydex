@@ -15,6 +15,7 @@ import {
   defaultNavigate,
   onDomReady
 } from './auth-client.js';
+import { setAdminHint, clearAdminHint } from './admin-hint.js';
 
 export { FIREBASE_AUTH_CDN_URL, FIREBASE_AUTH_CONFIG, ADMIN_ROUTE };
 
@@ -62,6 +63,7 @@ export async function runLoginController(deps) {
     signOut,
     onAuthStateChanged,
     redirectTarget,
+    storage,
     navigate = defaultNavigate,
     setStatus = () => {}
   } = deps;
@@ -77,11 +79,13 @@ export async function runLoginController(deps) {
     if (user) {
       const tokenResult = await user.getIdTokenResult();
       if (tokenResult?.claims?.admin === true) {
+        setAdminHint(true, storage);
         setStatus('Redirecting to admin...');
         navigate(safeRedirectTarget);
         return { status: 'redirected-admin' };
       }
 
+      clearAdminHint(storage);
       await signOut(auth);
       setStatus('Access denied.');
       return { status: 'access-denied' };

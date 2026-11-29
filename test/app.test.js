@@ -2699,3 +2699,127 @@ test('Location gate stays hidden and header location hydrates immediately while 
   storage.clear();
 });
 
+test('Issue #82: initApp renders admin-edit-link on cards only when localStorage Admin hint is active and does not trigger card navigation on click', async () => {
+  const store = new Map();
+  const mockStorage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, val) => store.set(key, String(val)),
+    removeItem: (key) => store.delete(key),
+    clear: () => store.clear()
+  };
+  globalThis.localStorage = mockStorage;
+
+  function setupDom() {
+    const feedListeners = new Map();
+    const makeEl = (id) => ({
+      id,
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      style: {},
+      classList: {
+        _set: new Set(),
+        add(...cls) { cls.forEach((c) => this._set.add(c)); },
+        remove(...cls) { cls.forEach((c) => this._set.delete(c)); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (this._set.has(c)) this._set.delete(c);
+            else this._set.add(c);
+          } else if (force) this._set.add(c);
+          else this._set.delete(c);
+        },
+        contains(c) { return this._set.has(c); }
+      },
+      setAttribute() {},
+      addEventListener(evt, cb) {
+        if (id === 'feed-container') {
+          if (!feedListeners.has(evt)) feedListeners.set(evt, []);
+          feedListeners.get(evt).push(cb);
+        }
+      },
+      dispatchEvent(evt) {
+        (feedListeners.get(evt.type) || []).forEach((cb) => cb(evt));
+      },
+      focus() {}
+    });
+
+    const elements = new Map([
+      ['feed-container', makeEl('feed-container')],
+      ['location-gate-overlay', makeEl('location-gate-overlay')],
+      ['current-location-label', makeEl('current-location-label')],
+      ['loading-label', makeEl('loading-label')]
+    ]);
+
+    globalThis.window = {
+      location: { search: '', hash: '', pathname: '/' },
+      history: { replaceState: () => {}, pushState: () => {}, back: () => {} },
+      localStorage: mockStorage,
+      addEventListener: () => {}
+    };
+    globalThis.document = {
+      body: { classList: { add: () => {}, remove: () => {} } },
+      getElementById: (id) => elements.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {}
+    };
+
+    return { feedContainer: elements.get('feed-container') };
+  }
+
+  saveLocation({ name: 'Perth', postcode: '6000', lat: -31.9505, lng: 115.8605 });
+
+  const sampleActivities = [
+    {
+      id: 'act-app-82',
+      title: 'Perth Social Soccer',
+      sports: ['soccer'],
+      schedule: { recurrence: 'weekly', day_of_week: 2, time_display: '6:00 PM' },
+      venue: { name: 'Langley Park', coordinates: { lat: -31.96, lng: 115.87 } },
+      source_url: 'https://example.com/soccer'
+    }
+  ];
+
+  // 1. Without Admin hint
+  const publicDom = setupDom();
+  const publicApp = initApp({
+    activities: sampleActivities,
+    analytics: null,
+    storage: mockStorage
+  });
+  await publicApp.ready;
+  assert.ok(!publicDom.feedContainer.innerHTML.includes('admin-edit-link'));
+
+  // 2. With Admin hint active
+  mockStorage.setItem('myplaydex_admin_hint', '1');
+  const adminDom = setupDom();
+  const openedUrls = [];
+  globalThis.window.open = (url) => {
+    openedUrls.push(url);
+  };
+
+  const adminApp = initApp({
+    activities: sampleActivities,
+    analytics: null,
+    storage: mockStorage
+  });
+  await adminApp.ready;
+  assert.ok(adminDom.feedContainer.innerHTML.includes('admin-edit-link'));
+  assert.ok(adminDom.feedContainer.innerHTML.includes('/admin?edit=activities:act-app-82'));
+
+  // Clicking the admin-edit-link anchor must not trigger whole-card window.open
+  const fakeAdminAnchor = {
+    closest(selector) {
+      if (selector === 'a, button') return fakeAdminAnchor;
+      return null;
+    }
+  };
+  adminDom.feedContainer.dispatchEvent({
+    type: 'click',
+    target: fakeAdminAnchor
+  });
+  assert.deepEqual(openedUrls, []);
+
+  mockStorage.clear();
+});
+

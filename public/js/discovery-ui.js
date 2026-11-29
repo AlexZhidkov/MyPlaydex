@@ -9,6 +9,7 @@ import {
   parseDateInput,
   resolveNextWeeklyOccurrence,
 } from "../shared/discovery-engine.js";
+import { buildAdminEditUrl } from "./admin-hint.js";
 
 const ICON_CALENDAR =
   '<svg class="schedule-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2" /><path d="M16 2v4M8 2v4M3 10h18" /></svg>';
@@ -21,6 +22,9 @@ const ICON_USERS =
 
 const ICON_SEARCH_EMPTY =
   '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>';
+
+const ICON_PENCIL =
+  '<svg class="admin-edit-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" /></svg>';
 
 export const CATEGORY_ICONS = {
   sports: "🏅",
@@ -485,16 +489,25 @@ function renderMapsRow(directionsUrl, labelText) {
 }
 
 /**
- * Renders Tier 4 "Suggest an edit" footer row shared across all Listing cards.
+ * Renders Tier 4 card footer row shared across all Listing cards,
+ * optionally including a subtle Admin Edit pencil link on the bottom-left.
  *
  * @param {string} editMailtoUrl
  * @param {string} titleText
+ * @param {{ collection: string, id: unknown, label: string, showAdminEdit?: boolean }} [adminEditConfig]
  * @returns {string}
  */
-function renderSuggestEditTier(editMailtoUrl, titleText) {
+function renderCardFooterTier(editMailtoUrl, titleText, adminEditConfig = null) {
+  const adminEditUrl = adminEditConfig?.showAdminEdit
+    ? buildAdminEditUrl(adminEditConfig.collection, adminEditConfig.id)
+    : null;
+  const adminEditLinkHtml = adminEditUrl
+    ? `<a href="${escapeHtml(adminEditUrl)}" class="admin-edit-link" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(`Edit ${adminEditConfig.label} in admin`)}" title="Edit in admin">${ICON_PENCIL}</a>\n        `
+    : "";
+
   return `
       <div class="card-tier card-tier-4">
-        <a href="${escapeHtml(editMailtoUrl)}" class="suggest-edit-link" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleText)}">
+        ${adminEditLinkHtml}<a href="${escapeHtml(editMailtoUrl)}" class="suggest-edit-link" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleText)}">
           Suggest an edit
         </a>
       </div>`.trim();
@@ -511,9 +524,10 @@ function normalizeDisplayCostLabel(raw = "") {
  *
  * @param {object} [activity={}]
  * @param {Date | string} [referenceDate=new Date()]
+ * @param {{ showAdminEdit?: boolean }} [options={}]
  * @returns {string} HTML string
  */
-export function renderActivityCard(activity = {}, referenceDate = new Date()) {
+export function renderActivityCard(activity = {}, referenceDate = new Date(), options = {}) {
   const sportBadges = renderSportBadges(activity);
   const isFree = activity.cost
     ? Boolean(activity.cost.is_free)
@@ -566,7 +580,12 @@ export function renderActivityCard(activity = {}, referenceDate = new Date()) {
       ${isVerified ? renderSecondarySourcesRow(activity.sources, safeSourceUrl) : ""}
 
       <!-- Tier 4: Suggest edit link -->
-      ${renderSuggestEditTier(editMailtoUrl, "Suggest an edit for this activity")}
+      ${renderCardFooterTier(editMailtoUrl, "Suggest an edit for this activity", {
+        collection: "activities",
+        id: activity.id,
+        label: "activity",
+        showAdminEdit: Boolean(options?.showAdminEdit),
+      })}
     </article>
   `.trim();
 }
@@ -698,9 +717,10 @@ function resolveCardNavigationState(listing, name, rawCandidateUrl) {
  * Renders a 4-Tier Organizer card HTML string.
  *
  * @param {object} [organizer={}]
+ * @param {{ showAdminEdit?: boolean }} [options={}]
  * @returns {string} HTML string
  */
-export function renderOrganizerCard(organizer = {}) {
+export function renderOrganizerCard(organizer = {}, options = {}) {
   const sportBadges = renderSportBadges(organizer);
   const distanceBadge = renderDistanceBadge(organizer);
 
@@ -779,7 +799,12 @@ export function renderOrganizerCard(organizer = {}) {
       </div>
 
       <!-- Tier 4: Suggest edit link -->
-      ${renderSuggestEditTier(editMailtoUrl, "Suggest an edit for this organizer")}
+      ${renderCardFooterTier(editMailtoUrl, "Suggest an edit for this organizer", {
+        collection: "organizers",
+        id: organizer.id,
+        label: "organizer",
+        showAdminEdit: Boolean(options?.showAdminEdit),
+      })}
     </article>
   `.trim();
 }
@@ -788,9 +813,10 @@ export function renderOrganizerCard(organizer = {}) {
  * Renders a 4-Tier Venue card HTML string.
  *
  * @param {object} [venue={}]
+ * @param {{ showAdminEdit?: boolean }} [options={}]
  * @returns {string} HTML string
  */
-export function renderVenueCard(venue = {}) {
+export function renderVenueCard(venue = {}, options = {}) {
   const sportBadges = renderSportBadges(venue);
   const distanceBadge = renderDistanceBadge(venue);
 
@@ -851,7 +877,12 @@ export function renderVenueCard(venue = {}) {
       </div>
 
       <!-- Tier 4: Suggest edit link -->
-      ${renderSuggestEditTier(editMailtoUrl, "Suggest an edit for this venue")}
+      ${renderCardFooterTier(editMailtoUrl, "Suggest an edit for this venue", {
+        collection: "venues",
+        id: venue.id,
+        label: "venue",
+        showAdminEdit: Boolean(options?.showAdminEdit),
+      })}
     </article>
   `.trim();
 }
