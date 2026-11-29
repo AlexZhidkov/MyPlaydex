@@ -906,6 +906,32 @@ function renderDuplicateCard(listing, roleLabel, roleClass) {
   </article>`;
 }
 
+function renderDuplicateReviewBannerHtml(flagged, candidateId, candidate) {
+  const review = flagged?.duplicateReview || null;
+  if (!review || typeof review !== 'object') return '';
+
+  const activeCandidateIds = [candidateId, candidate?.id, candidate?.docId].filter(Boolean);
+  if (!review.candidate_id || !activeCandidateIds.includes(review.candidate_id)) {
+    return '';
+  }
+
+  const verdict = typeof review.verdict === 'string' ? review.verdict.trim() : '';
+  const confidence = typeof review.confidence === 'string' ? review.confidence.trim() : '';
+  const reason = typeof review.reason === 'string' ? review.reason.trim() : '';
+  if (!verdict && !reason) return '';
+
+  const verdictLabel = verdict ? formatReviewReason(verdict) : 'Reviewed';
+  const confidenceLabel = confidence ? `${formatReviewReason(confidence)} confidence` : '';
+
+  return `<aside class="duplicate-review-banner" aria-label="Automated duplicate review">
+    <div class="duplicate-review-banner-meta">
+      <span class="duplicate-review-badge">AI review: ${escapeHtml(verdictLabel)}</span>
+      ${confidenceLabel ? `<span class="duplicate-review-confidence">${escapeHtml(confidenceLabel)}</span>` : ''}
+    </div>
+    ${reason ? `<p class="duplicate-review-reason">${escapeHtml(reason)}</p>` : ''}
+  </aside>`;
+}
+
 /**
  * Renders the side-by-side duplicate review modal dialog for a possible_duplicate Activity.
  *
@@ -971,6 +997,8 @@ export function renderDuplicateReviewDialogHtml(duplicateReview) {
         </p>
       </article>`;
 
+  const bannerHtml = renderDuplicateReviewBannerHtml(flagged, candidateId, candidate);
+
   if (status === 'confirm_delete' || status === 'deleting') {
     const targetRole = confirmDeleteTarget === 'candidate' ? 'candidate' : 'flagged';
     const targetListing = targetRole === 'candidate' ? candidate : flagged;
@@ -984,6 +1012,7 @@ export function renderDuplicateReviewDialogHtml(duplicateReview) {
 
     return `<div class="duplicate-dialog-body">
       ${headerHtml}
+      ${bannerHtml}
       <div class="duplicate-compare-grid">
         ${flaggedCardHtml}
         ${candidateCardHtml}
@@ -1009,6 +1038,7 @@ export function renderDuplicateReviewDialogHtml(duplicateReview) {
   return `<div class="duplicate-dialog-body">
     ${headerHtml}
     ${errorHtml}
+    ${bannerHtml}
     <div class="duplicate-compare-grid">
       ${flaggedCardHtml}
       ${candidateCardHtml}

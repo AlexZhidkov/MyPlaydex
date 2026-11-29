@@ -957,6 +957,43 @@ dialog::backdrop {
   gap: 1rem;
 }
 
+.duplicate-review-banner {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent-warn);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  padding: 0.7rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.duplicate-review-banner-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: var(--text-sm);
+}
+
+.duplicate-review-badge {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.duplicate-review-confidence {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.duplicate-review-reason {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 .duplicate-compare-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

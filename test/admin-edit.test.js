@@ -208,6 +208,7 @@ test('buildListingSavePayload diffs curated_fields, excludes immutable fields, r
   assert.equal(result.updatePayload.needs_review, false);
   assert.equal(result.updatePayload.review_reason, null);
   assert.deepEqual(result.updatePayload.duplicate_candidate_id, deleteFieldToken);
+  assert.deepEqual(result.updatePayload.duplicate_review, deleteFieldToken);
   assert.deepEqual(result.updatePayload.updated_at, serverTimestampToken);
 
   // source_url cleared -> verified forced false

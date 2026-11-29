@@ -623,6 +623,7 @@ export function buildListingSavePayload(entityType, originalDoc = {}, parsedValu
     needs_review: false,
     review_reason: null,
     duplicate_candidate_id: deleteField(),
+    duplicate_review: deleteField(),
     updated_at: serverTimestamp()
   };
 
@@ -636,6 +637,7 @@ export function buildListingSavePayload(entityType, originalDoc = {}, parsedValu
     updated_at: nowIso
   };
   delete nextRawDoc.duplicate_candidate_id;
+  delete nextRawDoc.duplicate_review;
 
   return {
     updatePayload,

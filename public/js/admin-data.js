@@ -140,6 +140,23 @@ export function isWithinLast24Hours(createdAtMs, nowMs = Date.now()) {
   );
 }
 
+function normalizeDuplicateReview(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const verdict = typeof value.verdict === 'string' ? value.verdict.trim() : '';
+  const confidence = typeof value.confidence === 'string' ? value.confidence.trim() : '';
+  const reason = typeof value.reason === 'string' ? value.reason.trim() : '';
+  const candidateId = typeof value.candidate_id === 'string' ? value.candidate_id.trim() : '';
+  if (!verdict && !reason) return null;
+  return {
+    verdict: verdict || null,
+    confidence: confidence || null,
+    reason,
+    candidate_id: candidateId || null,
+    model: typeof value.model === 'string' ? value.model : null,
+    reviewed_at: value.reviewed_at ?? null
+  };
+}
+
 /**
  * Normalizes a raw Firestore document from activities, organizers, or venues
  * into a uniform admin Listing view model.
@@ -167,6 +184,7 @@ export function normalizeListingDoc(entityType, docId, data = {}) {
     needsReview: Boolean(safeData.needs_review),
     reviewReason: safeData.review_reason || null,
     duplicateCandidateId: safeData.duplicate_candidate_id || null,
+    duplicateReview: normalizeDuplicateReview(safeData.duplicate_review),
     curatedFields: normalizeCuratedFields(safeData.curated_fields),
     organizerName: safeData.organizer?.name || '',
     venueName: safeData.venue?.name || '',
@@ -193,6 +211,15 @@ export async function loadFirebaseFirestoreClient() {
   const app = existingApps.length > 0 ? existingApps[0] : appSdk.initializeApp(FIREBASE_AUTH_CONFIG);
   const db = firestoreSdk.getFirestore(app);
   return { appSdk, firestoreSdk, db };
+}
+
+function buildClearReviewFieldsPayload(firestoreSdk) {
+  return {
+    needs_review: false,
+    review_reason: null,
+    duplicate_candidate_id: firestoreSdk.deleteField(),
+    duplicate_review: firestoreSdk.deleteField()
+  };
 }
 
 /**
@@ -269,9 +296,7 @@ export function createAdminFirestoreRepository({ db, firestoreSdk, now = () => D
 
       const docRef = firestoreSdk.doc(db, entityType, docId);
       await firestoreSdk.updateDoc(docRef, {
-        needs_review: false,
-        review_reason: null,
-        duplicate_candidate_id: firestoreSdk.deleteField(),
+        ...buildClearReviewFieldsPayload(firestoreSdk),
         updated_at: firestoreSdk.serverTimestamp()
       });
     },
@@ -290,9 +315,7 @@ export function createAdminFirestoreRepository({ db, firestoreSdk, now = () => D
         : null;
 
       const flaggedPayload = {
-        needs_review: false,
-        review_reason: null,
-        duplicate_candidate_id: firestoreSdk.deleteField(),
+        ...buildClearReviewFieldsPayload(firestoreSdk),
         ...(flaggedNotDuplicateOf ? { not_duplicate_of: flaggedNotDuplicateOf } : {}),
         updated_at: firestoreSdk.serverTimestamp()
       };
@@ -316,13 +339,7 @@ export function createAdminFirestoreRepository({ db, firestoreSdk, now = () => D
         (candidateListing?.duplicateCandidateId === flaggedId || candidateListing?.duplicateCandidateId === flaggedDocId);
 
       const candidatePayload = {
-        ...(clearCandidateFlag
-          ? {
-              needs_review: false,
-              review_reason: null,
-              duplicate_candidate_id: firestoreSdk.deleteField()
-            }
-          : {}),
+        ...(clearCandidateFlag ? buildClearReviewFieldsPayload(firestoreSdk) : {}),
         not_duplicate_of: candidateNotDuplicateOf,
         updated_at: firestoreSdk.serverTimestamp()
       };

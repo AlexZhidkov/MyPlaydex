@@ -610,11 +610,18 @@ export function applyListingApproved(state, entityType, docId, nowMs = Date.now(
   const markApprovedInList = (list) =>
     (list || []).map((item) => {
       if (item.key !== key && item.docId !== docId) return item;
+      const nextRaw = item.raw ? { ...item.raw } : item.raw;
+      if (nextRaw && typeof nextRaw === 'object') {
+        delete nextRaw.duplicate_candidate_id;
+        delete nextRaw.duplicate_review;
+      }
       return {
         ...item,
         needsReview: false,
         reviewReason: null,
         duplicateCandidateId: null,
+        duplicateReview: null,
+        ...(nextRaw !== undefined ? { raw: nextRaw } : {}),
         updatedAtMs: nowMs
       };
     });
@@ -672,9 +679,11 @@ export function applyDuplicateDismissed(
       }
       if (clearDupCandidateId) {
         delete nextRaw.duplicate_candidate_id;
+        delete nextRaw.duplicate_review;
       }
       return {
         ...item,
+        ...(clearDupCandidateId ? { duplicateCandidateId: null, duplicateReview: null } : {}),
         updatedAtMs: nowMs,
         raw: nextRaw
       };

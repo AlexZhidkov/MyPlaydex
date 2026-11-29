@@ -465,8 +465,24 @@ test('createAdminWorkspaceController handles duplicate review: side-by-side load
       needsReview: true,
       reviewReason: 'possible_duplicate',
       duplicateCandidateId: 'cand_2',
+      duplicateReview: {
+        verdict: 'duplicate',
+        confidence: 'low',
+        reason: 'Similar time at same park.',
+        candidate_id: 'cand_2'
+      },
       createdAtMs: nowMs - 3000,
-      updatedAtMs: nowMs - 3000
+      updatedAtMs: nowMs - 3000,
+      raw: {
+        id: 'dup_2',
+        duplicate_candidate_id: 'cand_2',
+        duplicate_review: {
+          verdict: 'duplicate',
+          confidence: 'low',
+          reason: 'Similar time at same park.',
+          candidate_id: 'cand_2'
+        }
+      }
     }
   ];
 
@@ -544,7 +560,9 @@ test('createAdminWorkspaceController handles duplicate review: side-by-side load
   assert.deepEqual(approvedIds, ['dup_1', 'dup_2']);
   assert.equal(controller.getState().duplicateReview, null);
   assert.equal(controller.getState().unreviewed.some((item) => item.docId === 'dup_2'), false);
-  assert.equal(controller.getState().newLast24h.find((item) => item.docId === 'dup_2').needsReview, false);
+  const survivingDup2 = controller.getState().newLast24h.find((item) => item.docId === 'dup_2');
+  assert.equal(survivingDup2.needsReview, false);
+  assert.equal(survivingDup2.duplicateReview, null);
 });
 
 test('createAdminWorkspaceController lazily loads canonical Venues/Organizers, applies picker selections, and cascades Venue/Organizer edits', async () => {
@@ -825,8 +843,13 @@ test('createAdminWorkspaceController.dismissDuplicateFlag clears reciprocal cand
     needsReview: true,
     reviewReason: 'possible_duplicate',
     duplicateCandidateId: 'dup_1',
+    duplicateReview: { verdict: 'duplicate', confidence: 'low', reason: 'Borderline', candidate_id: 'dup_1' },
     createdAtMs: nowMs - 2000,
-    raw: { id: 'cand_reciprocal', duplicate_candidate_id: 'dup_1' }
+    raw: {
+      id: 'cand_reciprocal',
+      duplicate_candidate_id: 'dup_1',
+      duplicate_review: { verdict: 'duplicate', confidence: 'low', reason: 'Borderline', candidate_id: 'dup_1' }
+    }
   };
   const flagged2 = {
     key: 'activities:dup_2',
@@ -849,8 +872,13 @@ test('createAdminWorkspaceController.dismissDuplicateFlag clears reciprocal cand
     needsReview: true,
     reviewReason: 'possible_duplicate',
     duplicateCandidateId: 'other_z',
+    duplicateReview: { verdict: 'distinct', confidence: 'low', reason: 'Other pair', candidate_id: 'other_z' },
     createdAtMs: nowMs - 2000,
-    raw: { id: 'cand_third_party', duplicate_candidate_id: 'other_z' }
+    raw: {
+      id: 'cand_third_party',
+      duplicate_candidate_id: 'other_z',
+      duplicate_review: { verdict: 'distinct', confidence: 'low', reason: 'Other pair', candidate_id: 'other_z' }
+    }
   };
 
   const byId = {
@@ -886,15 +914,19 @@ test('createAdminWorkspaceController.dismissDuplicateFlag clears reciprocal cand
   assert.equal(controller.getState().unreviewed.some((i) => i.docId === 'cand_reciprocal'), false);
   const recIn24h = controller.getState().newLast24h.find((i) => i.docId === 'cand_reciprocal');
   assert.equal(recIn24h.needsReview, false);
+  assert.equal(recIn24h.duplicateReview, null);
   assert.equal(recIn24h.raw.duplicate_candidate_id, undefined);
+  assert.equal(recIn24h.raw.duplicate_review, undefined);
   assert.deepEqual(recIn24h.raw.not_duplicate_of, ['dup_1']);
 
-  // 2. Third-party duplicate_candidate_id on candidate is preserved
+  // 2. Third-party duplicate_candidate_id and duplicate_review on candidate are preserved
   await controller.openDuplicateReview('dup_2');
   await controller.dismissDuplicateFlag();
   const thirdInUnreviewed = controller.getState().unreviewed.find((i) => i.docId === 'cand_third_party');
   assert.equal(thirdInUnreviewed.needsReview, true);
   assert.equal(thirdInUnreviewed.duplicateCandidateId, 'other_z');
+  assert.equal(thirdInUnreviewed.duplicateReview?.candidate_id, 'other_z');
   assert.equal(thirdInUnreviewed.raw.duplicate_candidate_id, 'other_z');
+  assert.equal(thirdInUnreviewed.raw.duplicate_review?.candidate_id, 'other_z');
   assert.deepEqual(thirdInUnreviewed.raw.not_duplicate_of, ['dup_2']);
 });

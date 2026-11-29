@@ -174,6 +174,7 @@ test('createAdminFirestoreRepository runs single-field queries and 1-click Appro
       needs_review: false,
       review_reason: null,
       duplicate_candidate_id: { __type: 'deleteField' },
+      duplicate_review: { __type: 'deleteField' },
       updated_at: { __type: 'serverTimestamp' }
     }
   });
@@ -285,6 +286,7 @@ import {
   getNewListingsLast24hViewModel,
   markApproving,
   applyListingApproved,
+  applyDuplicateDismissed,
   openDeleteDialog,
   setDeleteDialogState,
   closeDeleteDialog,
@@ -1481,6 +1483,7 @@ test('createAdminFirestoreRepository.dismissDuplicate persists symmetric dedupli
       needs_review: false,
       review_reason: null,
       duplicate_candidate_id: { __type: 'deleteField' },
+      duplicate_review: { __type: 'deleteField' },
       not_duplicate_of: ['act_cand', 'act_existing'],
       updated_at: { __type: 'serverTimestamp' }
     }
@@ -1491,6 +1494,22 @@ test('createAdminFirestoreRepository.dismissDuplicate persists symmetric dedupli
       not_duplicate_of: ['act_flagged', 'act_other'],
       updated_at: { __type: 'serverTimestamp' }
     }
+  });
+
+  // Reciprocal candidate also clears duplicate_review when clearCandidateFlag is true
+  batchUpdates.length = 0;
+  await repo.dismissDuplicate(flagged, {
+    ...candidate,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'act_flagged'
+  });
+  assert.deepEqual(batchUpdates[1].payload, {
+    needs_review: false,
+    review_reason: null,
+    duplicate_candidate_id: { __type: 'deleteField' },
+    duplicate_review: { __type: 'deleteField' },
+    not_duplicate_of: ['act_flagged', 'act_other'],
+    updated_at: { __type: 'serverTimestamp' }
   });
 
   // Missing candidate fallback updates only the flagged Activity
@@ -1511,7 +1530,137 @@ test('createAdminFirestoreRepository.dismissDuplicate persists symmetric dedupli
       needs_review: false,
       review_reason: null,
       duplicate_candidate_id: { __type: 'deleteField' },
+      duplicate_review: { __type: 'deleteField' },
       updated_at: { __type: 'serverTimestamp' }
     }
   });
+});
+
+test('normalizeListingDoc preserves duplicate_review and renderDuplicateReviewDialogHtml renders banner only when matching', () => {
+  const normalizedWithReview = normalizeListingDoc('activities', 'act_low_1', {
+    id: 'act_low_1',
+    title: 'Indoor Volleyball',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'cand_1',
+    duplicate_review: {
+      verdict: 'duplicate',
+      confidence: 'low',
+      reason: 'Same venue & <script>alert(2)</script> evening slot, different organizer.',
+      candidate_id: 'cand_1',
+      model: 'gemini-3.1-flash-lite',
+      reviewed_at: '2026-11-29T01:00:00.000Z'
+    }
+  });
+
+  assert.deepEqual(normalizedWithReview.duplicateReview, {
+    verdict: 'duplicate',
+    confidence: 'low',
+    reason: 'Same venue & <script>alert(2)</script> evening slot, different organizer.',
+    candidate_id: 'cand_1',
+    model: 'gemini-3.1-flash-lite',
+    reviewed_at: '2026-11-29T01:00:00.000Z'
+  });
+
+  const normalizedWithoutReview = normalizeListingDoc('activities', 'act_plain', {
+    id: 'act_plain',
+    title: 'Plain Activity'
+  });
+  assert.equal(normalizedWithoutReview.duplicateReview, null);
+
+  const candidate = {
+    key: 'activities:cand_1',
+    docId: 'cand_1',
+    id: 'cand_1',
+    entityType: 'activities',
+    name: 'Thursday Indoor Volleyball',
+    needsReview: false,
+    reviewReason: null
+  };
+
+  // Matching candidate -> renders verdict, confidence, and escaped rationale banner
+  const withBannerHtml = renderDuplicateReviewDialogHtml({
+    status: 'ready',
+    flagged: normalizedWithReview,
+    candidateId: 'cand_1',
+    candidate,
+    confirmDeleteTarget: null,
+    error: null
+  });
+  assert.match(withBannerHtml, /duplicate-review-banner/);
+  assert.match(withBannerHtml, /duplicate/i);
+  assert.match(withBannerHtml, /low/i);
+  assert.match(withBannerHtml, /Same venue &amp; &lt;script&gt;alert\(2\)&lt;\/script&gt; evening slot, different organizer\./);
+  assert.doesNotMatch(withBannerHtml, /<script>alert\(2\)<\/script>/);
+
+  // Absent duplicate_review -> omits banner cleanly
+  const withoutBannerHtml = renderDuplicateReviewDialogHtml({
+    status: 'ready',
+    flagged: {
+      ...normalizedWithReview,
+      duplicateReview: null
+    },
+    candidateId: 'cand_1',
+    candidate,
+    confirmDeleteTarget: null,
+    error: null
+  });
+  assert.doesNotMatch(withoutBannerHtml, /duplicate-review-banner/);
+
+  // Stale duplicate_review for a different candidate -> omits banner cleanly
+  const staleBannerHtml = renderDuplicateReviewDialogHtml({
+    status: 'ready',
+    flagged: {
+      ...normalizedWithReview,
+      duplicateReview: {
+        ...normalizedWithReview.duplicateReview,
+        candidate_id: 'other_cand_99'
+      }
+    },
+    candidateId: 'cand_1',
+    candidate,
+    confirmDeleteTarget: null,
+    error: null
+  });
+  assert.doesNotMatch(staleBannerHtml, /duplicate-review-banner/);
+});
+
+test('applyListingApproved and applyDuplicateDismissed clear duplicateReview in local state', () => {
+  const baseFlagged = normalizeListingDoc('activities', 'act_1', {
+    id: 'act_1',
+    title: 'Twilight Futsal',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'act_2',
+    duplicate_review: {
+      verdict: 'duplicate',
+      confidence: 'low',
+      reason: 'Same evening slot.',
+      candidate_id: 'act_2'
+    }
+  });
+
+  const baseState = {
+    ...createAdminWorkspaceState(),
+    unreviewed: [baseFlagged],
+    newLast24h: [baseFlagged]
+  };
+
+  const approvedState = applyListingApproved(baseState, 'activities', 'act_1', 123456);
+  const approvedIn24h = approvedState.newLast24h.find((item) => item.docId === 'act_1');
+  assert.equal(approvedIn24h.duplicateCandidateId, null);
+  assert.equal(approvedIn24h.duplicateReview, null);
+  assert.equal(approvedIn24h.raw.duplicate_review, undefined);
+
+  const dismissedState = applyDuplicateDismissed(
+    baseState,
+    'act_1',
+    'act_2',
+    { flaggedNotDuplicateOf: ['act_2'], candidateNotDuplicateOf: ['act_1'] },
+    123456
+  );
+  const dismissedIn24h = dismissedState.newLast24h.find((item) => item.docId === 'act_1');
+  assert.equal(dismissedIn24h.duplicateCandidateId, null);
+  assert.equal(dismissedIn24h.duplicateReview, null);
+  assert.equal(dismissedIn24h.raw.duplicate_review, undefined);
 });
