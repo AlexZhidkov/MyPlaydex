@@ -700,11 +700,16 @@ dialog::backdrop {
 
 .edit-drawer-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 0.5rem;
   padding: 0.9rem 1.25rem;
   border-top: 1px solid var(--border);
   background: var(--surface);
+}
+
+.edit-drawer-delete-btn {
+  margin-right: auto;
 }
 
 .edit-readonly-grid {

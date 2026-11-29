@@ -746,6 +746,11 @@ export function applyListingDeleted(state, entityType, docId) {
     ? (state.canonicalOrganizers || []).filter((item) => item.key !== key && item.docId !== docId)
     : state.canonicalOrganizers;
 
+  const shouldCloseEditDrawer =
+    state.editDrawer &&
+    state.editDrawer.entityType === entityType &&
+    state.editDrawer.docId === docId;
+
   return {
     ...state,
     unreviewed: nextUnreviewed,
@@ -756,6 +761,7 @@ export function applyListingDeleted(state, entityType, docId) {
     approvingKeys: updateKeySet(state.approvingKeys, key, false),
     deletingKeys: updateKeySet(state.deletingKeys, key, false),
     deleteDialog: null,
+    editDrawer: shouldCloseEditDrawer ? null : state.editDrawer,
     actionError: null
   };
 }

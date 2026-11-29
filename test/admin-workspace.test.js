@@ -430,6 +430,37 @@ test('admin-state manages deleteDialog lifecycle, markDeleting, and applyListing
   assert.equal(state.deleteDialog, null);
 });
 
+test('applyListingDeleted closes matching editDrawer and preserves non-matching editDrawer', () => {
+  const drawerForA1 = {
+    status: 'editing',
+    revision: 0,
+    entityType: 'activities',
+    docId: 'a1',
+    originalDoc: { id: 'a1', title: 'Yoga' },
+    readOnly: { id: 'a1' },
+    values: { title: 'Yoga' },
+    fieldErrors: {},
+    error: null
+  };
+  const stateWithMatchingDrawer = {
+    ...createAdminWorkspaceState(),
+    editDrawer: drawerForA1,
+    deleteDialog: { status: 'deleting', entityType: 'activities', docId: 'a1', entityId: 'a1', name: 'Yoga', linkedActivities: [], error: null }
+  };
+  const afterDeleteMatching = applyListingDeleted(stateWithMatchingDrawer, 'activities', 'a1');
+  assert.equal(afterDeleteMatching.editDrawer, null);
+  assert.equal(afterDeleteMatching.deleteDialog, null);
+
+  const stateWithOtherDrawer = {
+    ...createAdminWorkspaceState(),
+    editDrawer: drawerForA1,
+    deleteDialog: { status: 'deleting', entityType: 'venues', docId: 'v1', entityId: 'v1', name: 'Beatty Park', linkedActivities: [], error: null }
+  };
+  const afterDeleteOther = applyListingDeleted(stateWithOtherDrawer, 'venues', 'v1');
+  assert.equal(afterDeleteOther.editDrawer, drawerForA1);
+  assert.equal(afterDeleteOther.deleteDialog, null);
+});
+
 import { renderWorkspaceHtml, renderDeleteDialogHtml, renderDuplicateReviewDialogHtml } from '../public/js/admin-ui.js';
 
 test('renderWorkspaceHtml renders Unreviewed Listings view with entity tabs, reason select, Approve button, and XSS escaping', () => {
@@ -788,6 +819,33 @@ test('renderEditDrawerHtml renders read-only metadata, mutable fields, source_ur
   assert.match(html, /name="verified"[^>]*disabled/);
   assert.doesNotMatch(html, /<script>alert\(1\)<\/script>/);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test('renderEditDrawerHtml renders Delete button in footer for Activity, Organizer, and Venue and disables it while saving', () => {
+  for (const entityType of ['activities', 'organizers', 'venues']) {
+    const editingHtml = renderEditDrawerHtml({
+      status: 'editing',
+      entityType,
+      docId: `${entityType}_1`,
+      readOnly: { id: `${entityType}_1` },
+      values: { name: 'Test', title: 'Test' },
+      fieldErrors: {},
+      error: null
+    });
+    assert.match(editingHtml, /<footer class="edit-drawer-footer">[\s\S]*data-action="delete-from-edit"[^>]*>Delete<\/button>/);
+    assert.doesNotMatch(editingHtml, /data-action="delete-from-edit"[^>]*disabled/);
+
+    const savingHtml = renderEditDrawerHtml({
+      status: 'saving',
+      entityType,
+      docId: `${entityType}_1`,
+      readOnly: { id: `${entityType}_1` },
+      values: { name: 'Test', title: 'Test' },
+      fieldErrors: {},
+      error: null
+    });
+    assert.match(savingHtml, /data-action="delete-from-edit"[^>]*disabled/);
+  }
 });
 
 test('createAdminFirestoreRepository.fetchListingById returns normalized listing when found and null when missing', async () => {

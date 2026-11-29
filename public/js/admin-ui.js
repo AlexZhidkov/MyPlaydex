@@ -844,6 +844,7 @@ export function renderEditDrawerHtml(editDrawer, pickerContext = {}) {
       </form>
     </div>
     <footer class="edit-drawer-footer">
+      <button type="button" class="delete-btn edit-drawer-delete-btn" data-action="delete-from-edit"${isSaving ? ' disabled' : ''}>Delete</button>
       <button type="button" class="dialog-cancel-btn" data-action="close-edit"${isSaving ? ' disabled' : ''}>Cancel</button>
       <button type="submit" form="admin-edit-form" class="save-btn"${isSaving ? ' disabled' : ''}>${isSaving ? 'Saving...' : 'Save & Approve'}</button>
     </footer>

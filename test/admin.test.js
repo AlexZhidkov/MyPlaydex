@@ -5,7 +5,8 @@ import path from 'node:path';
 import {
   runAdminController,
   createAdminWorkspaceController,
-  parseAdminEditDeepLink
+  parseAdminEditDeepLink,
+  bindWorkspaceEvents
 } from '../public/js/admin.js';
 
 function createMockUser({ uid = 'user-1', email = 'admin@myplaydex.com', claims = {} } = {}) {
@@ -1103,4 +1104,152 @@ test('createAdminWorkspaceController.openEditByDeepLink shows inline alert for i
   await controller.openEditByDeepLink('?edit=venues:missing_venue');
   assert.equal(controller.getState().editDrawer, null);
   assert.match(controller.getState().actionError, /not found/i);
+});
+
+test('createAdminWorkspaceController deletes deep-linked Listing from Edit drawer, supports cancel, blocks linked Venues, and clears URL on confirm', async () => {
+  const deletedCalls = [];
+  let clearDeepLinkCount = 0;
+
+  const deepLinkedActivity = {
+    key: 'activities:act_old',
+    docId: 'act_old',
+    entityType: 'activities',
+    id: 'act_old',
+    name: 'Old Reviewed Futsal',
+    needsReview: false,
+    raw: {
+      id: 'act_old',
+      title: 'Old Reviewed Futsal',
+      description: 'Weekly indoor soccer',
+      region_id: 'perth',
+      category: 'sports',
+      subcategory: 'futsal',
+      coordinates: { lat: -31.95, lng: 115.86 },
+      needs_review: false
+    }
+  };
+
+  const queuedVenue = {
+    key: 'venues:ven_1',
+    docId: 'ven_1',
+    entityType: 'venues',
+    id: 'ven_1',
+    name: 'Beatty Park',
+    needsReview: true,
+    raw: {
+      id: 'ven_1',
+      name: 'Beatty Park',
+      region_id: 'perth',
+      address: '220 Vincent St, North Perth WA 6006',
+      coordinates: { lat: -31.937, lng: 115.852 },
+      needs_review: true
+    }
+  };
+
+  let linkedActivitiesResult = [{ id: 'act_linked', title: 'Morning Swim' }];
+
+  const repository = {
+    async fetchUnreviewedListings() {
+      return [queuedVenue];
+    },
+    async fetchNewListingsLast24h() {
+      return [queuedVenue];
+    },
+    async fetchListingById(entityType, docId) {
+      if (entityType === 'activities' && docId === 'act_old') return deepLinkedActivity;
+      return null;
+    },
+    async findLinkedActivities() {
+      return linkedActivitiesResult;
+    },
+    async deleteListing(entityType, docId, options) {
+      deletedCalls.push({ entityType, docId, options });
+      return { blocked: false, linkedActivities: [] };
+    }
+  };
+
+  const controller = createAdminWorkspaceController({
+    repository,
+    onClearDeepLink: () => {
+      clearDeepLinkCount += 1;
+    }
+  });
+  await controller.loadAll();
+
+  // 1. Deep-linked Activity: requestDelete uses originalDoc name/id, cancelDelete preserves editDrawer & unsaved edits
+  await controller.openEditByDeepLink('?edit=activities:act_old');
+  controller.getState().editDrawer.values.title = 'Unsaved Edited Title';
+  await controller.requestDelete('activities', 'act_old');
+  assert.equal(controller.getState().deleteDialog.status, 'confirm');
+  assert.equal(controller.getState().deleteDialog.name, 'Old Reviewed Futsal');
+  assert.ok(controller.getState().editDrawer, 'editDrawer stays open during delete confirmation');
+
+  controller.cancelDelete();
+  assert.equal(controller.getState().deleteDialog, null);
+  assert.equal(controller.getState().editDrawer.docId, 'act_old');
+  assert.equal(controller.getState().editDrawer.values.title, 'Unsaved Edited Title');
+  assert.equal(clearDeepLinkCount, 0);
+
+  // Confirming deletion removes listing, closes both dialogs, and clears deep-link
+  await controller.requestDelete('activities', 'act_old');
+  await controller.confirmDelete();
+  assert.deepEqual(deletedCalls, [{ entityType: 'activities', docId: 'act_old', options: { entityId: 'act_old' } }]);
+  assert.equal(controller.getState().deleteDialog, null);
+  assert.equal(controller.getState().editDrawer, null);
+  assert.equal(clearDeepLinkCount, 1);
+
+  // 2. Venue in queues: blocked when linked Activities exist, then unblocked and removed from queues
+  controller.openEdit('venues', 'ven_1');
+  await controller.requestDelete('venues', 'ven_1');
+  assert.equal(controller.getState().deleteDialog.status, 'blocked');
+  assert.equal(controller.getState().deleteDialog.linkedActivities.length, 1);
+  assert.ok(controller.getState().editDrawer);
+
+  controller.cancelDelete();
+  linkedActivitiesResult = [];
+  await controller.requestDelete('venues', 'ven_1');
+  assert.equal(controller.getState().deleteDialog.status, 'confirm');
+  await controller.confirmDelete();
+
+  assert.equal(controller.getState().deleteDialog, null);
+  assert.equal(controller.getState().editDrawer, null);
+  assert.equal(controller.getState().unreviewed.length, 0);
+  assert.equal(controller.getState().newLast24h.length, 0);
+  assert.equal(clearDeepLinkCount, 2);
+});
+
+test('bindWorkspaceEvents routes delete-from-edit click in editDialogEl to controller.requestDelete unless saving', () => {
+  const listeners = {};
+  const editDialogEl = {
+    addEventListener(type, fn) {
+      listeners[type] = fn;
+    }
+  };
+  const curationEl = { addEventListener() {} };
+  const requested = [];
+  let drawerState = { entityType: 'organizers', docId: 'org_1', status: 'editing' };
+
+  const controller = {
+    getState: () => ({ editDrawer: drawerState }),
+    requestDelete(entityType, docId) {
+      requested.push({ entityType, docId });
+    }
+  };
+
+  bindWorkspaceEvents({ curationEl, editDialogEl, controller });
+
+  const makeClickEvent = (action) => ({
+    target: {
+      closest(selector) {
+        return selector === '[data-action]' ? { dataset: { action } } : null;
+      }
+    }
+  });
+
+  listeners.click(makeClickEvent('delete-from-edit'));
+  assert.deepEqual(requested, [{ entityType: 'organizers', docId: 'org_1' }]);
+
+  drawerState = { entityType: 'organizers', docId: 'org_1', status: 'saving' };
+  listeners.click(makeClickEvent('delete-from-edit'));
+  assert.equal(requested.length, 1);
 });

@@ -180,6 +180,25 @@ export async function runAdminController(deps) {
   }
 }
 
+function isEditDrawerFor(editDrawer, entityType, docId) {
+  return Boolean(editDrawer && editDrawer.entityType === entityType && editDrawer.docId === docId);
+}
+
+function getEditDrawerListingSummary(editDrawer, entityType, docId) {
+  if (!isEditDrawerFor(editDrawer, entityType, docId)) return null;
+  return {
+    entityType,
+    docId,
+    id: editDrawer.originalDoc?.id || docId,
+    name:
+      editDrawer.originalDoc?.name ||
+      editDrawer.originalDoc?.title ||
+      editDrawer.values?.name ||
+      editDrawer.values?.title ||
+      docId
+  };
+}
+
 /**
  * Creates the stateful /admin curation controller coordinating Firestore loads,
  * view/filter transitions, and 1-click Approve mutations.
@@ -331,10 +350,14 @@ export function createAdminWorkspaceController({
     },
 
     async requestDelete(entityType, docId) {
+      if (isEditDrawerFor(state.editDrawer, entityType, docId) && state.editDrawer.status === 'saving') {
+        return state;
+      }
       const key = `${entityType}:${docId}`;
       const listing =
         state.unreviewed.find((item) => item.key === key) ||
         state.newLast24h.find((item) => item.key === key) ||
+        getEditDrawerListingSummary(state.editDrawer, entityType, docId) ||
         { entityType, docId, id: docId, name: docId };
 
       const target = {
@@ -413,7 +436,12 @@ export function createAdminWorkspaceController({
             })
           );
         }
-        return commit(applyListingDeleted(state, dialog.entityType, dialog.docId));
+        const hadDrawerForDeleted = isEditDrawerFor(state.editDrawer, dialog.entityType, dialog.docId);
+        const nextState = commit(applyListingDeleted(state, dialog.entityType, dialog.docId));
+        if (hadDrawerForDeleted) {
+          onClearDeepLink();
+        }
+        return nextState;
       } catch {
         return commit(
           setDeleteDialogState(markDeleting(state, key, false), {
@@ -743,7 +771,7 @@ function readFormValues(formEl) {
   return values;
 }
 
-function bindWorkspaceEvents({ curationEl, deleteDialogEl, editDialogEl, duplicateDialogEl, controller }) {
+export function bindWorkspaceEvents({ curationEl, deleteDialogEl, editDialogEl, duplicateDialogEl, controller }) {
   curationEl.addEventListener('click', (event) => {
     const target = event.target?.closest?.('[data-action]');
     if (!target) return;
@@ -801,6 +829,11 @@ function bindWorkspaceEvents({ curationEl, deleteDialogEl, editDialogEl, duplica
       const action = target.dataset.action;
       if (action === 'close-edit') {
         controller.closeEdit();
+      } else if (action === 'delete-from-edit') {
+        const drawer = controller.getState().editDrawer;
+        if (drawer && drawer.status !== 'saving') {
+          controller.requestDelete(drawer.entityType, drawer.docId);
+        }
       } else if (action === 'select-canonical-venue') {
         const formEl = editDialogEl.querySelector('#admin-edit-form');
         const currentValues = formEl ? readFormValues(formEl) : undefined;
