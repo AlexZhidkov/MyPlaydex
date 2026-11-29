@@ -22,6 +22,8 @@ export const DEFAULT_RETRY_BASE_DELAY_MS = 2000;
 export const DEFAULT_MAX_RETRY_DELAY_MS = 150000;
 export const DEFAULT_RETRY_JITTER_MS = 1000;
 export const RETRYABLE_HTTP_STATUS_CODES = new Set([429, 502, 503, 504]);
+const DIAGNOSTIC_HTTP_HEADERS = ['server', 'cf-ray', 'x-litespeed-cache', 'x-sucuri-id', 'retry-after', 'content-type'];
+const MAX_ERROR_BODY_SNIPPET_LENGTH = 160;
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -411,4 +413,58 @@ export function deriveDeterministicCouncilSourceId({ nativeId, url, title, start
   const schedule = startTime ? parseSchedule({ start_time: startTime }) : null;
   const dateSlug = schedule?.start_date ? slugify(schedule.start_date) : '';
   return [titleSlug, dateSlug].filter(Boolean).join('_') || 'activity';
+}
+
+/**
+ * Formats selected response headers into a compact diagnostic string for HTTP errors.
+ *
+ * @param {Headers | Record<string, string> | undefined} headers
+ * @returns {string}
+ */
+export function formatDiagnosticHeaders(headers) {
+  if (!headers) return '';
+  const pairs = [];
+  for (const name of DIAGNOSTIC_HTTP_HEADERS) {
+    let value;
+    if (typeof headers.get === 'function') {
+      value = headers.get(name);
+    } else {
+      const matchingKey = Object.keys(headers).find(k => k.toLowerCase() === name);
+      value = matchingKey ? headers[matchingKey] : undefined;
+    }
+    if (typeof value === 'string' && value.trim()) {
+      pairs.push(`${name}=${value.trim()}`);
+    }
+  }
+  return pairs.join(', ');
+}
+
+/**
+ * Builds a concise diagnostic summary (URL, key WAF/server headers, and short body snippet)
+ * for non-OK HTTP responses such as 403 Forbidden.
+ *
+ * @param {Response | object} response
+ * @param {string} [url]
+ * @returns {Promise<string>}
+ */
+export async function formatHttpErrorDiagnostics(response, url = '') {
+  const diagHeaders = formatDiagnosticHeaders(response?.headers);
+  let bodySnippet = '';
+
+  if (typeof response?.text === 'function') {
+    try {
+      const rawText = await response.text();
+      const collapsed = String(rawText || '').replace(/\s+/g, ' ').trim();
+      if (collapsed) {
+        const truncated = collapsed.length > MAX_ERROR_BODY_SNIPPET_LENGTH
+          ? `${collapsed.slice(0, MAX_ERROR_BODY_SNIPPET_LENGTH)}...`
+          : collapsed;
+        bodySnippet = `body=${JSON.stringify(truncated)}`;
+      }
+    } catch {
+      // Ignore body read failures so the original HTTP status error is preserved
+    }
+  }
+
+  return [url, diagHeaders, bodySnippet].filter(Boolean).join(', ');
 }

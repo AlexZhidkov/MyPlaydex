@@ -13,6 +13,7 @@ export const FREMANTLE_CONFIG = {
   source: 'fremantle',
   label: 'City of Fremantle',
   group: 'councils',
+  localOnly: true,
   endpoint: FREMANTLE_ENDPOINT,
   baseUrl: FREMANTLE_BASE_URL,
   regionId: 'perth',

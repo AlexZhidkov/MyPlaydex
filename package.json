@@ -16,6 +16,7 @@
     "sync:humanitix": "node src/humanitix-sync.js",
     "sync:visit-perth": "node src/crawler-runner.js --crawler=visit_perth",
     "sync:cockburn": "node src/crawler-runner.js --crawler=cockburn",
+    "sync:fremantle": "node src/crawler-runner.js --crawler=fremantle",
     "sync:local-councils": "node src/crawler-runner.js --crawler=local-councils",
     "enrich:organizers": "node src/organizer-enricher.js",
     "sync:organizer-websites": "node src/organizer-website-sync.js",

@@ -12,6 +12,7 @@ import {
   DEFAULT_PAGE_DELAY_MS,
   deriveDeterministicCouncilSourceId,
   filterCouncilItem,
+  formatHttpErrorDiagnostics,
   paginateCouncilPages,
   resolveCouncilCategoryAndSubcategory,
   sleepMs
@@ -733,7 +734,12 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
           });
 
           if (!response.ok) {
-            throw new Error(`${config.label || config.source} responded with HTTP ${response.status}: ${response.statusText || ''}`.trim());
+            const diagDetail = await formatHttpErrorDiagnostics(response, config.endpoint);
+            const suffix = diagDetail ? ` (${diagDetail})` : '';
+            const statusText = response.statusText || '';
+            throw new Error(
+              `${config.label || config.source} responded with HTTP ${response.status}: ${statusText}`.trim() + suffix
+            );
           }
 
           const json = await response.json();

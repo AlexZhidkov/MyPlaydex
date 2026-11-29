@@ -384,11 +384,15 @@ test('Slice 5: Pre-filters civic/admin notices, online-only items, Expired Activ
   assert.equal(listings[0].category, 'sports');
 });
 
-test('Slice 6: getDefaultCrawlers registers fremantle under councils group', () => {
+test('Slice 6: getDefaultCrawlers excludes fremantle by default and registers it under councils group as localOnly when opted in', () => {
   const defaults = getDefaultCrawlers();
-  const fremantle = defaults.find(c => c.name === 'fremantle');
-  assert.ok(fremantle, 'fremantle should be registered in getDefaultCrawlers()');
+  assert.equal(defaults.find(c => c.name === 'fremantle'), undefined, 'fremantle should be excluded from default scheduled crawlers');
+
+  const optedIn = getDefaultCrawlers({ includeFremantle: true });
+  const fremantle = optedIn.find(c => c.name === 'fremantle');
+  assert.ok(fremantle, 'fremantle should be registered when includeFremantle is true');
   assert.equal(fremantle.group, 'councils');
+  assert.equal(fremantle.localOnly, true);
   assert.equal(fremantle.minExpectedListings, 1);
   assert.deepEqual(fremantle.fallbackCentroid, FREMANTLE_LGA_CENTROID);
 });
@@ -718,4 +722,52 @@ test('Slice 9: Detail taxonomy filters civic event-type-council-and-committee-me
   assert.equal(listings.length, 1);
   assert.equal(listings[0].source_id, '702');
   assert.equal(listings[0].category, 'music');
+});
+
+test('Slice 8: HTTP 403 error includes endpoint URL, WAF/server headers, and truncated response body snippet', async () => {
+  const longBody = `  <html><body>Access denied by LiteSpeed WAF policy. ${'x'.repeat(200)}</body></html>  `;
+  const crawler = createFremantleCrawler({
+    pageDelayMs: 0,
+    fetchFn: async () => ({
+      ok: false,
+      status: 403,
+      statusText: 'Forbidden',
+      headers: new Headers({
+        Server: 'LiteSpeed',
+        'CF-Ray': '99999-PER',
+        'Content-Type': 'text/html; charset=utf-8'
+      }),
+      async text() {
+        return longBody;
+      }
+    })
+  });
+
+  await assert.rejects(
+    () => crawler.fetchListings(),
+    err => {
+      assert.match(err.message, /^City of Fremantle responded with HTTP 403: Forbidden \(/);
+      assert.match(err.message, /https:\/\/www\.fremantle\.wa\.gov\.au\/wp-json\/aw\/v1\/event/);
+      assert.match(err.message, /server=LiteSpeed/);
+      assert.match(err.message, /cf-ray=99999-PER/);
+      assert.match(err.message, /content-type=text\/html; charset=utf-8/);
+      assert.match(err.message, /body="<html><body>Access denied by LiteSpeed WAF policy\./);
+      assert.match(err.message, /\.\.\."\)$/);
+      return true;
+    }
+  );
+
+  const minimalCrawler = createFremantleCrawler({
+    pageDelayMs: 0,
+    fetchFn: async () => ({
+      ok: false,
+      status: 403,
+      statusText: 'Forbidden'
+    })
+  });
+
+  await assert.rejects(
+    () => minimalCrawler.fetchListings(),
+    /City of Fremantle responded with HTTP 403: Forbidden \(https:\/\/www\.fremantle\.wa\.gov\.au\/wp-json\/aw\/v1\/event\)/
+  );
 });
