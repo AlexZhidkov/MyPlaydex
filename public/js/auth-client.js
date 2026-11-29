@@ -13,6 +13,76 @@ import {
 export const FIREBASE_AUTH_CDN_URL = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-auth.js`;
 export const LOGIN_ROUTE = '/login';
 export const ADMIN_ROUTE = '/admin';
+const DUMMY_ORIGIN = 'https://myplaydex.invalid';
+
+/**
+ * Validates that a candidate redirect target is a relative, same-origin /admin path,
+ * preventing open redirects. Falls back to '/admin' for any invalid or external input.
+ *
+ * @param {unknown} candidate
+ * @returns {string}
+ */
+export function resolveSafeAdminRedirectTarget(candidate) {
+  if (typeof candidate !== 'string') return ADMIN_ROUTE;
+  const trimmed = candidate.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.startsWith('/\\')) {
+    return ADMIN_ROUTE;
+  }
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return ADMIN_ROUTE;
+  }
+
+  try {
+    const parsed = new URL(trimmed, DUMMY_ORIGIN);
+    if (parsed.origin !== DUMMY_ORIGIN) {
+      return ADMIN_ROUTE;
+    }
+    if (parsed.pathname !== ADMIN_ROUTE && parsed.pathname !== `${ADMIN_ROUTE}.html`) {
+      return ADMIN_ROUTE;
+    }
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    return ADMIN_ROUTE;
+  }
+}
+
+/**
+ * Builds the /login redirect URL, preserving a validated /admin deep-link target
+ * via ?redirect=... when query or hash state is present.
+ *
+ * @param {unknown} targetPath
+ * @returns {string}
+ */
+export function buildLoginRedirectUrl(targetPath) {
+  const safeTarget = resolveSafeAdminRedirectTarget(targetPath);
+  if (safeTarget === ADMIN_ROUTE) {
+    return LOGIN_ROUTE;
+  }
+  return `${LOGIN_ROUTE}?redirect=${encodeURIComponent(safeTarget)}`;
+}
+
+/**
+ * Removes the `edit` query parameter from a location-like object, returning the
+ * updated relative URL or `null` if `edit` was not present.
+ *
+ * @param {{ pathname?: string, search?: string, hash?: string } | null | undefined} locationLike
+ * @returns {string | null}
+ */
+export function stripEditQueryParam(locationLike) {
+  if (!locationLike || typeof locationLike !== 'object') return null;
+  const pathname = typeof locationLike.pathname === 'string' && locationLike.pathname
+    ? locationLike.pathname
+    : ADMIN_ROUTE;
+  const search = typeof locationLike.search === 'string' ? locationLike.search : '';
+  const hash = typeof locationLike.hash === 'string' ? locationLike.hash : '';
+
+  const params = new URLSearchParams(search);
+  if (!params.has('edit')) return null;
+
+  params.delete('edit');
+  const nextSearch = params.toString();
+  return `${pathname}${nextSearch ? `?${nextSearch}` : ''}${hash}`;
+}
 
 export const FIREBASE_AUTH_CONFIG = Object.freeze({
   ...FIREBASE_WEB_CONFIG,

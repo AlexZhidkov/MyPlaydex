@@ -5,13 +5,16 @@
 
 import { isBrowserEnvironment } from './analytics.js';
 import {
-  LOGIN_ROUTE,
+  ADMIN_ROUTE,
   resolveCurrentUser,
   loadFirebaseAuthClient,
+  buildLoginRedirectUrl,
+  stripEditQueryParam,
   defaultNavigate,
   onDomReady
 } from './auth-client.js';
 import {
+  ENTITY_TYPES,
   loadFirebaseFirestoreClient,
   createAdminFirestoreRepository,
   requiresLinkedActivityCheck,
@@ -59,6 +62,61 @@ import {
 } from './admin-ui.js';
 
 /**
+ * Parses and validates an `/admin?edit=<collection>:<id>` deep-link query string.
+ *
+ * @param {string | URLSearchParams | null | undefined} search
+ * @returns {{ requested: false } | { requested: true, valid: true, entityType: string, docId: string } | { requested: true, valid: false, error: string, entityType?: string, docId?: string }}
+ */
+export function parseAdminEditDeepLink(search) {
+  const params = search instanceof URLSearchParams
+    ? search
+    : new URLSearchParams(typeof search === 'string' ? search : '');
+  if (!params.has('edit')) {
+    return { requested: false };
+  }
+
+  const raw = (params.get('edit') ?? '').trim();
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx <= 0 || colonIdx === raw.length - 1) {
+    return {
+      requested: true,
+      valid: false,
+      error: 'Invalid edit link format. Expected ?edit=<collection>:<id>.'
+    };
+  }
+
+  const entityType = raw.slice(0, colonIdx);
+  const docId = raw.slice(colonIdx + 1).trim();
+
+  if (!ENTITY_TYPES.includes(entityType)) {
+    return {
+      requested: true,
+      valid: false,
+      entityType,
+      docId,
+      error: `Unsupported collection "${entityType}". Expected activities, organizers, or venues.`
+    };
+  }
+
+  if (!docId || docId.includes('/') || docId === '.' || docId === '..') {
+    return {
+      requested: true,
+      valid: false,
+      entityType,
+      docId,
+      error: 'Invalid listing ID in edit link.'
+    };
+  }
+
+  return {
+    requested: true,
+    valid: true,
+    entityType,
+    docId
+  };
+}
+
+/**
  * Executes the /admin session guard and wires the sign-out action.
  *
  * @param {object} deps
@@ -71,11 +129,18 @@ export async function runAdminController(deps) {
     setPersistence,
     signOut,
     onAuthStateChanged,
+    currentPath,
     navigate = defaultNavigate,
     setStatus = () => {},
     onAuthorized = () => {},
     onSignedOut = () => {}
   } = deps;
+
+  const resolvedPath = currentPath !== undefined
+    ? currentPath
+    : (typeof window !== 'undefined' && window.location
+      ? `${window.location.pathname || ADMIN_ROUTE}${window.location.search || ''}${window.location.hash || ''}`
+      : ADMIN_ROUTE);
 
   try {
     await setPersistence(auth, browserLocalPersistence);
@@ -83,7 +148,7 @@ export async function runAdminController(deps) {
 
     if (!user) {
       setStatus('Redirecting to sign in...');
-      navigate(LOGIN_ROUTE);
+      navigate(buildLoginRedirectUrl(resolvedPath));
       return { status: 'redirected-to-login' };
     }
 
@@ -127,6 +192,7 @@ export async function runAdminController(deps) {
 export function createAdminWorkspaceController({
   repository,
   onStateChange = () => {},
+  onClearDeepLink = () => {},
   now = () => Date.now()
 }) {
   let state = createAdminWorkspaceState();
@@ -136,6 +202,23 @@ export function createAdminWorkspaceController({
     state = nextState;
     onStateChange(state);
     return state;
+  }
+
+  function openDrawerForListing(entityType, docId, listing) {
+    const originalDoc = listing.raw || listing;
+    const draft = createEditDraft(entityType, listing);
+    const nextState = commit(
+      openEditDrawer(state, {
+        entityType,
+        docId,
+        originalDoc,
+        draft
+      })
+    );
+    if (entityType === 'activities') {
+      void loadCanonicalEntities();
+    }
+    return nextState;
   }
 
   async function loadCanonicalEntities({ force = false } = {}) {
@@ -348,20 +431,36 @@ export function createAdminWorkspaceController({
         state.newLast24h.find((item) => item.key === key);
       if (!listing) return state;
 
-      const originalDoc = listing.raw || listing;
-      const draft = createEditDraft(entityType, listing);
-      const nextState = commit(
-        openEditDrawer(state, {
-          entityType,
-          docId,
-          originalDoc,
-          draft
-        })
-      );
-      if (entityType === 'activities') {
-        void loadCanonicalEntities();
+      return openDrawerForListing(entityType, docId, listing);
+    },
+
+    async openEditByDeepLink(search) {
+      const parsed = parseAdminEditDeepLink(search);
+      if (!parsed.requested) return state;
+
+      if (!parsed.valid) {
+        return commit({
+          ...state,
+          actionError: parsed.error
+        });
       }
-      return nextState;
+
+      try {
+        const listing = await repository.fetchListingById(parsed.entityType, parsed.docId);
+        if (!listing) {
+          return commit({
+            ...state,
+            actionError: `Listing "${parsed.entityType}:${parsed.docId}" was not found or has been deleted.`
+          });
+        }
+
+        return openDrawerForListing(parsed.entityType, parsed.docId, listing);
+      } catch {
+        return commit({
+          ...state,
+          actionError: 'Unable to load the requested listing right now. Please try again.'
+        });
+      }
     },
 
     selectCanonicalVenue(venueId, currentFormValues) {
@@ -405,7 +504,12 @@ export function createAdminWorkspaceController({
     },
 
     closeEdit() {
-      return commit(closeEditDrawer(state));
+      const hadDrawer = Boolean(state.editDrawer);
+      const nextState = commit(closeEditDrawer(state));
+      if (hadDrawer) {
+        onClearDeepLink();
+      }
+      return nextState;
     },
 
     async saveEdit(formValues) {
@@ -446,9 +550,11 @@ export function createAdminWorkspaceController({
           drawer.docId,
           result.nextRawDoc
         );
-        return commit(
+        const nextState = commit(
           applyListingSaved(state, drawer.entityType, drawer.docId, updatedListing)
         );
+        onClearDeepLink();
+        return nextState;
       } catch {
         return commit(
           setEditDrawerState(markSaving(state, key, false), {
@@ -884,6 +990,14 @@ export async function initAdminPage(options = {}) {
         let lastRenderedDrawerStatus = null;
         const controller = createAdminWorkspaceController({
           repository,
+          onClearDeepLink: options.onClearDeepLink ?? (() => {
+            if (typeof window !== 'undefined' && window.location && window.history?.replaceState) {
+              const cleanUrl = stripEditQueryParam(window.location);
+              if (cleanUrl) {
+                window.history.replaceState(null, '', cleanUrl);
+              }
+            }
+          }),
           onStateChange: (nextState) => {
             curationEl.innerHTML = renderWorkspaceHtml(nextState);
             syncDialogElement(
@@ -932,6 +1046,8 @@ export async function initAdminPage(options = {}) {
         });
         bindWorkspaceEvents({ curationEl, deleteDialogEl, editDialogEl, duplicateDialogEl, controller });
         await controller.loadAll();
+        const search = options.search ?? (typeof window !== 'undefined' && window.location ? window.location.search : '');
+        await controller.openEditByDeepLink(search);
       }
     }
 

@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FIREBASE_AUTH_CONFIG, runLoginController } from '../public/js/login.js';
+import {
+  FIREBASE_AUTH_CONFIG,
+  runLoginController
+} from '../public/js/login.js';
+import {
+  resolveSafeAdminRedirectTarget,
+  buildLoginRedirectUrl,
+  stripEditQueryParam
+} from '../public/js/auth-client.js';
 
 function createMockUser({ uid = 'user-1', claims = {} } = {}) {
   return {
@@ -202,4 +210,56 @@ test('firebase.json rewrites /login and /admin before ** and scopes Auth CSP str
   assert.ok(authCsp.includes('https://identitytoolkit.googleapis.com'));
   assert.ok(authCsp.includes('https://securetoken.googleapis.com'));
   assert.ok(authCsp.includes('https://accounts.google.com'));
+});
+
+test('resolveSafeAdminRedirectTarget strictly allows same-origin /admin paths and blocks open redirects', () => {
+  assert.equal(resolveSafeAdminRedirectTarget('/admin'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget('/admin?edit=activities:act_1'), '/admin?edit=activities:act_1');
+  assert.equal(resolveSafeAdminRedirectTarget('/admin.html?edit=venues:v1'), '/admin.html?edit=venues:v1');
+  assert.equal(resolveSafeAdminRedirectTarget('https://evil.com/admin?edit=activities:1'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget('//evil.com/admin'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget('/\\evil.com/admin'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget('javascript:alert(1)'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget('/admin-evil?edit=1'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget('/login'), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget(''), '/admin');
+  assert.equal(resolveSafeAdminRedirectTarget(null), '/admin');
+});
+
+test('buildLoginRedirectUrl preserves /admin deep-link query and omits parameter for bare /admin', () => {
+  assert.equal(buildLoginRedirectUrl('/admin'), '/login');
+  assert.equal(
+    buildLoginRedirectUrl('/admin?edit=activities:act_1'),
+    '/login?redirect=%2Fadmin%3Fedit%3Dactivities%3Aact_1'
+  );
+  assert.equal(buildLoginRedirectUrl('https://evil.com/admin?edit=1'), '/login');
+});
+
+test('stripEditQueryParam removes edit param while preserving other query params and hash', () => {
+  assert.equal(stripEditQueryParam({ pathname: '/admin', search: '', hash: '' }), null);
+  assert.equal(stripEditQueryParam({ pathname: '/admin', search: '?edit=activities:act_1', hash: '' }), '/admin');
+  assert.equal(
+    stripEditQueryParam({ pathname: '/admin', search: '?foo=bar&edit=venues:v1', hash: '#top' }),
+    '/admin?foo=bar#top'
+  );
+});
+
+test('runLoginController preserves validated /admin deep-link target across sign-in and blocks open redirects', async () => {
+  const adminUser = createMockUser({ uid: 'admin-3', claims: { admin: true } });
+
+  const validRun = createDeps({
+    auth: { currentUser: adminUser, async authStateReady() {} },
+    redirectTarget: '/admin?edit=activities:act_99'
+  });
+  const validRes = await runLoginController(validRun.deps);
+  assert.equal(validRes.status, 'redirected-admin');
+  assert.deepEqual(validRun.calls.navigate, ['/admin?edit=activities:act_99']);
+
+  const unsafeRun = createDeps({
+    auth: { currentUser: adminUser, async authStateReady() {} },
+    redirectTarget: 'https://evil.example/steal'
+  });
+  const unsafeRes = await runLoginController(unsafeRun.deps);
+  assert.equal(unsafeRes.status, 'redirected-admin');
+  assert.deepEqual(unsafeRun.calls.navigate, ['/admin']);
 });

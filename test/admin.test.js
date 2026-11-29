@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runAdminController, createAdminWorkspaceController } from '../public/js/admin.js';
+import {
+  runAdminController,
+  createAdminWorkspaceController,
+  parseAdminEditDeepLink
+} from '../public/js/admin.js';
 
 function createMockUser({ uid = 'user-1', email = 'admin@myplaydex.com', claims = {} } = {}) {
   return {
@@ -67,6 +71,17 @@ test('runAdminController redirects unauthenticated visitors to /login', async ()
   assert.deepEqual(calls.navigate, ['/login']);
   assert.equal(calls.signOut, 0);
   assert.deepEqual(calls.renderedAdmins, []);
+});
+
+test('runAdminController preserves /admin?edit=... deep-link when redirecting unauthenticated visitors to /login', async () => {
+  const { deps, calls } = createDeps({
+    currentPath: '/admin?edit=activities:act_42'
+  });
+
+  const result = await runAdminController(deps);
+
+  assert.equal(result.status, 'redirected-to-login');
+  assert.deepEqual(calls.navigate, ['/login?redirect=%2Fadmin%3Fedit%3Dactivities%3Aact_42']);
 });
 
 test('runAdminController signs out authenticated non-admin and shows "Access denied."', async () => {
@@ -929,4 +944,163 @@ test('createAdminWorkspaceController.dismissDuplicateFlag clears reciprocal cand
   assert.equal(thirdInUnreviewed.raw.duplicate_candidate_id, 'other_z');
   assert.equal(thirdInUnreviewed.raw.duplicate_review?.candidate_id, 'other_z');
   assert.deepEqual(thirdInUnreviewed.raw.not_duplicate_of, ['dup_2']);
+});
+
+test('parseAdminEditDeepLink validates <collection>:<id> syntax and rejects invalid or unsupported targets', () => {
+  assert.deepEqual(parseAdminEditDeepLink(''), { requested: false });
+  assert.deepEqual(parseAdminEditDeepLink('?view=new_24h'), { requested: false });
+  assert.deepEqual(parseAdminEditDeepLink('?edit=activities:act_123'), {
+    requested: true,
+    valid: true,
+    entityType: 'activities',
+    docId: 'act_123'
+  });
+  assert.deepEqual(parseAdminEditDeepLink('?edit=organizers:org:with:colons'), {
+    requested: true,
+    valid: true,
+    entityType: 'organizers',
+    docId: 'org:with:colons'
+  });
+  assert.deepEqual(parseAdminEditDeepLink('?edit=venues:venue_1'), {
+    requested: true,
+    valid: true,
+    entityType: 'venues',
+    docId: 'venue_1'
+  });
+
+  for (const bad of ['?edit=', '?edit=no_colon', '?edit=:act_1', '?edit=activities:', '?edit=activities:a/b']) {
+    const res = parseAdminEditDeepLink(bad);
+    assert.equal(res.requested, true, `Expected requested=true for ${bad}`);
+    assert.equal(res.valid, false, `Expected valid=false for ${bad}`);
+    assert.ok(res.error.length > 0);
+  }
+
+  const unsupported = parseAdminEditDeepLink('?edit=users:user_1');
+  assert.equal(unsupported.requested, true);
+  assert.equal(unsupported.valid, false);
+  assert.match(unsupported.error, /Unsupported collection/i);
+});
+
+test('createAdminWorkspaceController.openEditByDeepLink opens already-reviewed Listing absent from queues and clears URL on close or save', async () => {
+  const nowMs = Date.UTC(2026, 10, 29, 12, 0, 0);
+  const oldReviewedActivity = {
+    id: 'act_old_reviewed',
+    docId: 'act_old_reviewed',
+    entityType: 'activities',
+    key: 'activities:act_old_reviewed',
+    name: 'Old Reviewed Futsal',
+    category: 'sports',
+    subcategory: 'futsal',
+    source: 'eventbrite',
+    sourceUrl: 'https://example.com/futsal',
+    verified: true,
+    needsReview: false,
+    curatedFields: ['title'],
+    createdAtMs: nowMs - 10 * 24 * 60 * 60 * 1000,
+    updatedAtMs: nowMs - 5 * 24 * 60 * 60 * 1000,
+    raw: {
+      id: 'act_old_reviewed',
+      title: 'Old Reviewed Futsal',
+      region_id: 'perth',
+      category: 'sports',
+      subcategory: 'futsal',
+      source: 'eventbrite',
+      source_url: 'https://example.com/futsal',
+      verified: true,
+      needs_review: false,
+      curated_fields: ['title'],
+      organizer: { id: 'org_1', name: 'Perth Futsal' },
+      venue: { id: 'venue_1', name: 'Loftus Centre', address: '99 Loftus St', coordinates: { lat: -31.93, lng: 115.84 } },
+      schedule: { is_recurring: true, day_of_week: 2, start_time: '19:00' }
+    }
+  };
+
+  let fetchedArgs = null;
+  let clearDeepLinkCount = 0;
+  let savedPayload = null;
+
+  const repository = {
+    async fetchUnreviewedListings() {
+      return [];
+    },
+    async fetchNewListingsLast24h() {
+      return [];
+    },
+    async fetchCanonicalEntities() {
+      return [];
+    },
+    async fetchListingById(entityType, docId) {
+      fetchedArgs = { entityType, docId };
+      return docId === 'act_old_reviewed' ? oldReviewedActivity : null;
+    },
+    async saveListing(entityType, docId, originalDoc, parsedValues) {
+      savedPayload = { entityType, docId, parsedValues };
+      return {
+        nextRawDoc: {
+          ...originalDoc,
+          title: parsedValues.title
+        },
+        cascadedActivityCount: 0
+      };
+    }
+  };
+
+  const controller = createAdminWorkspaceController({
+    repository,
+    now: () => nowMs,
+    onClearDeepLink: () => {
+      clearDeepLinkCount += 1;
+    }
+  });
+
+  await controller.loadAll();
+  await controller.openEditByDeepLink('?edit=activities:act_old_reviewed');
+
+  assert.deepEqual(fetchedArgs, { entityType: 'activities', docId: 'act_old_reviewed' });
+  const drawer = controller.getState().editDrawer;
+  assert.ok(drawer, 'Edit drawer should open for deep-linked Listing');
+  assert.equal(drawer.entityType, 'activities');
+  assert.equal(drawer.docId, 'act_old_reviewed');
+  assert.equal(drawer.values.title, 'Old Reviewed Futsal');
+  assert.equal(clearDeepLinkCount, 0);
+
+  // Closing strips the edit param
+  controller.closeEdit();
+  assert.equal(controller.getState().editDrawer, null);
+  assert.equal(clearDeepLinkCount, 1);
+
+  // Re-open and save strips the edit param on success
+  await controller.openEditByDeepLink('?edit=activities:act_old_reviewed');
+  await controller.saveEdit({
+    ...controller.getState().editDrawer.values,
+    title: 'Updated Futsal'
+  });
+  assert.equal(savedPayload.parsedValues.title, 'Updated Futsal');
+  assert.equal(controller.getState().editDrawer, null);
+  assert.equal(clearDeepLinkCount, 2);
+});
+
+test('createAdminWorkspaceController.openEditByDeepLink shows inline alert for invalid syntax or missing document', async () => {
+  const repository = {
+    async fetchUnreviewedListings() {
+      return [];
+    },
+    async fetchNewListingsLast24h() {
+      return [];
+    },
+    async fetchListingById() {
+      return null;
+    }
+  };
+
+  const controller = createAdminWorkspaceController({ repository });
+  await controller.loadAll();
+
+  await controller.openEditByDeepLink('?edit=bad_syntax');
+  assert.equal(controller.getState().editDrawer, null);
+  assert.match(controller.getState().actionError, /Invalid edit link format/i);
+
+  await controller.openEditByDeepLink('?edit=venues:missing_venue');
+  assert.equal(controller.getState().editDrawer, null);
+  assert.match(controller.getState().actionError, /not found/i);
 });
