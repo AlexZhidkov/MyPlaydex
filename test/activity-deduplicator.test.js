@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { deduplicateActivities, getSourcePriority, mergeMatchedActivities, planActivityDeduplication } from '../src/activity-deduplicator.js';
 import { runCrawlerHarness } from '../src/crawler-runner.js';
 import { runFacebookSync } from '../src/facebook-sync.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 function makeActivity(overrides = {}) {
   return {
@@ -156,7 +157,7 @@ test('Slice 2: idempotent source_key lookup retains canonical ID and prefers ver
 });
 
 test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merge, and distinct dates/venues/times stay separate', () => {
-  // Suburb centroid for Perth (-31.9505, 115.8605)
+  const perthCentroid = getSuburbByPostcodeOrName('Perth');
   const centroidA = makeActivity({
     id: 'eventbrite_c1',
     source: 'eventbrite',
@@ -166,7 +167,7 @@ test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merg
     venue: {
       id: 'venue_perth_qd66hx',
       name: 'Perth',
-      coordinates: { lat: -31.9505, lng: 115.8605 },
+      coordinates: { lat: perthCentroid.lat, lng: perthCentroid.lng },
       geohash: 'qd66hx123'
     }
   });
@@ -180,7 +181,7 @@ test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merg
     venue: {
       id: 'venue_perth_qd66hx',
       name: 'Perth CBD',
-      coordinates: { lat: -31.9505, lng: 115.8605 },
+      coordinates: { lat: perthCentroid.lat, lng: perthCentroid.lng },
       geohash: 'qd66hx123'
     }
   });

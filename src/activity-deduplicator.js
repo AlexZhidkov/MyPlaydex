@@ -7,7 +7,7 @@
 
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { computeTokenSimilarity, tokenizeNormalized } from './entity-matcher.js';
-import { PERTH_SUBURB_CENTROIDS } from '../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import { mergeActivityDocuments, slugify } from './sanitizer.js';
 
 const SOURCE_PRIORITY = {
@@ -234,7 +234,7 @@ function hasValidCoordinates(coords) {
 
 function isNearSuburbCentroid(coords) {
   if (!hasValidCoordinates(coords)) return false;
-  return PERTH_SUBURB_CENTROIDS.some(
+  return PERTH_SUBURBS.some(
     (centroid) =>
       Math.abs(centroid.lat - coords.lat) <= CENTROID_EPSILON_DEG &&
       Math.abs(centroid.lng - coords.lng) <= CENTROID_EPSILON_DEG

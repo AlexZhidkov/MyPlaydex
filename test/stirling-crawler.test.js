@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createStirlingCrawler, STIRLING_LGA_CENTROID } from '../src/crawlers/stirling-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-01T08:00:00+08:00');
 
@@ -117,7 +118,8 @@ test('Seam 3: Stirling Crawler maps non-sports categories, omits hardcoded Scarb
     fallbackCentroid: crawler.fallbackCentroid
   });
   assert.equal(resolved.outOfArea, false);
-  assert.deepEqual(resolved.coordinates, STIRLING_LGA_CENTROID);
+  const stirlingSuburb = getSuburbByPostcodeOrName('Stirling');
+  assert.deepEqual(resolved.coordinates, { lat: stirlingSuburb.lat, lng: stirlingSuburb.lng });
 
   // Second item: Kids & Family -> 'family', fallback Organizer is City of Stirling
   assert.equal(listings[1].category, 'family');

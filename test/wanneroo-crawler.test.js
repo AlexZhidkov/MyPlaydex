@@ -8,6 +8,7 @@ import {
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
 
@@ -97,7 +98,8 @@ test('Wanneroo crawler parses Kentico/Kendo payload, maps categories and venues,
   assert.equal(sanitizedMarket.id, 'wanneroo_wanneroo_swap_meet');
   assert.equal(sanitizedMarket.schedule.start_date, '2026-11-22');
   assert.equal(sanitizedMarket.organizer.id, 'org_city_of_wanneroo');
-  assert.deepEqual(sanitizedMarket.venue.coordinates, WANNEROO_LGA_CENTROID);
+  const wannerooSuburb = getSuburbByPostcodeOrName('Wanneroo');
+  assert.deepEqual(sanitizedMarket.venue.coordinates, { lat: wannerooSuburb.lat, lng: wannerooSuburb.lng });
 
   assert.equal(tennis.category, 'sports');
   assert.equal(tennis.subcategory, 'other');

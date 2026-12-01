@@ -7,6 +7,7 @@ import {
   resolveMeetupVenueCoordinates
 } from '../src/crawlers/meetup-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const MOCK_MEETUP_SSR_HTML = `
 <!DOCTYPE html>
@@ -480,21 +481,24 @@ test('Seam 9 Regression: Meetup Crawler targets categoryId=482, resolves venues 
 
   assert.equal(listings.length, 3, 'Should extract only the 3 physical Perth events');
 
+  const perthSuburb = getSuburbByPostcodeOrName('Perth');
   const soccer = listings.find(l => l.source_id === '401001');
   assert.ok(soccer);
   assert.equal(soccer.subcategory, 'soccer');
-  assert.equal(soccer.coordinates.lat, -31.9505);
-  assert.equal(soccer.coordinates.lng, 115.8605);
+  assert.equal(soccer.coordinates.lat, perthSuburb.lat);
+  assert.equal(soccer.coordinates.lng, perthSuburb.lng);
 
+  const vicParkSuburb = getSuburbByPostcodeOrName('Victoria Park');
   const vicPark = listings.find(l => l.source_id === '401002');
   assert.ok(vicPark);
-  assert.equal(vicPark.coordinates.lat, -31.9753);
-  assert.equal(vicPark.coordinates.lng, 115.8978);
+  assert.equal(vicPark.coordinates.lat, vicParkSuburb.lat);
+  assert.equal(vicPark.coordinates.lng, vicParkSuburb.lng);
 
+  const lathlainSuburb = getSuburbByPostcodeOrName('Lathlain');
   const lathlain = listings.find(l => l.source_id === '401003');
   assert.ok(lathlain);
-  assert.equal(lathlain.coordinates.lat, -31.9694);
-  assert.equal(lathlain.coordinates.lng, 115.9039);
+  assert.equal(lathlain.coordinates.lat, lathlainSuburb.lat);
+  assert.equal(lathlain.coordinates.lng, lathlainSuburb.lng);
 
   for (const listing of listings) {
     const sanitized = sanitizeActivity(listing);
@@ -503,9 +507,10 @@ test('Seam 9 Regression: Meetup Crawler targets categoryId=482, resolves venues 
   }
 
   // Direct helper assertions for postcode and fallback behavior
+  const postcode6018 = getSuburbByPostcodeOrName('6018');
   assert.deepEqual(
     resolveMeetupVenueCoordinates({ name: 'Venue 6018', address: '123 Street, 6018', city: '' }),
-    { lat: -31.8967, lng: 115.7956 } // first 6018 suburb (Innaloo)
+    { lat: postcode6018.lat, lng: postcode6018.lng }
   );
   assert.deepEqual(
     resolveMeetupVenueCoordinates({ name: 'Mystery Park', address: '10 Nowhere Rd', city: '' }, { lat: -31.96, lng: 115.84 }),

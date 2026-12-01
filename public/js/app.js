@@ -7,7 +7,7 @@
 
 import { createDiscoveryStore, extractListingCoordinates, normalizeDiscoveryTab } from '../shared/discovery-engine.js';
 import { createAnalyticsClient, createNoopAnalyticsClient } from './analytics.js';
-import { searchSuburbs, getSuburbByPostcodeOrName, getSuburbBySlugOrName, suburbNameToSlug, findNearestSuburb } from '../shared/perth-centroids.js';
+import { searchSuburbs, getSuburbByPostcodeOrName, getSuburbBySlugOrName, suburbNameToSlug, findNearestSuburb } from '../shared/perth-suburbs.js';
 import {
   renderActivityCard,
   renderOrganizerCard,

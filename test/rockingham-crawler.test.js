@@ -8,6 +8,7 @@ import {
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
 
@@ -102,7 +103,8 @@ test('Rockingham crawler parses Kentico/Kendo payload, maps categories and venue
   assert.equal(sanitizedSteam.id, 'rockingham_steam_lab');
   assert.equal(sanitizedSteam.schedule.start_date, '2026-11-25');
   assert.equal(sanitizedSteam.organizer.id, 'org_city_of_rockingham');
-  assert.deepEqual(sanitizedSteam.venue.coordinates, ROCKINGHAM_LGA_CENTROID);
+  const baldivisSuburb = getSuburbByPostcodeOrName('Baldivis');
+  assert.deepEqual(sanitizedSteam.venue.coordinates, { lat: baldivisSuburb.lat, lng: baldivisSuburb.lng });
 
   assert.equal(volleyball.category, 'sports');
   assert.equal(volleyball.subcategory, 'other');

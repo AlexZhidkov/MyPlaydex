@@ -11,7 +11,7 @@ import { DEFAULT_LOG_DIR, resolveCliLogger } from './crawler-reporter.js';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { PERTH_SUBURB_CENTROIDS } from '../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import { normalizeSubcategories, sanitizeOrganizer, sanitizeVenue } from './sanitizer.js';
 
 export { createFileCacheStore };
@@ -182,10 +182,10 @@ function selectTargetCentroids(options = {}) {
   let targetCentroids;
   if (options.suburb) {
     const queryLower = String(options.suburb).trim().toLowerCase();
-    targetCentroids = PERTH_SUBURB_CENTROIDS.filter(c => c.name.toLowerCase() === queryLower);
+    targetCentroids = PERTH_SUBURBS.filter(c => c.name.toLowerCase() === queryLower);
   } else {
     targetCentroids = [];
-    for (const candidate of PERTH_SUBURB_CENTROIDS) {
+    for (const candidate of PERTH_SUBURBS) {
       const tooClose = targetCentroids.some(
         prev => calculateDistanceKm({ lat: prev.lat, lng: prev.lng }, { lat: candidate.lat, lng: candidate.lng }) < DEOVERLAP_DISTANCE_KM
       );

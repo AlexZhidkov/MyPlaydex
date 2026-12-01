@@ -5,7 +5,7 @@
  */
 
 import { slugify, normalizeSport, determineIsFree } from '../sanitizer.js';
-import { PERTH_SUBURB_CENTROIDS, getSuburbByPostcodeOrName } from '../../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../../public/shared/perth-suburbs.js';
 
 export const MEETUP_PERTH_SPORTS_URL = 'https://www.meetup.com/find/?location=au--perth&categoryId=482';
 export const DEFAULT_PERTH_COORDINATES = { lat: -31.9505, lng: 115.8605 };
@@ -20,7 +20,7 @@ const NON_PERTH_CITIES = new Set([
   'darwin'
 ]);
 
-const SUBURBS_BY_LENGTH = [...PERTH_SUBURB_CENTROIDS].sort((a, b) => b.name.length - a.name.length);
+const SUBURBS_BY_LENGTH = [...PERTH_SUBURBS].sort((a, b) => b.name.length - a.name.length);
 
 /**
  * Dereferences an Apollo Client entity reference ({ __ref: 'TypeName:id' }) against cache state.

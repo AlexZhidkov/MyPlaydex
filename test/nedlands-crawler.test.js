@@ -9,6 +9,7 @@ import {
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
 
@@ -92,7 +93,8 @@ test('Nedlands crawler parses RadListViewGrid cards, hydrates detail location, f
   assert.equal(sanitized.id, 'nedlands_863');
   assert.equal(sanitized.schedule.start_date, '2026-11-25');
   assert.equal(sanitized.organizer.id, 'org_city_of_nedlands');
-  assert.deepEqual(sanitized.venue.coordinates, NEDLANDS_LGA_CENTROID);
+  const nedlandsSuburb = getSuburbByPostcodeOrName('Nedlands');
+  assert.deepEqual(sanitized.venue.coordinates, { lat: nedlandsSuburb.lat, lng: nedlandsSuburb.lng });
 });
 
 test('getDefaultCrawlers registers nedlands under councils group', () => {

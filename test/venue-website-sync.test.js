@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createFileCacheStore } from '../src/file-cache.js';
 import { createFirestoreAdapter } from '../src/firestore-adapter.js';
 import { CANONICAL_CATEGORIES } from '../src/sanitizer.js';
-import { PERTH_SUBURB_CENTROIDS } from '../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import { isWithinPerthRadius } from '../src/venue-resolver.js';
 import {
   MAJOR_VENUE_SEEDS,
@@ -794,7 +794,7 @@ describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {
 
       assert.ok(isWithinPerthRadius(seed.coordinates), `Seed ${seed.slug} outside Greater Perth`);
 
-      const matchesCentroid = PERTH_SUBURB_CENTROIDS.some(
+      const matchesCentroid = PERTH_SUBURBS.some(
         c => Math.abs(c.lat - seed.coordinates.lat) < 1e-6 && Math.abs(c.lng - seed.coordinates.lng) < 1e-6
       );
       assert.equal(matchesCentroid, false, `Seed ${seed.slug} coordinates match a suburb centroid`);

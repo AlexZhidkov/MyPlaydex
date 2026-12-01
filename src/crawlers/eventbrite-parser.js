@@ -11,13 +11,13 @@ import {
   determineIsFree,
   parseSchedule
 } from '../sanitizer.js';
-import { PERTH_SUBURB_CENTROIDS, getSuburbByPostcodeOrName } from '../../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../../public/shared/perth-suburbs.js';
 import { calculateDistanceKm, isActivityExpired } from '../../public/shared/discovery-engine.js';
 
 export const PERTH_CENTER = { lat: -31.9505, lng: 115.8605 };
 export const MAX_PERTH_RADIUS_KM = 85;
 
-const SUBURBS_BY_LENGTH = [...PERTH_SUBURB_CENTROIDS].sort((a, b) => b.name.length - a.name.length);
+const SUBURBS_BY_LENGTH = [...PERTH_SUBURBS].sort((a, b) => b.name.length - a.name.length);
 
 const NON_WA_STATES = new Set([
   'nsw', 'new south wales',

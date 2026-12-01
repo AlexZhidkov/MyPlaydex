@@ -7,7 +7,7 @@
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { matchOrganizerCandidate, matchVenueByNameOnly } from './entity-matcher.js';
 import { encodeGeohash } from './geohash.js';
-import { PERTH_SUBURB_CENTROIDS } from '../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 export const PERTH_CENTROID = { lat: -31.9505, lng: 115.8605 };
 export const MAX_PERTH_RADIUS_KM = 85;
@@ -84,19 +84,19 @@ function matchPerthCentroidFromText(text = '') {
   const normalizedText = String(text || '');
   if (!normalizedText.trim()) return null;
 
-  const postcodeMatches = normalizedText.match(/\b6\d{3}\b/g) || [];
-  for (const code of postcodeMatches) {
-    const found = PERTH_SUBURB_CENTROIDS.find(s => s.postcode === code);
-    if (found) return found;
-  }
-
   const lower = normalizedText.toLowerCase();
-  const sorted = [...PERTH_SUBURB_CENTROIDS].sort((a, b) => b.name.length - a.name.length);
+  const sorted = [...PERTH_SUBURBS].sort((a, b) => b.name.length - a.name.length);
   for (const suburb of sorted) {
     const escaped = suburb.name.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (new RegExp(`\\b${escaped}\\b`, 'i').test(lower)) {
       return suburb;
     }
+  }
+
+  const postcodeMatches = normalizedText.match(/\b6\d{3}\b/g) || [];
+  for (const code of postcodeMatches) {
+    const found = getSuburbByPostcodeOrName(code);
+    if (found) return found;
   }
 
   return null;

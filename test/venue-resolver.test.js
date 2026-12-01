@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 test('Step 1: resolves explicit coordinates within Greater Perth and rejects out-of-area coordinates', () => {
   const inPerth = resolveActivityVenueAndCoordinates({
@@ -71,7 +72,8 @@ test('Step 3: falls back to Greater Perth suburb/postcode centroid and flags unm
     address: '123 Rokeby Rd, 6008'
   });
   assert.equal(byPostcode.outOfArea, false);
-  assert.deepEqual(byPostcode.coordinates, { lat: -31.9463, lng: 115.8236 });
+  const subiaco = getSuburbByPostcodeOrName('Subiaco');
+  assert.deepEqual(byPostcode.coordinates, { lat: subiaco.lat, lng: subiaco.lng });
   assert.equal(byPostcode.geohash.length, 9);
   assert.equal(byPostcode.venueOverride, null);
   assert.equal(byPostcode.fallbackReviewReason, 'unmatched_venue');

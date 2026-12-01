@@ -9,6 +9,7 @@ import { runCrawlerHarness, formatStepSummaryTable, writeStepSummary, getDefault
 
 const execFileAsync = promisify(execFile);
 import { createFirestoreAdapter } from '../src/firestore-adapter.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 test('Seam 4: runCrawlerHarness executes crawlers, sanitizes items, and batches to adapter', async () => {
   const mockCrawlerA = {
@@ -1711,7 +1712,8 @@ test('Seam 4 (Issue #35): runCrawlerHarness resolves 4-step Venue and coordinate
 
   const step3 = store.activities.get('stirling_step3_suburb');
   assert.equal(step3.venue.id, null);
-  assert.deepEqual(step3.venue.coordinates, { lat: -31.9463, lng: 115.8236 });
+  const subiaco = getSuburbByPostcodeOrName('Subiaco');
+  assert.deepEqual(step3.venue.coordinates, { lat: subiaco.lat, lng: subiaco.lng });
   assert.equal(step3.venue.geohash.length, 9);
   assert.equal(step3.needs_review, true);
   assert.equal(step3.review_reason, 'unmatched_venue');

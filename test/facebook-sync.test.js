@@ -20,6 +20,7 @@ import {
 } from '../src/facebook-sync.js';
 import { createFileCacheStore } from '../src/places-sync.js';
 import { deriveFacebookEventsTabUrl } from '../src/url-utils.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 describe('Facebook Public Events Sync CLI (Issue #20)', () => {
   it('Seam 1: parseCliArgs parses --url, --input, --organizer, --dry-run, --refresh, --limit, --use-adc, and --project', () => {
@@ -360,7 +361,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
     // 1005: Subiaco 6008 centroid fallback
     const ev1005 = saved.find(a => a.id === 'facebook_1005');
     assert.ok(ev1005);
-    assert.equal(ev1005.venue.coordinates.lat, -31.9463);
+    assert.equal(ev1005.venue.coordinates.lat, getSuburbByPostcodeOrName('Subiaco').lat);
     assert.equal(ev1005.venue.geohash.length, 9);
     assert.equal(ev1005.needs_review, true);
     assert.equal(ev1005.review_reason, 'unmatched_venue');

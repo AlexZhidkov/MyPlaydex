@@ -8,7 +8,7 @@ import {
   normalizeSport,
   resolveActivitySubcategory
 } from '../sanitizer.js';
-import { PERTH_SUBURB_CENTROIDS, getSuburbByPostcodeOrName } from '../../public/shared/perth-centroids.js';
+import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../../public/shared/perth-suburbs.js';
 import { calculateDistanceKm } from '../../public/shared/discovery-engine.js';
 import {
   inferDemographics,
@@ -19,7 +19,7 @@ import {
 const AWST_OFFSET_MS = 8 * 60 * 60 * 1000;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 const FINITE_WEEKLY_HORIZON_MS = 183 * ONE_DAY_MS;
-const SUBURBS_BY_LENGTH = [...PERTH_SUBURB_CENTROIDS].sort((a, b) => b.name.length - a.name.length);
+const SUBURBS_BY_LENGTH = [...PERTH_SUBURBS].sort((a, b) => b.name.length - a.name.length);
 
 const NON_WA_STATES = new Set([
   'nsw', 'new south wales',

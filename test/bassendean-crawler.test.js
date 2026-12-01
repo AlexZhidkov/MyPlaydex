@@ -8,6 +8,7 @@ import {
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
 
@@ -83,7 +84,8 @@ test('Bassendean crawler parses RadListViewList cards, filters civic noise, and 
   assert.equal(sanitized.id, 'bassendean_1869');
   assert.equal(sanitized.schedule.start_date, '2026-11-28');
   assert.equal(sanitized.organizer.id, 'org_town_of_bassendean');
-  assert.deepEqual(sanitized.venue.coordinates, BASSENDEAN_LGA_CENTROID);
+  const bassendeanSuburb = getSuburbByPostcodeOrName('Bassendean');
+  assert.deepEqual(sanitized.venue.coordinates, { lat: bassendeanSuburb.lat, lng: bassendeanSuburb.lng });
 });
 
 test('getDefaultCrawlers registers bassendean under councils group', () => {

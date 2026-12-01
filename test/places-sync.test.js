@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runPlacesSync, parseCliArgs, main } from '../src/places-sync.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const EXPECTED_FIELD_MASK = [
   'places.id',
@@ -228,8 +229,8 @@ test('Seam 1: runPlacesSync de-overlaps inner-city centroids within 2.0 km on fu
   assert.equal(summary.suburbsQueried, 2);
   assert.equal(queriedCentroids.length, 6);
   // First suburb is Perth, second non-overlapping suburb within >= 2.0km is Kings Park
-  assert.equal(queriedCentroids[0].latitude, -31.9505);
-  assert.equal(queriedCentroids[3].latitude, -31.9608);
+  assert.equal(queriedCentroids[0].latitude, getSuburbByPostcodeOrName('Perth').lat);
+  assert.equal(queriedCentroids[3].latitude, getSuburbByPostcodeOrName('Kings Park').lat);
 });
 
 test('Seam 1: runPlacesSync reuses local checkpoint cache across runs unless --refresh is passed', async () => {

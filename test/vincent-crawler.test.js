@@ -7,6 +7,7 @@ import {
 } from '../src/crawlers/vincent-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { runCrawlerHarness, getDefaultCrawlers } from '../src/crawler-runner.js';
+import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-01T08:00:00+08:00');
 
@@ -296,7 +297,8 @@ test('City of Vincent crawler integrates with runCrawlerHarness Venue/suburb/LGA
   const suburbFallback = written.find(i => i.id === 'vincent_3865');
   assert.equal(suburbFallback.needs_review, true);
   assert.equal(suburbFallback.review_reason, 'unmatched_venue');
-  assert.deepEqual(suburbFallback.venue.coordinates, { lat: -31.9213, lng: 115.8369 });
+  const mtHawthorn = getSuburbByPostcodeOrName('Mount Hawthorn');
+  assert.deepEqual(suburbFallback.venue.coordinates, { lat: mtHawthorn.lat, lng: mtHawthorn.lng });
   assert.notDeepEqual(suburbFallback.venue.coordinates, VINCENT_LGA_CENTROID);
 
   // 2. Quiet week with 0 listings does not fail with ERR_ZERO_YIELD
