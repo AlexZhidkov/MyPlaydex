@@ -29,7 +29,7 @@ test('Seam 4: index.html exists, contains no Leaflet or map tile references, and
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
 
   // Verify mobile-first viewport
-  assert.ok(html.includes('<meta name="viewport"'), 'Must have viewport meta tag');
+  assert.match(html, /<meta\s+[^>]*name="viewport"/, 'Must have viewport meta tag');
   assert.ok(html.includes('width=device-width'), 'Viewport must specify width=device-width');
 
   // ADR 0002 acceptance criteria: No Leaflet.js or map tile assets
@@ -64,22 +64,25 @@ test('Seam 4: index.html embeds static Open Graph, Twitter Card metadata and hea
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
 
   // Open Graph
-  assert.ok(html.includes('<meta property="og:title"'), 'Must include og:title');
-  assert.ok(html.includes('<meta property="og:description"'), 'Must include og:description');
-  assert.ok(html.includes('<meta property="og:type"'), 'Must include og:type');
-  assert.ok(html.includes('<meta property="og:url"'), 'Must include og:url');
+  assert.match(html, /<meta\s+[^>]*property="og:title"/, 'Must include og:title');
+  assert.match(html, /<meta\s+[^>]*property="og:description"/, 'Must include og:description');
+  assert.match(html, /<meta\s+[^>]*property="og:type"/, 'Must include og:type');
+  assert.match(html, /<meta\s+[^>]*property="og:url"/, 'Must include og:url');
 
   // Twitter Card
-  assert.ok(
-    html.includes('<meta name="twitter:card"') || html.includes('<meta property="twitter:card"'),
+  assert.match(
+    html,
+    /<meta\s+[^>]*(?:name|property)="twitter:card"/,
     'Must include twitter:card'
   );
-  assert.ok(
-    html.includes('<meta name="twitter:title"') || html.includes('<meta property="twitter:title"'),
+  assert.match(
+    html,
+    /<meta\s+[^>]*(?:name|property)="twitter:title"/,
     'Must include twitter:title'
   );
-  assert.ok(
-    html.includes('<meta name="twitter:description"') || html.includes('<meta property="twitter:description"'),
+  assert.match(
+    html,
+    /<meta\s+[^>]*(?:name|property)="twitter:description"/,
     'Must include twitter:description'
   );
 
