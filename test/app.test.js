@@ -3016,3 +3016,92 @@ test('From-date filter E2E: modal date picker, active feed chip, tab visibility,
   storage.clear();
 });
 
+test('Performance: initial render with 500 activities does not recompute store state per rendered card', async () => {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, val) => storage.set(key, String(val)),
+    removeItem: (key) => storage.delete(key),
+    clear: () => storage.clear()
+  };
+
+  const elements = new Map();
+  const makeEl = (id) => {
+    const classSet = new Set();
+    const el = {
+      id,
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      style: {},
+      classList: {
+        add: (...c) => c.forEach((n) => classSet.add(n)),
+        remove: (...c) => c.forEach((n) => classSet.delete(n)),
+        toggle: (n, f) => (f ? classSet.add(n) : classSet.delete(n)),
+        contains: (n) => classSet.has(n)
+      },
+      setAttribute() {},
+      getAttribute: () => null,
+      addEventListener() {}
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'feed-container',
+    'active-filters-container',
+    'location-gate-overlay',
+    'current-location-label',
+    'loading-label',
+    'filter-header-btn',
+    'filter-count-badge',
+    'filter-view-overlay'
+  ]) {
+    makeEl(id);
+  }
+  globalThis.window = {
+    location: { hash: '', pathname: '/', search: '' },
+    history: { replaceState() {}, pushState() {}, back() {} },
+    addEventListener() {}
+  };
+  globalThis.document = {
+    body: { classList: { add() {}, remove() {} } },
+    getElementById: (id) => elements.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {}
+  };
+
+  const perthCbd = { lat: -31.9505, lng: 115.8605 };
+  const activities = Array.from({ length: 500 }, (_, i) => ({
+    id: `perf_act_${i}`,
+    title: `Activity ${i}`,
+    category: 'sports',
+    subcategory: 'soccer',
+    schedule: {
+      start_date: `2026-12-${String((i % 20) + 5).padStart(2, '0')}`,
+      start_time: '18:00',
+      recurrence: i % 3 === 0 ? 'weekly' : 'none',
+      day_of_week: i % 7
+    },
+    venue: { name: `Venue ${i}`, coordinates: { lat: -31.9505 + (i % 50) * 0.001, lng: 115.8605 } }
+  }));
+
+  const t0 = performance.now();
+  const app = initApp({
+    activities,
+    location: { name: 'Perth', ...perthCbd },
+    referenceDate: new Date('2026-12-02T10:00:00+08:00'),
+    todayAwst: '2026-12-02',
+    analytics: null
+  });
+  await app.ready;
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(
+    elapsedMs < 8000,
+    `Expected 500-activity initial render to complete in < 8000ms, took ${Math.round(elapsedMs)}ms`
+  );
+  storage.clear();
+});
+

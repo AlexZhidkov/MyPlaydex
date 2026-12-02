@@ -642,9 +642,9 @@ export function initApp(options = {}) {
       setRecords: (records) => store.setActivities(records),
       getRecords: (state) => state.activities,
       getFiltered: (state) => state.filteredActivities,
-      renderCard: (activity) => renderActivityCard(
+      renderCard: (activity, state) => renderActivityCard(
         activity,
-        store.getState().filters.fromDate || renderReferenceDate,
+        state?.filters?.fromDate || renderReferenceDate,
         { showAdminEdit: shouldShowAdminEdit() }
       )
     },
@@ -666,9 +666,9 @@ export function initApp(options = {}) {
     }
   };
 
-  let stagedCategories = new Set(store.getState().filters.categories || []);
-  let stagedSports = new Set(store.getState().filters.sports || []);
-  let stagedFromDate = store.getState().filters.fromDate || null;
+  let stagedCategories = new Set(savedCategories || []);
+  let stagedSports = new Set(savedSports || []);
+  let stagedFromDate = null;
   const handledDeepLinks = new Set();
 
   function hasAnyActiveFilter(filters) {
@@ -1165,7 +1165,7 @@ export function initApp(options = {}) {
     }
 
     lastEmptyStateKey = null;
-    feedContainer.innerHTML = filteredList.map(tabMeta.renderCard).join('\n');
+    feedContainer.innerHTML = filteredList.map((item) => tabMeta.renderCard(item, state)).join('\n');
 
     if (activeDeepLinkId && !handledDeepLinks.has(activeDeepLinkId)) {
       handledDeepLinks.add(activeDeepLinkId);
