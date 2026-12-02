@@ -748,11 +748,86 @@ export function isActivityUpcoming(activity, referenceTime = new Date()) {
 }
 
 /**
+ * Normalizes a "Starting From" calendar date (`YYYY-MM-DD`) in Australia/Perth (AWST).
+ * Rejects invalid calendar dates (e.g. `2026-02-31`) and normalizes today or past dates
+ * to `null` (inactive).
+ *
+ * @param {string | null | undefined} value
+ * @param {string | Date | number | object} [referenceTime=new Date()]
+ * @returns {string | null}
+ */
+export function normalizeFromDate(value, referenceTime = new Date()) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const parsed = new Date(year, monthIdx, day);
+  if (
+    Number.isNaN(parsed.getTime()) ||
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== monthIdx ||
+    parsed.getDate() !== day
+  ) {
+    return null;
+  }
+
+  const { todayAwst } = parseReferenceTime(referenceTime);
+  if (trimmed <= todayAwst) {
+    return null;
+  }
+  return trimmed;
+}
+
+/**
+ * Checks whether an Activity has a scheduled occurrence on or after `fromDate` (YYYY-MM-DD in AWST).
+ * Weekly recurring activities always remain visible; undated non-recurring activities are hidden.
+ *
+ * @param {object} activity
+ * @param {string} fromDate
+ * @returns {boolean}
+ */
+function isActivityOnOrAfterDate(activity, fromDate) {
+  if (!activity || typeof activity !== 'object') return false;
+  const schedule = activity.schedule || {};
+  const recurrence = schedule.recurrence || activity.recurrence || 'none';
+  if (recurrence === 'weekly') {
+    return true;
+  }
+
+  const startDateStr =
+    parseAwstCalendarDate(schedule.start_date ?? activity.start_date) ||
+    parseAwstCalendarDate(schedule.start_time ?? activity.start_time);
+  const endDateStr =
+    parseAwstCalendarDate(schedule.end_date ?? activity.end_date) ||
+    parseAwstCalendarDate(schedule.end_time ?? activity.end_time);
+
+  const latestDate = endDateStr && (!startDateStr || endDateStr >= startDateStr)
+    ? endDateStr
+    : startDateStr;
+
+  if (!latestDate) {
+    return false;
+  }
+
+  return latestDate >= fromDate;
+}
+
+function resolveExpirationRef(options = {}) {
+  return options.referenceDate !== undefined
+    ? options.referenceDate
+    : (options.todayAwst || new Date());
+}
+
+/**
  * Filter listings (Activities, Organizers, or Venues) by categorical facets
  * and optional AWST upcoming schedule check.
  *
  * @param {Array<object>} [listings=[]]
- * @param {{ categories?: string[], sport?: string, sports?: string[], freeOnly?: boolean, gender?: string, age?: string }} [filters={}]
+ * @param {{ categories?: string[], sport?: string, sports?: string[], freeOnly?: boolean, gender?: string, age?: string, fromDate?: string | null }} [filters={}]
  * @param {object} [options={}]
  * @param {string} [options.todayAwst]
  * @param {Date | string} [options.referenceDate]
@@ -760,17 +835,20 @@ export function isActivityUpcoming(activity, referenceTime = new Date()) {
  * @returns {Array<object>} Filtered listings
  */
 export function filterListings(listings = [], filters = {}, options = {}) {
-  const { categories, sport, sports, freeOnly, gender, age } = filters;
-  const expirationRef = options.referenceDate !== undefined
-    ? options.referenceDate
-    : (options.todayAwst || new Date());
+  const { categories, sport, sports, freeOnly, gender, age, fromDate } = filters;
+  const expirationRef = resolveExpirationRef(options);
   const applyExpiration = options.applyExpiration !== false;
+  const effectiveFromDate = applyExpiration ? normalizeFromDate(fromDate, expirationRef) : null;
   const hasCategoryFilter = Array.isArray(categories) && categories.length > 0;
   const hasSportArrayFilter = Array.isArray(sports) && sports.length > 0;
 
   return listings.filter((item) => {
     // Upcoming schedule check (applied strictly to Activities, never Organizers/Venues)
     if (applyExpiration && !isActivityUpcoming(item, expirationRef)) {
+      return false;
+    }
+
+    if (effectiveFromDate && !isActivityOnOrAfterDate(item, effectiveFromDate)) {
       return false;
     }
 
@@ -897,6 +975,9 @@ export function filterAndRankListings(listings = [], options = {}) {
   const applyExpiration = options.applyExpiration !== undefined
     ? options.applyExpiration
     : (options.type !== 'organizer' && options.type !== 'organizers' && options.type !== 'venue' && options.type !== 'venues');
+  const effectiveFromDate = applyExpiration
+    ? normalizeFromDate(filters.fromDate, resolveExpirationRef(options))
+    : null;
 
   // Step 1: Filter by categorical facets and optional expiration
   const facetMatched = filterListings(listings, filters, {
@@ -929,7 +1010,9 @@ export function filterAndRankListings(listings = [], options = {}) {
   const sortBy = options.sortBy || (isOrganizerOrVenue ? 'distance' : 'datetime');
 
   if (sortBy === 'datetime') {
-    withDistance.sort((a, b) => compareActivitiesByDateTime(a, b, { todayAwst, referenceDate: options.referenceDate }));
+    const sortTodayAwst = effectiveFromDate || todayAwst;
+    const sortReferenceDate = effectiveFromDate || options.referenceDate;
+    withDistance.sort((a, b) => compareActivitiesByDateTime(a, b, { todayAwst: sortTodayAwst, referenceDate: sortReferenceDate }));
   } else {
     withDistance.sort((a, b) => a.distanceKm - b.distanceKm);
   }
@@ -1001,6 +1084,10 @@ export function createDiscoveryStore(activitiesOrConfig = [], optionalConfig = {
   let location = config.location !== undefined ? config.location : (config.center || null);
   let radiusKm = config.radiusKm !== undefined ? config.radiusKm : 10;
   let maxResults = config.maxResults !== undefined ? config.maxResults : 50;
+  const todayAwst = config.todayAwst || undefined;
+  const referenceDate = config.referenceDate || undefined;
+  const dateRef = referenceDate !== undefined ? referenceDate : (todayAwst || new Date());
+
   let filters = {
     categories: [],
     sports: [],
@@ -1008,17 +1095,16 @@ export function createDiscoveryStore(activitiesOrConfig = [], optionalConfig = {
     freeOnly: false,
     gender: 'all',
     age: 'all',
+    fromDate: null,
     ...(config.filters || {})
   };
+  filters.fromDate = normalizeFromDate(filters.fromDate, dateRef);
   let selectedActivityId = config.selectedActivityId || config.pinnedActivityId || null;
   let selectedOrganizerId = config.selectedOrganizerId || null;
   let selectedVenueId = config.selectedVenueId || null;
   let hoveredActivityId = null;
 
   const listeners = new Set();
-
-  const todayAwst = config.todayAwst || undefined;
-  const referenceDate = config.referenceDate || undefined;
 
   function computeFilteredForList(sourceList, selectedId, applyExpiration, listingType) {
     const list = filterAndRankListings(sourceList, {
@@ -1141,9 +1227,16 @@ export function createDiscoveryStore(activitiesOrConfig = [], optionalConfig = {
       filters.sports = Array.isArray(sportsList) ? [...sportsList] : [];
       notify('filter');
     },
-    setDiscoveryFilters({ categories = [], sports = [] } = {}) {
+    setDiscoveryFilters({ categories = [], sports = [], fromDate } = {}) {
       filters.categories = Array.isArray(categories) ? [...categories] : [];
       filters.sports = Array.isArray(sports) ? [...sports] : [];
+      if (fromDate !== undefined) {
+        filters.fromDate = normalizeFromDate(fromDate, dateRef);
+      }
+      notify('filter');
+    },
+    setFromDate(fromDate) {
+      filters.fromDate = normalizeFromDate(fromDate, dateRef);
       notify('filter');
     },
     clearFilters() {
@@ -1153,7 +1246,8 @@ export function createDiscoveryStore(activitiesOrConfig = [], optionalConfig = {
         sport: 'all',
         freeOnly: false,
         gender: 'all',
-        age: 'all'
+        age: 'all',
+        fromDate: null
       };
       notify('filter');
     },

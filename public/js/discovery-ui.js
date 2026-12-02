@@ -6,6 +6,7 @@
 
 import {
   DAY_NAMES,
+  getTodayAwstDate,
   parseDateInput,
   resolveNextWeeklyOccurrence,
 } from "../shared/discovery-engine.js";
@@ -969,14 +970,14 @@ export function renderEmptyState(options = {}) {
   const expandButton = !isAllRadius
     ? `<button type="button" class="btn btn-outline" data-action="expand-radius">Expand radius to 25 km</button>`
     : "";
-  const clearButton = `<button type="button" class="btn btn-outline" data-action="clear-filters">Clear sport filters</button>`;
+  const clearButton = `<button type="button" class="btn btn-outline" data-action="clear-filters">Clear filters</button>`;
 
   return `
     <div class="empty-state">
       <div class="empty-state-icon" aria-hidden="true">${ICON_SEARCH_EMPTY}</div>
       <h3 class="empty-state-title">${copy.title}</h3>
       <p class="empty-state-message">
-        We couldn't find any ${copy.noun} matching your selected radius or filters. Try expanding your search or resetting sport filters.
+        We couldn't find any ${copy.noun} matching your selected radius or filters. Try expanding your search or resetting your filters.
       </p>
       <div class="empty-state-actions">
         ${expandButton}
@@ -1072,9 +1073,34 @@ function renderFilterChip({
 }
 
 /**
+ * Renders a dismissible active date filter chip for the Activities feed.
+ *
+ * @param {string | null | undefined} fromDate - YYYY-MM-DD
+ * @returns {string} HTML string
+ */
+export function renderActiveDateFilterChip(fromDate) {
+  if (typeof fromDate !== "string") return "";
+  const match = fromDate.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return "";
+
+  const formattedDate = `${match[3]}/${match[2]}/${match[1]}`;
+  return `
+    <button
+      type="button"
+      class="active-filter-chip"
+      data-action="clear-from-date"
+      aria-label="Clear starting from ${escapeHtml(formattedDate)} date filter"
+    >
+      <span>From ${escapeHtml(formattedDate)}</span>
+      <span class="active-filter-chip-close" aria-hidden="true">&times;</span>
+    </button>
+  `.trim();
+}
+
+/**
  * Renders the full-screen Two-Tier Category and Sport Subcategory Filter View (/#filters).
  *
- * @param {{ categories?: string[], sports?: string[] } | string[]} [filterState={}]
+ * @param {{ categories?: string[], sports?: string[], fromDate?: string | null, minDate?: string } | string[]} [filterState={}]
  * @returns {string} HTML string
  */
 export function renderFilterView(filterState = {}) {
@@ -1082,6 +1108,7 @@ export function renderFilterView(filterState = {}) {
     ? {
         categories: filterState.length > 0 ? ["sports"] : [],
         sports: filterState,
+        fromDate: null,
       }
     : filterState || {};
 
@@ -1091,6 +1118,12 @@ export function renderFilterView(filterState = {}) {
   const selectedSports = new Set(
     Array.isArray(normalizedState.sports) ? normalizedState.sports : [],
   );
+  const fromDateValue =
+    typeof normalizedState.fromDate === "string" ? normalizedState.fromDate.trim() : "";
+  const minDateValue =
+    typeof normalizedState.minDate === "string" && normalizedState.minDate.trim()
+      ? normalizedState.minDate.trim()
+      : getTodayAwstDate();
   const isSportsActive = selectedCategories.has("sports");
 
   const categoryChipsHtml = CANONICAL_CATEGORIES_META.map((cat) =>
@@ -1139,7 +1172,21 @@ export function renderFilterView(filterState = {}) {
         </div>
 
         <div class="filter-view-body">
-          <div class="filter-section">
+          <div class="filter-section filter-date-section">
+            <h3 class="filter-section-title">Starting From</h3>
+            <p class="filter-instructions">Hide earlier activities to plan ahead (applies to Activities):</p>
+            <input
+              type="date"
+              id="filter-from-date"
+              class="filter-date-input"
+              name="from-date"
+              min="${escapeHtml(minDateValue)}"
+              value="${escapeHtml(fromDateValue)}"
+              aria-label="Starting from date"
+            />
+          </div>
+
+          <div class="filter-section filter-categories-section">
             <h3 class="filter-section-title">Categories</h3>
             <p class="filter-instructions">Select categories to filter the feed (matches any selected category):</p>
             <div class="sport-chips-grid category-chips-grid" role="group" aria-label="Categories">

@@ -5,7 +5,13 @@
  * Outbound Google Maps Navigation, and 1-tap empty state recovery.
  */
 
-import { createDiscoveryStore, extractListingCoordinates, normalizeDiscoveryTab } from '../shared/discovery-engine.js';
+import {
+  createDiscoveryStore,
+  extractListingCoordinates,
+  getTodayAwstDate,
+  normalizeDiscoveryTab,
+  normalizeFromDate
+} from '../shared/discovery-engine.js';
 import { createAnalyticsClient, createNoopAnalyticsClient } from './analytics.js';
 import { searchSuburbs, getSuburbByPostcodeOrName, getSuburbBySlugOrName, suburbNameToSlug, findNearestSuburb } from '../shared/perth-suburbs.js';
 import {
@@ -14,6 +20,7 @@ import {
   renderVenueCard,
   renderEmptyState,
   renderFilterView,
+  renderActiveDateFilterChip,
   createSuggestActivityMailtoUrl,
   sanitizeHttpUrl
 } from './discovery-ui.js';
@@ -578,6 +585,7 @@ export function initApp(options = {}) {
     ? tabButtonsFromQuery
     : ['activities', 'organizers', 'venues'].map((t) => document.getElementById(`tab-${t}`)).filter(Boolean);
   const feedContainer = document.getElementById('feed-container');
+  const activeFiltersContainer = document.getElementById('active-filters-container');
   const loadingLabel = document.getElementById('loading-label') || document.getElementById('result-count-label');
   const filterHeaderBtn = document.getElementById('filter-header-btn');
   const filterCountBadge = document.getElementById('filter-count-badge');
@@ -621,6 +629,10 @@ export function initApp(options = {}) {
   const inFlightLoads = new Map();
 
   const renderReferenceDate = options.referenceDate || options.todayAwst;
+  const filterDateRef = renderReferenceDate !== undefined ? renderReferenceDate : new Date();
+  const minFilterDate = typeof options.todayAwst === 'string' && options.todayAwst
+    ? options.todayAwst
+    : getTodayAwstDate(options.referenceDate instanceof Date ? options.referenceDate : new Date());
   const shouldShowAdminEdit = () => isAdminHintActive(options.storage);
 
   const TAB_CONFIG = {
@@ -630,7 +642,11 @@ export function initApp(options = {}) {
       setRecords: (records) => store.setActivities(records),
       getRecords: (state) => state.activities,
       getFiltered: (state) => state.filteredActivities,
-      renderCard: (activity) => renderActivityCard(activity, renderReferenceDate, { showAdminEdit: shouldShowAdminEdit() })
+      renderCard: (activity) => renderActivityCard(
+        activity,
+        store.getState().filters.fromDate || renderReferenceDate,
+        { showAdminEdit: shouldShowAdminEdit() }
+      )
     },
     organizers: {
       loadingText: 'Loading organizers...',
@@ -652,12 +668,19 @@ export function initApp(options = {}) {
 
   let stagedCategories = new Set(store.getState().filters.categories || []);
   let stagedSports = new Set(store.getState().filters.sports || []);
+  let stagedFromDate = store.getState().filters.fromDate || null;
   const handledDeepLinks = new Set();
 
+  function hasAnyActiveFilter(filters) {
+    return (
+      (Array.isArray(filters?.categories) && filters.categories.length > 0) ||
+      (Array.isArray(filters?.sports) && filters.sports.length > 0) ||
+      Boolean(filters?.fromDate)
+    );
+  }
+
   function updateFilterHeaderUI(filters) {
-    const categories = filters?.categories || [];
-    const sports = filters?.sports || [];
-    const hasActiveFilters = categories.length > 0 || sports.length > 0;
+    const hasActiveFilters = hasAnyActiveFilter(filters);
     if (filterHeaderBtn) {
       filterHeaderBtn.classList.toggle('active', hasActiveFilters);
       filterHeaderBtn.setAttribute('aria-pressed', hasActiveFilters ? 'true' : 'false');
@@ -685,7 +708,9 @@ export function initApp(options = {}) {
     if (!filterOverlay) return;
     filterOverlay.innerHTML = renderFilterView({
       categories: Array.from(stagedCategories),
-      sports: Array.from(stagedSports)
+      sports: Array.from(stagedSports),
+      fromDate: stagedFromDate,
+      minDate: minFilterDate
     });
   }
 
@@ -694,6 +719,7 @@ export function initApp(options = {}) {
     const currentFilters = store.getState().filters;
     stagedCategories = new Set(currentFilters.categories || []);
     stagedSports = new Set(currentFilters.sports || []);
+    stagedFromDate = currentFilters.fromDate || null;
     if (stagedCategories.size === 0 && stagedSports.size > 0) {
       stagedCategories.add('sports');
     }
@@ -728,20 +754,25 @@ export function initApp(options = {}) {
     }
   }
 
-  function applyDiscoveryFilters({ categories, sports } = {}) {
+  function applyDiscoveryFilters({ categories, sports, fromDate } = {}) {
     const nextCategories = Array.isArray(categories) ? categories : Array.from(stagedCategories);
     const nextSports = nextCategories.includes('sports')
       ? (Array.isArray(sports) ? sports : Array.from(stagedSports))
       : [];
+    const rawFromDate = fromDate !== undefined ? fromDate : stagedFromDate;
+    const nextFromDate = normalizeFromDate(rawFromDate, filterDateRef);
+    stagedFromDate = nextFromDate;
+
     saveCategoryFilters(nextCategories);
     saveSportsFilters(nextSports);
-    store.setDiscoveryFilters({ categories: nextCategories, sports: nextSports });
+    store.setDiscoveryFilters({ categories: nextCategories, sports: nextSports, fromDate: nextFromDate });
     const currentState = store.getState();
     const activeTab = normalizeDiscoveryTab(currentState.activeTab);
     const resultCount = TAB_CONFIG[activeTab].getFiltered(currentState).length;
     analytics.track('filters_applied', {
       categories: nextCategories,
       sports: nextSports,
+      ...(nextFromDate ? { from_date: nextFromDate } : {}),
       category_count: nextCategories.length,
       sport_count: nextSports.length,
       result_count: resultCount
@@ -758,12 +789,19 @@ export function initApp(options = {}) {
     applyDiscoveryFilters({ categories, sports });
   }
 
+  function clearFromDateFilter(source = 'feed_chip') {
+    stagedFromDate = null;
+    store.setFromDate(null);
+    analytics.track('date_filter_cleared', { source });
+  }
+
   function clearAllDiscoveryFilters(source = 'filter_modal') {
     stagedCategories.clear();
     stagedSports.clear();
+    stagedFromDate = null;
     clearSavedCategoryFilters();
     clearSavedSportsFilters();
-    store.setDiscoveryFilters({ categories: [], sports: [] });
+    store.setDiscoveryFilters({ categories: [], sports: [], fromDate: null });
     analytics.track('filters_cleared', { source });
   }
 
@@ -1048,6 +1086,20 @@ export function initApp(options = {}) {
 
   let lastEmptyStateKey = null;
 
+  function updateActiveFiltersBar(activeTab, filters, hasLocation) {
+    if (!activeFiltersContainer) return;
+    const chipHtml = activeTab === 'activities' && hasLocation && filters?.fromDate
+      ? renderActiveDateFilterChip(filters.fromDate)
+      : '';
+    if (chipHtml) {
+      activeFiltersContainer.innerHTML = chipHtml;
+      activeFiltersContainer.classList.remove('hidden');
+    } else {
+      activeFiltersContainer.innerHTML = '';
+      activeFiltersContainer.classList.add('hidden');
+    }
+  }
+
   // Render Feed on Store Updates
   function renderFeed(state) {
     const activeTab = normalizeDiscoveryTab(state.activeTab);
@@ -1070,6 +1122,7 @@ export function initApp(options = {}) {
 
     // If currently fetching this tab's collection, show loading state instead of flashing empty state
     if (inFlightLoads.has(activeTab)) {
+      updateActiveFiltersBar(activeTab, filters, false);
       if (location || activeDeepLinkId) {
         showLoading(tabMeta.loadingText);
       }
@@ -1079,6 +1132,7 @@ export function initApp(options = {}) {
     // If cold start without location
     if (!location) {
       lastEmptyStateKey = null;
+      updateActiveFiltersBar(activeTab, filters, false);
       openLocationGate(false);
       feedContainer.innerHTML = '';
       hideLoading();
@@ -1087,13 +1141,12 @@ export function initApp(options = {}) {
 
     closeLocationGate();
     hideLoading();
+    updateActiveFiltersBar(activeTab, filters, true);
 
     const count = filteredList.length;
 
     if (count === 0) {
-      const hasActiveFilters =
-        (Array.isArray(filters.categories) && filters.categories.length > 0) ||
-        (Array.isArray(filters.sports) && filters.sports.length > 0);
+      const hasActiveFilters = hasAnyActiveFilter(filters);
       feedContainer.innerHTML = renderEmptyState({
         radiusKm,
         hasFilters: hasActiveFilters,
@@ -1195,6 +1248,26 @@ export function initApp(options = {}) {
       if (closeBtn) {
         returnToFeed();
         return;
+      }
+    });
+
+    const handleDateInputChange = (e) => {
+      const dateInput = e.target?.closest
+        ? e.target.closest('#filter-from-date, [name="from-date"]')
+        : (e.target?.id === 'filter-from-date' || e.target?.name === 'from-date' ? e.target : null);
+      if (dateInput) {
+        stagedFromDate = normalizeFromDate(dateInput.value, filterDateRef);
+      }
+    };
+    filterOverlay.addEventListener('change', handleDateInputChange);
+    filterOverlay.addEventListener('input', handleDateInputChange);
+  }
+
+  if (activeFiltersContainer) {
+    activeFiltersContainer.addEventListener('click', (e) => {
+      const clearDateBtn = e.target?.closest && e.target.closest('[data-action="clear-from-date"]');
+      if (clearDateBtn) {
+        clearFromDateFilter('feed_chip');
       }
     });
   }

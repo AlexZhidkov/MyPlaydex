@@ -342,3 +342,14 @@ test('Favicon and web manifest assets exist, match dimensions, and are linked in
   }
 });
 
+test('SPA shell includes active-filters-container and date filter CSS classes', () => {
+  const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'), 'utf8');
+  const css = fs.readFileSync(path.join(PUBLIC_DIR, 'styles.css'), 'utf8');
+
+  assert.ok(html.includes('id="active-filters-container"'), 'index.html must include active-filters-container');
+  assert.ok(css.includes('.filter-date-input'), 'styles.css must style .filter-date-input');
+  assert.ok(css.includes('.filter-categories-section'), 'styles.css must style .filter-categories-section');
+  assert.ok(css.includes('.active-filters-container'), 'styles.css must style .active-filters-container');
+  assert.ok(css.includes('.active-filter-chip'), 'styles.css must style .active-filter-chip');
+});
+

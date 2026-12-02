@@ -16,7 +16,8 @@ import {
   compareActivitiesByDateTime,
   isActivityExpired,
   isActivityUpcoming,
-  resolveNextWeeklyOccurrence
+  resolveNextWeeklyOccurrence,
+  normalizeFromDate
 } from '../public/shared/discovery-engine.js';
 
 const mockActivities = [
@@ -1156,6 +1157,126 @@ test('Issue #33: createDiscoveryStore manages two-tier categories and sports fil
   assert.deepEqual(store.getState().filters.categories, []);
   assert.deepEqual(store.getState().filters.sports, []);
   assert.equal(store.getState().filteredActivities.length, 2);
+});
+
+test('From-date filter: normalizeFromDate validates calendar dates and normalizes today/past to null', () => {
+  const ref = new Date('2026-12-02T14:00:00+08:00');
+  assert.equal(normalizeFromDate(null, ref), null);
+  assert.equal(normalizeFromDate('', ref), null);
+  assert.equal(normalizeFromDate('not-a-date', ref), null);
+  assert.equal(normalizeFromDate('2026-02-31', ref), null);
+  assert.equal(normalizeFromDate('2026-12-01', ref), null);
+  assert.equal(normalizeFromDate('2026-12-02', ref), null);
+  assert.equal(normalizeFromDate('2026-12-03', ref), '2026-12-03');
+  assert.equal(normalizeFromDate(' 2026-12-16 ', ref), '2026-12-16');
+});
+
+test('From-date filter: filterActivities applies inclusive AWST date floor, keeps weekly & spanning multi-day, hides undated', () => {
+  const ref = new Date('2026-12-02T10:00:00+08:00');
+  const activities = [
+    { id: 'today', schedule: { start_date: '2026-12-02', start_time: '18:00', recurrence: 'none' } },
+    { id: 'before_from', schedule: { start_date: '2026-12-10', start_time: '18:00', recurrence: 'none' } },
+    { id: 'on_from', schedule: { start_date: '2026-12-16', start_time: '18:00', recurrence: 'none' } },
+    { id: 'after_from', schedule: { start_date: '2026-12-20', start_time: '18:00', recurrence: 'none' } },
+    { id: 'spanning', schedule: { start_date: '2026-12-05', end_date: '2026-12-20', recurrence: 'none' } },
+    { id: 'weekly', schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:00' } },
+    { id: 'undated' }
+  ];
+
+  // Future fromDate: hides today, before_from, and undated; keeps on_from, after_from, spanning, weekly
+  const filtered = filterActivities(activities, { fromDate: '2026-12-16' }, ref);
+  assert.deepEqual(
+    filtered.map((a) => a.id),
+    ['on_from', 'after_from', 'spanning', 'weekly']
+  );
+
+  // Today or past fromDate normalizes to inactive (includes today & undated)
+  const todayNormalized = filterActivities(activities, { fromDate: '2026-12-02' }, ref);
+  assert.deepEqual(
+    todayNormalized.map((a) => a.id),
+    ['today', 'before_from', 'on_from', 'after_from', 'spanning', 'weekly', 'undated']
+  );
+
+  // Organizers and Venues ignore fromDate
+  const orgs = [{ id: 'org_1', subcategory: 'soccer' }];
+  const venues = [{ id: 'ven_1', subcategory: 'soccer' }];
+  assert.deepEqual(filterOrganizers(orgs, { fromDate: '2026-12-16' }).map((o) => o.id), ['org_1']);
+  assert.deepEqual(filterVenues(venues, { fromDate: '2026-12-16' }).map((v) => v.id), ['ven_1']);
+});
+
+test('From-date filter: filterAndRankActivities shifts weekly and spanning multi-day sort positions to fromDate', () => {
+  const perthCbd = { lat: -31.9505, lng: 115.8605 };
+  const ref = new Date('2026-12-02T10:00:00+08:00');
+  // 2026-12-16 is Wednesday (day 3)
+  const activities = [
+    {
+      id: 'weekly_fri',
+      venue: { coordinates: perthCbd },
+      schedule: { recurrence: 'weekly', day_of_week: 5, start_time: '18:00' } // Fri 2026-12-18
+    },
+    {
+      id: 'weekly_future_start',
+      venue: { coordinates: perthCbd },
+      schedule: { recurrence: 'weekly', day_of_week: 3, start_date: '2026-12-23', start_time: '09:00' } // Wed 2026-12-23
+    },
+    {
+      id: 'oneoff_thu',
+      venue: { coordinates: perthCbd },
+      schedule: { recurrence: 'none', start_date: '2026-12-17', start_time: '10:00' }
+    },
+    {
+      id: 'spanning',
+      venue: { coordinates: perthCbd },
+      schedule: { recurrence: 'none', start_date: '2026-12-05', end_date: '2026-12-20', start_time: '09:00' } // sorts at 2026-12-16
+    }
+  ];
+
+  const ranked = filterAndRankActivities(activities, {
+    location: perthCbd,
+    radiusKm: 10,
+    referenceDate: ref,
+    filters: { fromDate: '2026-12-16' }
+  });
+
+  assert.deepEqual(
+    ranked.map((a) => a.id),
+    ['spanning', 'oneoff_thu', 'weekly_fri', 'weekly_future_start']
+  );
+});
+
+test('From-date filter: createDiscoveryStore manages fromDate via setFromDate, setDiscoveryFilters, and clearFilters', () => {
+  const perthCbd = { lat: -31.9505, lng: 115.8605 };
+  const ref = new Date('2026-12-02T10:00:00+08:00');
+  const store = createDiscoveryStore({
+    location: perthCbd,
+    radiusKm: 10,
+    referenceDate: ref,
+    activities: [
+      { id: 'early', venue: { coordinates: perthCbd }, schedule: { start_date: '2026-12-05', recurrence: 'none' } },
+      { id: 'future', venue: { coordinates: perthCbd }, schedule: { start_date: '2026-12-16', recurrence: 'none' } }
+    ]
+  });
+
+  assert.equal(store.getState().filters.fromDate, null);
+  assert.deepEqual(store.getState().filteredActivities.map((a) => a.id), ['early', 'future']);
+
+  store.setFromDate('2026-12-16');
+  assert.equal(store.getState().filters.fromDate, '2026-12-16');
+  assert.deepEqual(store.getState().filteredActivities.map((a) => a.id), ['future']);
+
+  // Omitting fromDate in setDiscoveryFilters preserves existing fromDate
+  store.setDiscoveryFilters({ categories: [], sports: [] });
+  assert.equal(store.getState().filters.fromDate, '2026-12-16');
+
+  // Providing today normalizes to null
+  store.setDiscoveryFilters({ categories: [], sports: [], fromDate: '2026-12-02' });
+  assert.equal(store.getState().filters.fromDate, null);
+  assert.deepEqual(store.getState().filteredActivities.map((a) => a.id), ['early', 'future']);
+
+  store.setFromDate('2026-12-16');
+  store.clearFilters();
+  assert.equal(store.getState().filters.fromDate, null);
+  assert.deepEqual(store.getState().filteredActivities.map((a) => a.id), ['early', 'future']);
 });
 
 

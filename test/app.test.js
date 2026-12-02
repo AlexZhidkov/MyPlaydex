@@ -2823,3 +2823,196 @@ test('Issue #82: initApp renders admin-edit-link on cards only when localStorage
   mockStorage.clear();
 });
 
+test('From-date filter E2E: modal date picker, active feed chip, tab visibility, no persistence, and clear actions', async () => {
+  const storage = new Map();
+  globalThis.localStorage = {
+    getItem: (key) => (storage.has(key) ? storage.get(key) : null),
+    setItem: (key, val) => storage.set(key, String(val)),
+    removeItem: (key) => storage.delete(key),
+    clear: () => storage.clear()
+  };
+
+  function createMockEl(id, tag = 'div', classes = []) {
+    const classSet = new Set(classes);
+    const listeners = new Map();
+    const attrs = new Map();
+    return {
+      id,
+      tagName: tag.toUpperCase(),
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      style: {},
+      classList: {
+        add: (...c) => c.forEach((name) => classSet.add(name)),
+        remove: (...c) => c.forEach((name) => classSet.delete(name)),
+        toggle: (name, force) => {
+          if (force === undefined) {
+            classSet.has(name) ? classSet.delete(name) : classSet.add(name);
+          } else if (force) {
+            classSet.add(name);
+          } else {
+            classSet.delete(name);
+          }
+        },
+        contains: (name) => classSet.has(name)
+      },
+      getAttribute: (name) => attrs.get(name) || null,
+      setAttribute: (name, val) => attrs.set(name, String(val)),
+      removeAttribute: (name) => attrs.delete(name),
+      addEventListener: (type, cb) => {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(cb);
+      },
+      dispatchEvent: (e) => {
+        (listeners.get(e.type) || []).forEach((cb) => cb(e));
+      },
+      closest: () => null
+    };
+  }
+
+  const elements = new Map();
+  const register = (id, tag, classes) => {
+    const el = createMockEl(id, tag, classes);
+    elements.set(id, el);
+    return el;
+  };
+
+  const gateOverlay = register('location-gate-overlay', 'div', ['hidden']);
+  const currentLocationLabel = register('current-location-label', 'span');
+  const feedContainer = register('feed-container', 'section');
+  const activeFiltersContainer = register('active-filters-container', 'div', ['hidden']);
+  const loadingLabel = register('loading-label', 'span');
+  const filterHeaderBtn = register('filter-header-btn', 'button');
+  const filterCountBadge = register('filter-count-badge', 'span', ['hidden']);
+  const filterOverlay = register('filter-view-overlay', 'div', ['hidden']);
+
+  let replacedUrl = '';
+  globalThis.window = {
+    location: { hash: '', pathname: '/', search: '' },
+    history: {
+      replaceState: (_s, _t, url) => { replacedUrl = url; },
+      pushState: () => {},
+      back: () => {}
+    },
+    addEventListener: () => {}
+  };
+  globalThis.document = {
+    body: { classList: { add: () => {}, remove: () => {} } },
+    getElementById: (id) => elements.get(id) || null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  };
+
+  const perthCbd = { lat: -31.9505, lng: 115.8605 };
+  const refDate = new Date('2026-12-02T10:00:00+08:00');
+  const activities = [
+    {
+      id: 'act_early',
+      title: 'Early December Session',
+      category: 'sports',
+      subcategory: 'soccer',
+      schedule: { start_date: '2026-12-05', start_time: '18:00', recurrence: 'none' },
+      venue: { name: 'Langley Park', coordinates: perthCbd }
+    },
+    {
+      id: 'act_future',
+      title: 'Mid December Tournament',
+      category: 'sports',
+      subcategory: 'volleyball',
+      schedule: { start_date: '2026-12-18', start_time: '10:00', recurrence: 'none' },
+      venue: { name: 'Scarborough Beach', coordinates: perthCbd }
+    },
+    {
+      id: 'act_weekly',
+      title: 'Weekly Wednesday Run',
+      category: 'sports',
+      subcategory: 'running',
+      schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:00' },
+      venue: { name: 'Kings Park', coordinates: perthCbd }
+    }
+  ];
+
+  const app = initApp({
+    activities,
+    organizers: [{ id: 'org_1', name: 'Perth Club', category: 'sports', subcategory: 'soccer', coordinates: perthCbd }],
+    location: { name: 'Perth', postcode: '6000', ...perthCbd },
+    referenceDate: refDate,
+    todayAwst: '2026-12-02',
+    analytics: null
+  });
+  await app.ready;
+
+  // Initially all 3 activities visible, active-filters-container hidden
+  assert.ok(feedContainer.innerHTML.includes('Early December Session'));
+  assert.ok(activeFiltersContainer.classList.contains('hidden'));
+
+  // Open filter view -> renders Starting From date input with min="2026-12-02"
+  app.openFilterView();
+  assert.ok(filterOverlay.innerHTML.includes('id="filter-from-date"'));
+  assert.ok(filterOverlay.innerHTML.includes('min="2026-12-02"'));
+
+  // Simulate user changing date input to 2026-12-16 and clicking Apply
+  const fakeDateInput = {
+    id: 'filter-from-date',
+    name: 'from-date',
+    value: '2026-12-16',
+    closest: (sel) => (sel.includes('filter-from-date') || sel.includes('from-date') ? fakeDateInput : null)
+  };
+  filterOverlay.dispatchEvent({ type: 'change', target: fakeDateInput });
+
+  const fakeApplyBtn = {
+    closest: (sel) => (sel === '[data-action="apply-filters"]' ? fakeApplyBtn : null)
+  };
+  filterOverlay.dispatchEvent({ type: 'click', target: fakeApplyBtn });
+
+  // Early session hidden, future & weekly visible, weekly card displays shifted date (16/12/2026)
+  assert.ok(!feedContainer.innerHTML.includes('Early December Session'));
+  assert.ok(feedContainer.innerHTML.includes('Mid December Tournament'));
+  assert.ok(feedContainer.innerHTML.includes('16/12/2026'));
+
+  // Header indicator active & active-filters-container shows From 16/12/2026 chip
+  assert.equal(filterHeaderBtn.classList.contains('active'), true);
+  assert.equal(filterCountBadge.classList.contains('hidden'), false);
+  assert.equal(activeFiltersContainer.classList.contains('hidden'), false);
+  assert.ok(activeFiltersContainer.innerHTML.includes('From 16/12/2026'));
+
+  // Not persisted to localStorage or URL
+  assert.equal(storage.has('myplaydex_from_date'), false);
+  assert.equal(replacedUrl.includes('from='), false);
+
+  // Switch to Organizers tab -> chip hides, organizers unaffected; switch back -> chip returns
+  await app.selectTab('organizers');
+  assert.equal(activeFiltersContainer.classList.contains('hidden'), true);
+  assert.ok(feedContainer.innerHTML.includes('Perth Club'));
+
+  await app.selectTab('activities');
+  assert.equal(activeFiltersContainer.classList.contains('hidden'), false);
+  assert.ok(activeFiltersContainer.innerHTML.includes('From 16/12/2026'));
+
+  // Clicking dismissible chip clears the date filter
+  const fakeChipBtn = {
+    closest: (sel) => (sel === '[data-action="clear-from-date"]' ? fakeChipBtn : null)
+  };
+  activeFiltersContainer.dispatchEvent({ type: 'click', target: fakeChipBtn });
+
+  assert.equal(app.store.getState().filters.fromDate, null);
+  assert.equal(activeFiltersContainer.classList.contains('hidden'), true);
+  assert.equal(filterHeaderBtn.classList.contains('active'), false);
+  assert.ok(feedContainer.innerHTML.includes('Early December Session'));
+
+  // Empty state "Clear filters" also resets fromDate alongside categories
+  app.applyDiscoveryFilters({ categories: ['arts'], sports: [], fromDate: '2026-12-25' });
+  assert.equal(app.store.getState().filters.fromDate, '2026-12-25');
+  assert.ok(feedContainer.innerHTML.includes('Clear filters'));
+  const fakeEmptyClearBtn = {
+    closest: (sel) => (sel === '[data-action="clear-filters"]' ? fakeEmptyClearBtn : null)
+  };
+  feedContainer.dispatchEvent({ type: 'click', target: fakeEmptyClearBtn });
+  assert.equal(app.store.getState().filters.fromDate, null);
+  assert.deepEqual(app.store.getState().filters.categories, []);
+
+  storage.clear();
+});
+

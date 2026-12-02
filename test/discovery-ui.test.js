@@ -9,6 +9,7 @@ import {
   renderEmptyState,
   renderLocationGate,
   renderFilterView,
+  renderActiveDateFilterChip,
   CANONICAL_CATEGORIES_META,
   CANONICAL_SPORTS,
   createOutboundDirectionsUrl,
@@ -245,7 +246,7 @@ test('Seam 3: renderEmptyState renders 1-tap recovery buttons', () => {
   const html = renderEmptyState({ radiusKm: 10, hasFilters: true });
 
   assert.ok(html.includes('Expand radius to 25 km'), 'Must render Expand radius recovery button');
-  assert.ok(html.includes('Clear sport filters'), 'Must render Clear sport filters recovery button');
+  assert.ok(html.includes('Clear filters'), 'Must render Clear filters recovery button');
   assert.ok(html.includes('data-action="expand-radius"'), 'Must have action hook for expand radius');
   assert.ok(html.includes('data-action="clear-filters"'), 'Must have action hook for clear filters');
 });
@@ -1158,6 +1159,34 @@ test('renderActivityCard renders trimmed, escaped description in Tier 2 and omit
       `Should omit card-description for ${JSON.stringify(emptyDescription)}`
     );
   }
+});
+
+test('From-date filter UI: renderFilterView renders Starting From date input at top before Categories', () => {
+  const html = renderFilterView({
+    categories: ['sports'],
+    sports: [],
+    fromDate: '2026-12-16',
+    minDate: '2026-12-02'
+  });
+
+  assert.ok(html.includes('Starting From'), 'Must render Starting From section title');
+  assert.ok(html.includes('type="date"'), 'Must render native date input');
+  assert.ok(html.includes('id="filter-from-date"'), 'Must have filter-from-date id');
+  assert.ok(html.includes('min="2026-12-02"'), 'Must set min date attribute');
+  assert.ok(html.includes('value="2026-12-16"'), 'Must populate value with active fromDate');
+
+  const dateIdx = html.indexOf('Starting From');
+  const catIdx = html.indexOf('>Categories<');
+  assert.ok(dateIdx !== -1 && catIdx !== -1 && dateIdx < catIdx, 'Starting From section must appear above Categories');
+});
+
+test('From-date filter UI: renderActiveDateFilterChip formats DD/MM/YYYY and renders clear action', () => {
+  assert.equal(renderActiveDateFilterChip(null), '');
+  assert.equal(renderActiveDateFilterChip(''), '');
+
+  const chipHtml = renderActiveDateFilterChip('2026-12-16');
+  assert.ok(chipHtml.includes('From 16/12/2026'), 'Must format date as DD/MM/YYYY');
+  assert.ok(chipHtml.includes('data-action="clear-from-date"'), 'Must include clear-from-date action');
 });
 
 
