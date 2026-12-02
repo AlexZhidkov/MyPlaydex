@@ -1118,4 +1118,46 @@ test('Issue #82: renderActivityCard, renderOrganizerCard, and renderVenueCard re
   }
 });
 
+test('renderActivityCard renders trimmed, escaped description in Tier 2 and omits it when empty', () => {
+  const baseActivity = {
+    id: 'act-desc-1',
+    title: 'Social Futsal',
+    sports: ['futsal'],
+    schedule: { recurrence: 'weekly', day_of_week: 2, time_display: '6:30 PM' },
+    venue: { name: 'Lords Recreation Centre' },
+    source_url: 'https://example.com/futsal'
+  };
+
+  const withDescriptionHtml = renderActivityCard({
+    ...baseActivity,
+    description: '  Casual 5-a-side games <all levels> & beginners welcome!  '
+  });
+
+  assert.ok(
+    withDescriptionHtml.includes(
+      '<p class="card-description">Casual 5-a-side games &lt;all levels&gt; &amp; beginners welcome!</p>'
+    ),
+    'Should render trimmed and HTML-escaped card-description paragraph'
+  );
+
+  const scheduleIdx = withDescriptionHtml.indexOf('card-schedule');
+  const descriptionIdx = withDescriptionHtml.indexOf('card-description');
+  const tier3Idx = withDescriptionHtml.indexOf('card-tier-3');
+  assert.ok(
+    scheduleIdx !== -1 && descriptionIdx > scheduleIdx && descriptionIdx < tier3Idx,
+    'card-description must appear inside card-tier-2 after card-schedule and before card-tier-3'
+  );
+
+  for (const emptyDescription of [undefined, null, '', '   ', 123, { text: 'ignored' }]) {
+    const html = renderActivityCard({
+      ...baseActivity,
+      description: emptyDescription
+    });
+    assert.ok(
+      !html.includes('card-description'),
+      `Should omit card-description for ${JSON.stringify(emptyDescription)}`
+    );
+  }
+});
+
 

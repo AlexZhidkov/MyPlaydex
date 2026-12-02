@@ -540,6 +540,7 @@ export function renderActivityCard(activity = {}, referenceDate = new Date(), op
   const distanceBadge = renderDistanceBadge(activity);
 
   const scheduleText = formatScheduleText(activity.schedule, referenceDate);
+  const description = trimmedString(activity.description);
   const venue = activity.venue || {};
   const organizer = activity.organizer || activity.club || {};
   const directionsUrl = createOutboundDirectionsUrl(venue);
@@ -566,10 +567,11 @@ export function renderActivityCard(activity = {}, referenceDate = new Date(), op
         ${distanceBadge}
       </div>
 
-      <!-- Tier 2: Title & Schedule -->
+      <!-- Tier 2: Title, Schedule & Description -->
       <div class="card-tier card-tier-2">
         <h3 class="card-title">${escapeHtml(activity.title || "Untitled Activity")}</h3>
         <p class="card-schedule">${ICON_CALENDAR} <span>${escapeHtml(scheduleText)}</span></p>
+        ${description ? `<p class="card-description">${escapeHtml(description)}</p>` : ""}
       </div>
 
       <!-- Tier 3: Venue (Outbound Google Maps), Organizer -->
