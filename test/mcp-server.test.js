@@ -206,4 +206,152 @@ describe('Stateless Streamable HTTP MCP Server', () => {
     assert.equal(errRes.json.result.isError, true);
     assert.match(errRes.json.result.content[0].text, /Unknown Perth suburb/i);
   });
+
+  it('registers search_organizers and search_venues and lazily caches organizers and venues', async () => {
+    const loadCounts = { organizers: 0, venues: 0 };
+    const sampleOrganizers = [
+      {
+        id: 'org-perth-tennis',
+        name: 'Perth Social Tennis Club',
+        category: 'sports',
+        subcategories: ['tennis'],
+        suburb: 'Perth',
+        region_id: 'perth',
+        verified: true,
+        needs_review: false,
+        source_url: 'https://example.com/org-tennis',
+        raw_source_url: 'https://internal.example.com/raw-org',
+        curated_fields: ['name'],
+        coordinates: { lat: -31.9445, lng: 115.8588 }
+      },
+      {
+        id: 'org-freo-yoga',
+        name: 'Freo Yoga Collective',
+        category: 'health',
+        subcategories: ['yoga'],
+        suburb: 'Fremantle',
+        region_id: 'perth',
+        verified: false,
+        needs_review: true,
+        source_url: 'https://unverified.example.com/org-yoga',
+        coordinates: { lat: -32.0569, lng: 115.7439 }
+      }
+    ];
+    const sampleVenues = [
+      {
+        id: 'ven-robertson',
+        name: 'Robertson Park Tennis Centre',
+        category: 'sports',
+        subcategories: ['tennis'],
+        suburb: 'Perth',
+        region_id: 'perth',
+        verified: true,
+        needs_review: false,
+        source_url: 'https://example.com/robertson',
+        raw_source_url: 'https://internal.example.com/raw-ven',
+        curated_fields: ['address'],
+        coordinates: { lat: -31.9445, lng: 115.8588 }
+      }
+    ];
+
+    const { server } = createMcpHttpServer({
+      loadCollection: async (name) => {
+        loadCounts[name] = (loadCounts[name] || 0) + 1;
+        if (name === 'organizers') return sampleOrganizers;
+        if (name === 'venues') return sampleVenues;
+        return [];
+      },
+      referenceDate: REFERENCE_DATE
+    });
+    activeServer = server;
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. tools/list includes search_organizers and search_venues
+    const listRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: {}
+    });
+    assert.equal(listRes.status, 200);
+    const toolNames = listRes.json.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('search_organizers'));
+    assert.ok(toolNames.includes('search_venues'));
+
+    // 2. tools/call search_organizers (unverified Fremantle organizer)
+    const orgRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'search_organizers',
+        arguments: { suburb: 'Fremantle', category: 'health' }
+      }
+    });
+    assert.equal(orgRes.status, 200);
+    assert.equal(orgRes.json.result.isError, undefined);
+    const orgPayload = JSON.parse(orgRes.json.result.content[0].text);
+    assert.equal(orgPayload.count, 1);
+    assert.equal(orgPayload.results[0].id, 'org-freo-yoga');
+    assert.equal(orgPayload.results[0].verified, false);
+    assert.equal(orgPayload.results[0].source_url, null);
+    assert.equal(orgPayload.results[0].myplaydex_url, 'https://myplaydex.web.app/?organizer=org-freo-yoga');
+    assert.equal(loadCounts.organizers, 1);
+    assert.equal(loadCounts.venues, 0);
+
+    // 3. Second search_organizers reuses TTL cache
+    const orgRes2 = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'search_organizers',
+        arguments: { keyword: 'tennis' }
+      }
+    });
+    assert.equal(orgRes2.status, 200);
+    const orgPayload2 = JSON.parse(orgRes2.json.result.content[0].text);
+    assert.equal(orgPayload2.results[0].id, 'org-perth-tennis');
+    assert.equal(orgPayload2.results[0].source_url, 'https://example.com/org-tennis');
+    assert.equal('raw_source_url' in orgPayload2.results[0], false);
+    assert.equal('curated_fields' in orgPayload2.results[0], false);
+    assert.equal(loadCounts.organizers, 1);
+
+    // 4. tools/call search_venues
+    const venRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'search_venues',
+        arguments: { subcategory: 'tennis' }
+      }
+    });
+    assert.equal(venRes.status, 200);
+    const venPayload = JSON.parse(venRes.json.result.content[0].text);
+    assert.equal(venPayload.count, 1);
+    assert.equal(venPayload.results[0].id, 'ven-robertson');
+    assert.equal(venPayload.results[0].source_url, 'https://example.com/robertson');
+    assert.equal(venPayload.results[0].myplaydex_url, 'https://myplaydex.web.app/?venue=ven-robertson');
+    assert.equal('raw_source_url' in venPayload.results[0], false);
+    assert.equal('curated_fields' in venPayload.results[0], false);
+    assert.equal(loadCounts.venues, 1);
+
+    // 5. Invalid suburb returns MCP tool error
+    const errRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'search_venues',
+        arguments: { suburb: 'Atlantis' }
+      }
+    });
+    assert.equal(errRes.status, 200);
+    assert.equal(errRes.json.result.isError, true);
+    assert.match(errRes.json.result.content[0].text, /Unknown Perth suburb/i);
+  });
 });

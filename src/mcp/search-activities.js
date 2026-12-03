@@ -1,58 +1,34 @@
 import { filterAndRankActivities } from '../../public/shared/discovery-engine.js';
 import {
   computeScheduleDayOfWeek,
-  DAY_NAMES,
-  isValidHttpUrl
+  DAY_NAMES
 } from '../../public/shared/listing-domain.js';
 import {
-  getSuburbByPostcodeOrName,
-  getSuburbBySlugOrName
-} from '../../public/shared/perth-suburbs.js';
+  DEFAULT_LIMIT,
+  DEFAULT_RADIUS_KM,
+  DEFAULT_REGION_ID,
+  formatSearchResponse,
+  matchesKeyword,
+  matchesSubcategory,
+  MAX_LIMIT,
+  normalizeRegionId,
+  projectPublicListing,
+  PUBLIC_APP_ORIGIN,
+  resolveResultLimit,
+  resolveSearchLocation,
+  trimNonEmpty
+} from './search-common.js';
 
-export const DEFAULT_REGION_ID = 'perth';
-export const DEFAULT_RADIUS_KM = 10;
-export const DEFAULT_LIMIT = 10;
-export const MAX_LIMIT = 25;
-export const PUBLIC_APP_ORIGIN = 'https://myplaydex.web.app';
+export {
+  DEFAULT_LIMIT,
+  DEFAULT_RADIUS_KM,
+  DEFAULT_REGION_ID,
+  MAX_LIMIT,
+  PUBLIC_APP_ORIGIN,
+  resolveSearchLocation
+};
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-function trimNonEmpty(value) {
-  if (typeof value !== 'string') return '';
-  return value.trim();
-}
-
-function normalizeRegionId(value) {
-  return (trimNonEmpty(value) || DEFAULT_REGION_ID).toLowerCase();
-}
-
-/**
- * Resolves search coordinates from explicit lat/lng, suburb/postcode, or defaults to Perth CBD.
- *
- * @param {object} [params={}]
- * @returns {{ lat: number, lng: number, name?: string, postcode?: string, label?: string }}
- */
-export function resolveSearchLocation(params = {}) {
-  const { lat, lng, suburb, postcode } = params;
-
-  if (lat !== undefined || lng !== undefined) {
-    if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) {
-      throw new Error('Both lat and lng must be provided as finite numbers.');
-    }
-    return { lat, lng, label: 'coordinates' };
-  }
-
-  const identifier = trimNonEmpty(suburb) || trimNonEmpty(postcode);
-  if (identifier) {
-    const match = getSuburbBySlugOrName(identifier);
-    if (!match) {
-      throw new Error(`Unknown Perth suburb or postcode: ${identifier}`);
-    }
-    return match;
-  }
-
-  return getSuburbByPostcodeOrName('Perth') || { name: 'Perth', postcode: '6000', lat: -31.9526, lng: 115.861 };
-}
 
 function normalizeDayOfWeek(value) {
   if (value === undefined || value === null || value === '') {
@@ -105,44 +81,6 @@ function matchesExactDate(activity, dateStr) {
   return dateStr >= startDate && dateStr <= effectiveEnd;
 }
 
-function matchesSubcategory(activity, subcategory) {
-  const target = subcategory.toLowerCase();
-  const sport = trimNonEmpty(activity.sport).toLowerCase();
-  if (sport === target) {
-    return true;
-  }
-  if (Array.isArray(activity.subcategories)) {
-    return activity.subcategories.some((s) => trimNonEmpty(s).toLowerCase() === target);
-  }
-  return false;
-}
-
-function matchesKeyword(activity, keyword) {
-  const needle = keyword.toLowerCase();
-  const haystackParts = [
-    activity.title,
-    activity.description,
-    activity.sport,
-    ...(Array.isArray(activity.subcategories) ? activity.subcategories : []),
-    activity.venue?.name,
-    activity.venue?.suburb,
-    activity.organizer?.name
-  ];
-
-  return haystackParts.some((part) => typeof part === 'string' && part.toLowerCase().includes(needle));
-}
-
-function resolveResultLimit(limit) {
-  if (limit === undefined || limit === null) {
-    return DEFAULT_LIMIT;
-  }
-  const parsed = Number(limit);
-  if (!Number.isFinite(parsed) || parsed < 1) {
-    return DEFAULT_LIMIT;
-  }
-  return Math.min(Math.trunc(parsed), MAX_LIMIT);
-}
-
 /**
  * Strips internal/admin fields and projects a public Activity Listing payload.
  *
@@ -150,28 +88,7 @@ function resolveResultLimit(limit) {
  * @returns {object}
  */
 export function projectPublicActivity(activity) {
-  const {
-    raw_source_url: _rawSourceUrl,
-    curated_fields: _curatedFields,
-    not_duplicate_of: _notDuplicateOf,
-    distanceKm,
-    ...rest
-  } = activity;
-
-  const verified = Boolean(rest.verified);
-  const safeSourceUrl = verified && isValidHttpUrl(rest.source_url)
-    ? rest.source_url.trim()
-    : null;
-
-  return {
-    ...rest,
-    verified,
-    source_url: safeSourceUrl,
-    myplaydex_url: rest.id ? `${PUBLIC_APP_ORIGIN}/?activity=${encodeURIComponent(rest.id)}` : null,
-    distance_km: typeof distanceKm === 'number' && Number.isFinite(distanceKm)
-      ? Math.round(distanceKm * 100) / 100
-      : null
-  };
+  return projectPublicListing(activity, { queryParam: 'activity' });
 }
 
 /**
@@ -255,17 +172,9 @@ export function searchActivities(activities = [], params = {}, options = {}) {
     todayAwst: options.todayAwst
   });
 
-  const results = ranked.map(projectPublicActivity);
-
-  return {
-    region_id: regionId,
-    location: {
-      lat: location.lat,
-      lng: location.lng,
-      ...(location.name ? { suburb: location.name } : {}),
-      ...(location.postcode ? { postcode: location.postcode } : {})
-    },
-    count: results.length,
-    results
-  };
+  return formatSearchResponse({
+    regionId,
+    location,
+    results: ranked.map(projectPublicActivity)
+  });
 }

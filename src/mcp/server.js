@@ -10,16 +10,22 @@ import {
 import { createCollectionCache, DEFAULT_TTL_MS } from './cache.js';
 import { createFirestoreCollectionLoader } from './firestore-loader.js';
 import { searchActivities } from './search-activities.js';
+import { searchOrganizers, searchVenues } from './search-entities.js';
 
-const SEARCH_ACTIVITIES_INPUT_SCHEMA = {
+const BASE_SEARCH_INPUT_SCHEMA = {
   region_id: z.string().optional().describe('Region ID to query (defaults to "perth").'),
   suburb: z.string().optional().describe('Perth suburb name or slug (e.g. "Fremantle", "south-perth").'),
   postcode: z.string().optional().describe('Perth 4-digit postcode (e.g. "6000", "6160").'),
   lat: z.number().optional().describe('Explicit latitude (must be paired with lng).'),
   lng: z.number().optional().describe('Explicit longitude (must be paired with lat).'),
   radius_km: z.union([z.number().positive(), z.literal('all')]).optional().describe('Search radius in km (default 10) or "all".'),
-  category: z.enum(CANONICAL_CATEGORIES).optional().describe('Canonical Activity category.'),
+  category: z.enum(CANONICAL_CATEGORIES).optional().describe('Canonical listing category.'),
   subcategory: z.string().optional().describe('Sport or activity subcategory slug (e.g. "tennis", "pickleball").'),
+  limit: z.number().int().min(1).max(25).optional().describe('Maximum results to return (default 10, max 25).')
+};
+
+const SEARCH_ACTIVITIES_INPUT_SCHEMA = {
+  ...BASE_SEARCH_INPUT_SCHEMA,
   date: z.string().optional().describe('Exact date filter (YYYY-MM-DD in AWST).'),
   from_date: z.string().optional().describe('Start date filter (YYYY-MM-DD in AWST).'),
   day_of_week: z.union([z.number().int().min(0).max(6), z.string()]).optional().describe('Day of week (0=Sunday..6=Saturday or day name like "Thursday").'),
@@ -27,41 +33,39 @@ const SEARCH_ACTIVITIES_INPUT_SCHEMA = {
   free_only: z.boolean().optional().describe('If true, return only free Activities.'),
   gender: z.enum(CANONICAL_GENDERS).optional().describe('Target gender filter.'),
   age: z.enum(CANONICAL_AGES).optional().describe('Target age group filter.'),
-  keyword: z.string().optional().describe('Keyword search across title, description, sport, venue, and organizer.'),
-  limit: z.number().int().min(1).max(25).optional().describe('Maximum results to return (default 10, max 25).')
+  keyword: z.string().optional().describe('Keyword search across title, description, sport, venue, and organizer.')
 };
 
-/**
- * Creates a configured stateless McpServer instance backed by the provided collection cache.
- *
- * @param {object} options
- * @param {{ get: (name: string) => Promise<Array<object>> }} options.cache
- * @param {Date|string} [options.referenceDate]
- * @returns {McpServer}
- */
-export function createMcpServer({ cache, referenceDate }) {
-  const server = new McpServer({
-    name: 'myplaydex',
-    version: '0.1.0'
-  });
+const SEARCH_ORGANIZERS_INPUT_SCHEMA = {
+  ...BASE_SEARCH_INPUT_SCHEMA,
+  keyword: z.string().optional().describe('Keyword search across name, description, sport, subcategory, and suburb.')
+};
 
+const SEARCH_VENUES_INPUT_SCHEMA = {
+  ...BASE_SEARCH_INPUT_SCHEMA,
+  keyword: z.string().optional().describe('Keyword search across name, description, sport, subcategory, suburb, and address.')
+};
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+};
+
+function registerCachedSearchTool(server, cache, { name, title, description, inputSchema, collectionName, runSearch }) {
   server.registerTool(
-    'search_activities',
+    name,
     {
-      title: 'Search Activities',
-      description: 'Search published, non-expired MyPlaydex Activities by location, schedule, category, cost, demographics, and keyword.',
-      inputSchema: SEARCH_ACTIVITIES_INPUT_SCHEMA,
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false
-      }
+      title,
+      description,
+      inputSchema,
+      annotations: READ_ONLY_ANNOTATIONS
     },
     async (args) => {
       try {
-        const activities = await cache.get('activities');
-        const result = searchActivities(activities, args, { referenceDate });
+        const items = await cache.get(collectionName);
+        const result = runSearch(items, args);
         return {
           content: [
             {
@@ -83,6 +87,48 @@ export function createMcpServer({ cache, referenceDate }) {
       }
     }
   );
+}
+
+/**
+ * Creates a configured stateless McpServer instance backed by the provided collection cache.
+ *
+ * @param {object} options
+ * @param {{ get: (name: string) => Promise<Array<object>> }} options.cache
+ * @param {Date|string} [options.referenceDate]
+ * @returns {McpServer}
+ */
+export function createMcpServer({ cache, referenceDate }) {
+  const server = new McpServer({
+    name: 'myplaydex',
+    version: '0.1.0'
+  });
+
+  registerCachedSearchTool(server, cache, {
+    name: 'search_activities',
+    title: 'Search Activities',
+    description: 'Search published, non-expired MyPlaydex Activities by location, schedule, category, cost, demographics, and keyword.',
+    inputSchema: SEARCH_ACTIVITIES_INPUT_SCHEMA,
+    collectionName: 'activities',
+    runSearch: (activities, args) => searchActivities(activities, args, { referenceDate })
+  });
+
+  registerCachedSearchTool(server, cache, {
+    name: 'search_organizers',
+    title: 'Search Organizers',
+    description: 'Search published MyPlaydex Organizers (clubs and groups) by location, category, subcategory, and keyword.',
+    inputSchema: SEARCH_ORGANIZERS_INPUT_SCHEMA,
+    collectionName: 'organizers',
+    runSearch: (organizers, args) => searchOrganizers(organizers, args)
+  });
+
+  registerCachedSearchTool(server, cache, {
+    name: 'search_venues',
+    title: 'Search Venues',
+    description: 'Search published MyPlaydex Venues (parks, courts, centres, and facilities) by location, category, subcategory, and keyword.',
+    inputSchema: SEARCH_VENUES_INPUT_SCHEMA,
+    collectionName: 'venues',
+    runSearch: (venues, args) => searchVenues(venues, args)
+  });
 
   return server;
 }
