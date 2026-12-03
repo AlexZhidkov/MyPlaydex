@@ -354,4 +354,218 @@ describe('Stateless Streamable HTTP MCP Server', () => {
     assert.equal(errRes.json.result.isError, true);
     assert.match(errRes.json.result.content[0].text, /Unknown Perth suburb/i);
   });
+
+  it('registers get_listing, reuses the shared TTL cache, sanitizes payloads, and returns clean not-found for unknown/expired listings', async () => {
+    const loadCounts = { activities: 0, organizers: 0, venues: 0 };
+    const sampleActivities = [
+      ...makeSampleActivities(),
+      {
+        id: 'act-expired',
+        title: 'Expired One-Off Game',
+        category: 'sports',
+        region_id: 'perth',
+        verified: true,
+        source_url: 'https://example.com/expired',
+        schedule: {
+          recurrence: 'none',
+          start_date: '2026-11-01',
+          end_date: '2026-11-01'
+        },
+        venue: {
+          id: 'ven-1',
+          name: 'Robertson Park',
+          suburb: 'Perth',
+          coordinates: { lat: -31.9445, lng: 115.8588 }
+        }
+      }
+    ];
+    const sampleOrganizers = [
+      {
+        id: 'org-perth-tennis',
+        name: 'Perth Social Tennis Club',
+        category: 'sports',
+        suburb: 'Perth',
+        region_id: 'perth',
+        verified: false,
+        needs_review: true,
+        source_url: 'https://unverified.example.com/org',
+        raw_source_url: 'https://internal.example.com/raw-org',
+        curated_fields: ['name'],
+        coordinates: { lat: -31.9445, lng: 115.8588 }
+      }
+    ];
+    const sampleVenues = [
+      {
+        id: 'ven-robertson',
+        name: 'Robertson Park Tennis Centre',
+        category: 'sports',
+        suburb: 'Perth',
+        region_id: 'perth',
+        verified: true,
+        source_url: 'https://example.com/robertson',
+        raw_source_url: 'https://internal.example.com/raw-ven',
+        curated_fields: ['address'],
+        coordinates: { lat: -31.9445, lng: 115.8588 }
+      }
+    ];
+
+    const { server } = createMcpHttpServer({
+      loadCollection: async (name) => {
+        loadCounts[name] = (loadCounts[name] || 0) + 1;
+        if (name === 'activities') return sampleActivities;
+        if (name === 'organizers') return sampleOrganizers;
+        if (name === 'venues') return sampleVenues;
+        return [];
+      },
+      referenceDate: REFERENCE_DATE
+    });
+    activeServer = server;
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. tools/list includes get_listing
+    const listRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: {}
+    });
+    assert.equal(listRes.status, 200);
+    const toolNames = listRes.json.result.tools.map((t) => t.name);
+    assert.ok(toolNames.includes('get_listing'));
+
+    // 2. Warm activities cache via search_activities, then call get_listing (should reuse cache)
+    const searchRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'search_activities',
+        arguments: { category: 'sports' }
+      }
+    });
+    assert.equal(searchRes.status, 200);
+    assert.equal(loadCounts.activities, 1);
+
+    const actRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'activity', id: 'act-perth-tennis' }
+      }
+    });
+    assert.equal(actRes.status, 200);
+    assert.equal(actRes.json.result.isError, undefined);
+    const actPayload = JSON.parse(actRes.json.result.content[0].text);
+    assert.equal(actPayload.found, true);
+    assert.equal(actPayload.type, 'activity');
+    assert.equal(actPayload.listing.id, 'act-perth-tennis');
+    assert.equal(actPayload.listing.verified, true);
+    assert.equal(actPayload.listing.source_url, 'https://example.com/perth-tennis');
+    assert.equal(actPayload.listing.myplaydex_url, 'https://myplaydex.web.app/?activity=act-perth-tennis');
+    assert.equal('raw_source_url' in actPayload.listing, false);
+    assert.equal('curated_fields' in actPayload.listing, false);
+    assert.equal(loadCounts.activities, 1);
+
+    // 3. Organizer (unverified) and Venue (verified) details
+    const orgRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 4,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'organizer', id: 'org-perth-tennis' }
+      }
+    });
+    assert.equal(orgRes.status, 200);
+    const orgPayload = JSON.parse(orgRes.json.result.content[0].text);
+    assert.equal(orgPayload.found, true);
+    assert.equal(orgPayload.listing.verified, false);
+    assert.equal(orgPayload.listing.source_url, null);
+    assert.equal(orgPayload.listing.myplaydex_url, 'https://myplaydex.web.app/?organizer=org-perth-tennis');
+    assert.equal('raw_source_url' in orgPayload.listing, false);
+    assert.equal('curated_fields' in orgPayload.listing, false);
+    assert.equal(loadCounts.organizers, 1);
+
+    const venRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 5,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'venue', id: 'ven-robertson' }
+      }
+    });
+    assert.equal(venRes.status, 200);
+    const venPayload = JSON.parse(venRes.json.result.content[0].text);
+    assert.equal(venPayload.found, true);
+    assert.equal(venPayload.listing.verified, true);
+    assert.equal(venPayload.listing.source_url, 'https://example.com/robertson');
+    assert.equal(venPayload.listing.myplaydex_url, 'https://myplaydex.web.app/?venue=ven-robertson');
+    assert.equal('raw_source_url' in venPayload.listing, false);
+    assert.equal('curated_fields' in venPayload.listing, false);
+    assert.equal(loadCounts.venues, 1);
+
+    // 4. Clean not-found for unknown ID and Expired Activity
+    const missingRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 6,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'organizer', id: 'org-missing' }
+      }
+    });
+    assert.equal(missingRes.status, 200);
+    assert.equal(missingRes.json.result.isError, undefined);
+    const missingPayload = JSON.parse(missingRes.json.result.content[0].text);
+    assert.equal(missingPayload.found, false);
+    assert.equal(missingPayload.listing, null);
+    assert.equal(loadCounts.organizers, 1);
+
+    const expiredRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'activity', id: 'act-expired' }
+      }
+    });
+    assert.equal(expiredRes.status, 200);
+    assert.equal(expiredRes.json.result.isError, undefined);
+    const expiredPayload = JSON.parse(expiredRes.json.result.content[0].text);
+    assert.equal(expiredPayload.found, false);
+    assert.equal(expiredPayload.listing, null);
+    assert.equal(loadCounts.activities, 1);
+
+    // 5. Invalid type or empty id fails input validation
+    const invalidTypeRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'invalid', id: 'act-perth-tennis' }
+      }
+    });
+    assert.equal(invalidTypeRes.status, 200);
+    assert.ok(invalidTypeRes.json.error || invalidTypeRes.json.result?.isError);
+
+    const emptyIdRes = await postMcp(baseUrl, {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: {
+        name: 'get_listing',
+        arguments: { type: 'venue', id: '   ' }
+      }
+    });
+    assert.equal(emptyIdRes.status, 200);
+    assert.ok(emptyIdRes.json.error || emptyIdRes.json.result?.isError);
+  });
 });

@@ -9,6 +9,11 @@ import {
 } from '../../public/shared/listing-domain.js';
 import { createCollectionCache, DEFAULT_TTL_MS } from './cache.js';
 import { createFirestoreCollectionLoader } from './firestore-loader.js';
+import {
+  getCollectionForListingType,
+  getListing,
+  LISTING_TYPES
+} from './get-listing.js';
 import { searchActivities } from './search-activities.js';
 import { searchOrganizers, searchVenues } from './search-entities.js';
 
@@ -46,6 +51,11 @@ const SEARCH_VENUES_INPUT_SCHEMA = {
   keyword: z.string().optional().describe('Keyword search across name, description, sport, subcategory, suburb, and address.')
 };
 
+const GET_LISTING_INPUT_SCHEMA = {
+  type: z.enum(LISTING_TYPES).describe('Listing type: "activity", "organizer", or "venue".'),
+  id: z.string().trim().min(1).describe('Published Listing document ID.')
+};
+
 const READ_ONLY_ANNOTATIONS = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -53,7 +63,7 @@ const READ_ONLY_ANNOTATIONS = {
   openWorldHint: false
 };
 
-function registerCachedSearchTool(server, cache, { name, title, description, inputSchema, collectionName, runSearch }) {
+function registerCachedTool(server, cache, { name, title, description, inputSchema, collectionName, run }) {
   server.registerTool(
     name,
     {
@@ -64,8 +74,11 @@ function registerCachedSearchTool(server, cache, { name, title, description, inp
     },
     async (args) => {
       try {
-        const items = await cache.get(collectionName);
-        const result = runSearch(items, args);
+        const resolvedCollection = typeof collectionName === 'function'
+          ? collectionName(args)
+          : collectionName;
+        const items = await cache.get(resolvedCollection);
+        const result = run(items, args);
         return {
           content: [
             {
@@ -103,31 +116,40 @@ export function createMcpServer({ cache, referenceDate }) {
     version: '0.1.0'
   });
 
-  registerCachedSearchTool(server, cache, {
+  registerCachedTool(server, cache, {
     name: 'search_activities',
     title: 'Search Activities',
     description: 'Search published, non-expired MyPlaydex Activities by location, schedule, category, cost, demographics, and keyword.',
     inputSchema: SEARCH_ACTIVITIES_INPUT_SCHEMA,
     collectionName: 'activities',
-    runSearch: (activities, args) => searchActivities(activities, args, { referenceDate })
+    run: (activities, args) => searchActivities(activities, args, { referenceDate })
   });
 
-  registerCachedSearchTool(server, cache, {
+  registerCachedTool(server, cache, {
     name: 'search_organizers',
     title: 'Search Organizers',
     description: 'Search published MyPlaydex Organizers (clubs and groups) by location, category, subcategory, and keyword.',
     inputSchema: SEARCH_ORGANIZERS_INPUT_SCHEMA,
     collectionName: 'organizers',
-    runSearch: (organizers, args) => searchOrganizers(organizers, args)
+    run: (organizers, args) => searchOrganizers(organizers, args)
   });
 
-  registerCachedSearchTool(server, cache, {
+  registerCachedTool(server, cache, {
     name: 'search_venues',
     title: 'Search Venues',
     description: 'Search published MyPlaydex Venues (parks, courts, centres, and facilities) by location, category, subcategory, and keyword.',
     inputSchema: SEARCH_VENUES_INPUT_SCHEMA,
     collectionName: 'venues',
-    runSearch: (venues, args) => searchVenues(venues, args)
+    run: (venues, args) => searchVenues(venues, args)
+  });
+
+  registerCachedTool(server, cache, {
+    name: 'get_listing',
+    title: 'Get Listing',
+    description: 'Fetch full public details for a single published MyPlaydex Activity, Organizer, or Venue by type and ID.',
+    inputSchema: GET_LISTING_INPUT_SCHEMA,
+    collectionName: (args) => getCollectionForListingType(args.type),
+    run: (items, args) => getListing(items, args, { referenceDate })
   });
 
   return server;

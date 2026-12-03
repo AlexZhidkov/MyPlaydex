@@ -95,10 +95,10 @@ export function resolveResultLimit(limit) {
  * Strips internal/admin fields and projects a public Listing payload with a MyPlaydex deep link.
  *
  * @param {object} listing
- * @param {{ queryParam: 'activity' | 'organizer' | 'venue' }} options
+ * @param {{ queryParam: 'activity' | 'organizer' | 'venue', includeDistance?: boolean }} options
  * @returns {object}
  */
-export function projectPublicListing(listing, { queryParam }) {
+export function projectPublicListing(listing, { queryParam, includeDistance = true }) {
   const {
     raw_source_url: _rawSourceUrl,
     curated_fields: _curatedFields,
@@ -112,15 +112,20 @@ export function projectPublicListing(listing, { queryParam }) {
     ? rest.source_url.trim()
     : null;
 
-  return {
+  const projected = {
     ...rest,
     verified,
     source_url: safeSourceUrl,
-    myplaydex_url: rest.id ? `${PUBLIC_APP_ORIGIN}/?${queryParam}=${encodeURIComponent(rest.id)}` : null,
-    distance_km: typeof distanceKm === 'number' && Number.isFinite(distanceKm)
-      ? Math.round(distanceKm * 100) / 100
-      : null
+    myplaydex_url: rest.id ? `${PUBLIC_APP_ORIGIN}/?${queryParam}=${encodeURIComponent(rest.id)}` : null
   };
+
+  if (includeDistance) {
+    projected.distance_km = typeof distanceKm === 'number' && Number.isFinite(distanceKm)
+      ? Math.round(distanceKm * 100) / 100
+      : null;
+  }
+
+  return projected;
 }
 
 export function formatSearchResponse({ regionId, location, results }) {
