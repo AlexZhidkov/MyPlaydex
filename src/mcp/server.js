@@ -1,0 +1,165 @@
+import http from 'node:http';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { z } from 'zod';
+import {
+  CANONICAL_AGES,
+  CANONICAL_CATEGORIES,
+  CANONICAL_GENDERS
+} from '../../public/shared/listing-domain.js';
+import { createCollectionCache, DEFAULT_TTL_MS } from './cache.js';
+import { createFirestoreCollectionLoader } from './firestore-loader.js';
+import { searchActivities } from './search-activities.js';
+
+const SEARCH_ACTIVITIES_INPUT_SCHEMA = {
+  region_id: z.string().optional().describe('Region ID to query (defaults to "perth").'),
+  suburb: z.string().optional().describe('Perth suburb name or slug (e.g. "Fremantle", "south-perth").'),
+  postcode: z.string().optional().describe('Perth 4-digit postcode (e.g. "6000", "6160").'),
+  lat: z.number().optional().describe('Explicit latitude (must be paired with lng).'),
+  lng: z.number().optional().describe('Explicit longitude (must be paired with lat).'),
+  radius_km: z.union([z.number().positive(), z.literal('all')]).optional().describe('Search radius in km (default 10) or "all".'),
+  category: z.enum(CANONICAL_CATEGORIES).optional().describe('Canonical Activity category.'),
+  subcategory: z.string().optional().describe('Sport or activity subcategory slug (e.g. "tennis", "pickleball").'),
+  date: z.string().optional().describe('Exact date filter (YYYY-MM-DD in AWST).'),
+  from_date: z.string().optional().describe('Start date filter (YYYY-MM-DD in AWST).'),
+  day_of_week: z.union([z.number().int().min(0).max(6), z.string()]).optional().describe('Day of week (0=Sunday..6=Saturday or day name like "Thursday").'),
+  cost: z.enum(['all', 'free', 'paid']).optional().describe('Filter by cost: "free", "paid", or "all".'),
+  free_only: z.boolean().optional().describe('If true, return only free Activities.'),
+  gender: z.enum(CANONICAL_GENDERS).optional().describe('Target gender filter.'),
+  age: z.enum(CANONICAL_AGES).optional().describe('Target age group filter.'),
+  keyword: z.string().optional().describe('Keyword search across title, description, sport, venue, and organizer.'),
+  limit: z.number().int().min(1).max(25).optional().describe('Maximum results to return (default 10, max 25).')
+};
+
+/**
+ * Creates a configured stateless McpServer instance backed by the provided collection cache.
+ *
+ * @param {object} options
+ * @param {{ get: (name: string) => Promise<Array<object>> }} options.cache
+ * @param {Date|string} [options.referenceDate]
+ * @returns {McpServer}
+ */
+export function createMcpServer({ cache, referenceDate }) {
+  const server = new McpServer({
+    name: 'myplaydex',
+    version: '0.1.0'
+  });
+
+  server.registerTool(
+    'search_activities',
+    {
+      title: 'Search Activities',
+      description: 'Search published, non-expired MyPlaydex Activities by location, schedule, category, cost, demographics, and keyword.',
+      inputSchema: SEARCH_ACTIVITIES_INPUT_SCHEMA,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false
+      }
+    },
+    async (args) => {
+      try {
+        const activities = await cache.get('activities');
+        const result = searchActivities(activities, args, { referenceDate });
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(result)
+            }
+          ]
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text: error instanceof Error ? error.message : String(error)
+            }
+          ]
+        };
+      }
+    }
+  );
+
+  return server;
+}
+
+function writeJson(res, statusCode, payload) {
+  res.writeHead(statusCode, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(payload));
+}
+
+/**
+ * Creates a stateless Streamable HTTP server exposing `POST /mcp` and `GET /health`.
+ *
+ * @param {object} [options={}]
+ * @param {(name: string) => Promise<Array<object>>} [options.loadCollection]
+ * @param {number} [options.ttlMs]
+ * @param {() => number} [options.now]
+ * @param {Date|string} [options.referenceDate]
+ */
+export function createMcpHttpServer(options = {}) {
+  const loadCollection = options.loadCollection || createFirestoreCollectionLoader();
+  const cache = createCollectionCache({
+    loadCollection,
+    ttlMs: options.ttlMs ?? DEFAULT_TTL_MS,
+    now: options.now
+  });
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+
+    if (url.pathname === '/health' && req.method === 'GET') {
+      writeJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (url.pathname !== '/mcp') {
+      writeJson(res, 404, { error: 'Not found' });
+      return;
+    }
+
+    if (req.method !== 'POST') {
+      writeJson(res, 405, {
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Method not allowed.' },
+        id: null
+      });
+      return;
+    }
+
+    const mcpServer = createMcpServer({
+      cache,
+      referenceDate: options.referenceDate
+    });
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: undefined
+    });
+
+    res.on('close', () => {
+      transport.close().catch(() => {});
+      mcpServer.close().catch(() => {});
+    });
+
+    try {
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res);
+    } catch (error) {
+      if (!res.headersSent) {
+        writeJson(res, 500, {
+          jsonrpc: '2.0',
+          error: {
+            code: -32603,
+            message: error instanceof Error ? error.message : 'Internal server error'
+          },
+          id: null
+        });
+      }
+    }
+  });
+
+  return { server, cache };
+}
