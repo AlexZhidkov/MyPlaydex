@@ -23,6 +23,7 @@
     "sync:venues": "node src/venue-website-sync.js",
     "admin:claim": "node src/admin-claim-cli.js",
     "mcp:start": "node src/mcp/index.js",
+    "deploy:mcp": "gcloud run deploy myplaydex-mcp --source . --project myplaydex --region australia-southeast1 --platform managed --allow-unauthenticated --port 8080",
     "deploy:hosting": "npx -y firebase-tools@latest deploy --only hosting",
     "deploy:rules": "npx -y firebase-tools@latest deploy --only firestore:rules",
     "serve:hosting": "npx -y firebase-tools@latest emulators:start --only hosting"

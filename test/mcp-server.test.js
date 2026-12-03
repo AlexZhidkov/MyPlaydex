@@ -1,6 +1,7 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createMcpHttpServer } from '../src/mcp/server.js';
+import { EventEmitter } from 'node:events';
+import { createMcpHttpServer, installShutdownHandlers } from '../src/mcp/server.js';
 
 const REFERENCE_DATE = new Date('2026-12-03T04:00:00Z'); // 2026-12-03 12:00 AWST (Thursday)
 
@@ -567,5 +568,38 @@ describe('Stateless Streamable HTTP MCP Server', () => {
     });
     assert.equal(emptyIdRes.status, 200);
     assert.ok(emptyIdRes.json.error || emptyIdRes.json.result?.isError);
+  });
+
+  it('gracefully shuts down on SIGTERM/SIGINT once and closes the HTTP server', async () => {
+    const { server } = createMcpHttpServer({
+      loadCollection: async () => []
+    });
+    activeServer = server;
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    const healthRes = await fetch(`http://127.0.0.1:${port}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthBody = await healthRes.json();
+    assert.equal(healthBody.ok, true);
+
+    const fakeProcess = new EventEmitter();
+    const exitCodes = [];
+    fakeProcess.exit = (code) => exitCodes.push(code);
+
+    const shutdown = installShutdownHandlers(server, {
+      processRef: fakeProcess,
+      timeoutMs: 1000
+    });
+
+    // Emit duplicate signals; shutdown should run only once
+    fakeProcess.emit('SIGTERM');
+    fakeProcess.emit('SIGINT');
+    await shutdown.closed;
+
+    assert.deepEqual(exitCodes, [0]);
+    assert.equal(server.listening, false);
+    activeServer = null;
   });
 });

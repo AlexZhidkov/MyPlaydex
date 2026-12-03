@@ -231,3 +231,62 @@ export function createMcpHttpServer(options = {}) {
 
   return { server, cache };
 }
+
+/**
+ * Installs idempotent SIGTERM/SIGINT graceful shutdown handlers for an HTTP server.
+ *
+ * @param {import('node:http').Server} server
+ * @param {object} [options={}]
+ * @param {NodeJS.EventEmitter & { exit: (code?: number) => void }} [options.processRef]
+ * @param {number} [options.timeoutMs=5000]
+ * @returns {{ closed: Promise<void>, shutdown: () => Promise<void> }}
+ */
+export function installShutdownHandlers(server, options = {}) {
+  const processRef = options.processRef || process;
+  const timeoutMs = options.timeoutMs ?? 5000;
+  let shutdownPromise = null;
+  let resolveClosed;
+  const closed = new Promise((resolve) => {
+    resolveClosed = resolve;
+  });
+
+  function shutdown() {
+    if (shutdownPromise) return shutdownPromise;
+
+    shutdownPromise = new Promise((resolve) => {
+      let settled = false;
+      const finish = (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        processRef.off?.('SIGTERM', onSignal);
+        processRef.off?.('SIGINT', onSignal);
+        processRef.exit(code);
+        resolve();
+        resolveClosed();
+      };
+
+      const timer = setTimeout(() => {
+        server.closeAllConnections?.();
+        finish(0);
+      }, timeoutMs);
+      timer.unref?.();
+
+      server.close((error) => {
+        finish(error ? 1 : 0);
+      });
+      server.closeIdleConnections?.();
+    });
+
+    return shutdownPromise;
+  }
+
+  const onSignal = () => {
+    shutdown();
+  };
+
+  processRef.on('SIGTERM', onSignal);
+  processRef.on('SIGINT', onSignal);
+
+  return { closed, shutdown };
+}

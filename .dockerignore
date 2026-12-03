@@ -1,0 +1,14 @@
+node_modules
+.git
+.github
+.firebase
+.scratch
+.env
+.env.*
+.DS_Store
+*.log
+firebase-adminsdk-*.json
+*service-account*.json
+*credentials*.json
+docs
+test
