@@ -8,6 +8,7 @@ import {
   CANONICAL_GENDERS
 } from '../../public/shared/listing-domain.js';
 import { createCollectionCache, DEFAULT_TTL_MS } from './cache.js';
+import { buildDailyDigestHtml } from './daily-digest.js';
 import { createFirestoreCollectionLoader } from './firestore-loader.js';
 import {
   getCollectionForListingType,
@@ -155,9 +156,35 @@ export function createMcpServer({ cache, referenceDate }) {
   return server;
 }
 
-function writeJson(res, statusCode, payload) {
-  res.writeHead(statusCode, { 'content-type': 'application/json' });
+function writeJson(res, statusCode, payload, extraHeaders = {}) {
+  res.writeHead(statusCode, { 'content-type': 'application/json', ...extraHeaders });
   res.end(JSON.stringify(payload));
+}
+
+async function handleDailyDigestRequest(req, res, { cache, options }) {
+  if (req.method !== 'GET') {
+    writeJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' });
+    return;
+  }
+
+  try {
+    const activities = await cache.get('activities');
+    const effectiveNow = options.referenceDate
+      ? new Date(options.referenceDate)
+      : (typeof options.now === 'function' ? new Date(options.now()) : new Date());
+    const html = buildDailyDigestHtml(activities, { now: effectiveNow });
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'public, max-age=300'
+    });
+    res.end(html);
+  } catch (error) {
+    if (!res.headersSent) {
+      writeJson(res, 500, {
+        error: error instanceof Error ? error.message : 'Internal server error'
+      });
+    }
+  }
 }
 
 /**
@@ -182,6 +209,11 @@ export function createMcpHttpServer(options = {}) {
 
     if (url.pathname === '/health' && req.method === 'GET') {
       writeJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (url.pathname === '/daily-digest') {
+      await handleDailyDigestRequest(req, res, { cache, options });
       return;
     }
 

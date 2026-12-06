@@ -18,6 +18,13 @@
         }
       },
       {
+        "source": "/daily-digest",
+        "run": {
+          "serviceId": "myplaydex-mcp",
+          "region": "australia-southeast1"
+        }
+      },
+      {
         "source": "/login",
         "destination": "/login.html"
       },

@@ -6,23 +6,25 @@ import path from 'node:path';
 const REPO_ROOT = path.resolve('.');
 
 describe('MCP Cloud Run & Firebase Hosting deployment configuration', () => {
-  it('firebase.json rewrites /mcp to Cloud Run myplaydex-mcp before the ** SPA fallback', () => {
-    const firebaseJson = JSON.parse(
-      fs.readFileSync(path.join(REPO_ROOT, 'firebase.json'), 'utf8')
-    );
-    const rewrites = firebaseJson.hosting?.rewrites || [];
-    const mcpIndex = rewrites.findIndex((r) => r.source === '/mcp');
-    const wildcardIndex = rewrites.findIndex(
-      (r) => r.source === '**' && r.destination === '/index.html'
-    );
+  for (const route of ['/mcp', '/daily-digest']) {
+    it(`firebase.json rewrites ${route} to Cloud Run myplaydex-mcp before the ** SPA fallback`, () => {
+      const firebaseJson = JSON.parse(
+        fs.readFileSync(path.join(REPO_ROOT, 'firebase.json'), 'utf8')
+      );
+      const rewrites = firebaseJson.hosting?.rewrites || [];
+      const routeIndex = rewrites.findIndex((r) => r.source === route);
+      const wildcardIndex = rewrites.findIndex(
+        (r) => r.source === '**' && r.destination === '/index.html'
+      );
 
-    assert.ok(mcpIndex >= 0, 'firebase.json must define a /mcp rewrite');
-    assert.ok(wildcardIndex > mcpIndex, '/mcp rewrite must precede ** SPA fallback');
-    assert.deepEqual(rewrites[mcpIndex].run, {
-      serviceId: 'myplaydex-mcp',
-      region: 'australia-southeast1'
+      assert.ok(routeIndex >= 0, `firebase.json must define a ${route} rewrite`);
+      assert.ok(wildcardIndex > routeIndex, `${route} rewrite must precede ** SPA fallback`);
+      assert.deepEqual(rewrites[routeIndex].run, {
+        serviceId: 'myplaydex-mcp',
+        region: 'australia-southeast1'
+      });
     });
-  });
+  }
 
   it('Dockerfile builds a lean production image with npm ci --omit=dev and starts src/mcp/index.js', () => {
     const dockerfilePath = path.join(REPO_ROOT, 'Dockerfile');
