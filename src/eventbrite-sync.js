@@ -16,7 +16,7 @@ import {
   deduplicateEventbriteListings
 } from './crawlers/eventbrite-crawler.js';
 import { resolveCliLogger } from './crawler-reporter.js';
-import { runCrawlerHarness } from './crawler-runner.js';
+import { runDripSyncPersistence } from './crawler-runner.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { loadDotEnv } from './places-sync.js';
@@ -162,6 +162,7 @@ export async function runEventbriteSync({
   const stats = {
     cacheHits: 0,
     liveFetches: 0,
+    successfulFetches: 0,
     rateLimitedResponses: 0,
     failedFetches: 0,
     circuitBreakerTripped: false,
@@ -232,6 +233,7 @@ export async function runEventbriteSync({
       }
 
       const html = await response.text();
+      stats.successfulFetches += 1;
       if (cacheStore) {
         await cacheStore.write(candidate.pageUrl, {
           url: candidate.pageUrl,
@@ -255,35 +257,17 @@ export async function runEventbriteSync({
   }
 
   const deduplicatedListings = deduplicateEventbriteListings(collected);
-  const harnessSummary = await runCrawlerHarness({
-    crawlers: [{
-      name: 'eventbrite',
-      minExpectedListings: 0,
-      async fetchListings() {
-        return deduplicatedListings;
-      }
-    }],
+  return runDripSyncPersistence({
+    crawlerName: 'eventbrite',
+    logPrefix: '[Eventbrite Sync]',
+    listings: deduplicatedListings,
     adapter,
-    options: {
-      crawler: 'eventbrite',
-      minExpectedListings: 0,
-      skipUrlVerification: options.skipUrlVerification ?? true,
-      logger
-    }
+    stats,
+    refresh,
+    dryRun,
+    skipUrlVerification: options.skipUrlVerification ?? true,
+    logger
   });
-
-  logger?.log?.(
-    `[Eventbrite Sync] CacheHits=${stats.cacheHits}, LiveFetches=${stats.liveFetches}, Deduplicated=${deduplicatedListings.length}, Valid=${harnessSummary.totalValid}, Upserted=${harnessSummary.totalUpserted}, RateLimited=${stats.rateLimitedResponses}, CircuitBreaker=${stats.circuitBreakerTripped} (dryRun=${dryRun}${stats.stoppedReason ? `, stoppedReason=${stats.stoppedReason}` : ''})`
-  );
-
-  return {
-    ...stats,
-    deduplicated: deduplicatedListings.length,
-    valid: harnessSummary.totalValid,
-    invalid: harnessSummary.totalInvalid,
-    upserted: harnessSummary.totalUpserted,
-    dryRun
-  };
 }
 
 /**

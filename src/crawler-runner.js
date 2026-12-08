@@ -402,6 +402,74 @@ export function getDefaultCrawlers(options = {}) {
  * @param {object} [options={}]
  * @returns {Promise<object>} Summary report
  */
+/**
+ * Persists deduplicated drip-sync listings via the crawler harness, or skips the
+ * Firestore read/upsert batch when no live fetches succeeded and refresh is off.
+ *
+ * @param {object} params
+ * @returns {Promise<object>}
+ */
+export async function runDripSyncPersistence({
+  crawlerName,
+  logPrefix,
+  listings,
+  adapter,
+  stats,
+  refresh = false,
+  dryRun = false,
+  skipUrlVerification = true,
+  logger = console
+}) {
+  const shouldSkipUpsert = (stats.successfulFetches ?? stats.liveFetches ?? 0) === 0 && !refresh;
+  const reasonSuffix = stats.stoppedReason ? `, stoppedReason=${stats.stoppedReason}` : '';
+
+  if (shouldSkipUpsert) {
+    logger?.log?.(
+      `${logPrefix} CacheHits=${stats.cacheHits}, LiveFetches=${stats.liveFetches}, Deduplicated=${listings.length}, Upserted=0, SkippedUpsert=true (0 successful live fetches and no cache changes; dryRun=${dryRun}${reasonSuffix})`
+    );
+    return {
+      ...stats,
+      deduplicated: listings.length,
+      valid: 0,
+      invalid: 0,
+      upserted: 0,
+      skippedUpsert: true,
+      dryRun
+    };
+  }
+
+  const harnessSummary = await runCrawlerHarness({
+    crawlers: [{
+      name: crawlerName,
+      minExpectedListings: 0,
+      async fetchListings() {
+        return listings;
+      }
+    }],
+    adapter,
+    options: {
+      crawler: crawlerName,
+      minExpectedListings: 0,
+      skipUrlVerification,
+      logger
+    }
+  });
+
+  logger?.log?.(
+    `${logPrefix} CacheHits=${stats.cacheHits}, LiveFetches=${stats.liveFetches}, Deduplicated=${listings.length}, Valid=${harnessSummary.totalValid}, Upserted=${harnessSummary.totalUpserted}, RateLimited=${stats.rateLimitedResponses}, CircuitBreaker=${stats.circuitBreakerTripped} (dryRun=${dryRun}${reasonSuffix})`
+  );
+
+  return {
+    ...stats,
+    deduplicated: listings.length,
+    valid: harnessSummary.totalValid,
+    invalid: harnessSummary.totalInvalid,
+    upserted: harnessSummary.totalUpserted,
+    skippedUpsert: false,
+    dryRun
+  };
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
   if (env === process.env || options.envFilePath) {
     await loadDotEnv(options.envFilePath, env);

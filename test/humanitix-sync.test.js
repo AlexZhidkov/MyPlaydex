@@ -254,3 +254,91 @@ test('Humanitix Sync: paginates /api/search, caches API page, and respects local
   const optedInNames = getDefaultCrawlers({ includeHumanitix: true }).map(c => c.name);
   assert.equal(optedInNames.includes('humanitix'), true);
 });
+
+test('Humanitix Sync: skips Firestore upsert when liveFetches is 0 and refresh is false, but upserts on live fetch or refresh', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hx-sync-skip-'));
+  const cachePath = path.join(tmpDir, 'humanitix-sync-cache.json');
+  const cacheStore = createFileCacheStore(cachePath, { flushEvery: 1 });
+  const now = new Date('2026-11-27T12:00:00+08:00');
+  const feeds = [
+    { slug: 'sportsAndFitness', humanitixCategory: 'sportsAndFitness', category: 'sports', priority: 1 }
+  ];
+  const sampleHtml = buildHumanitixHtml([makeRawEvent({ _id: '101', name: 'Perth Morning Run' })]);
+
+  await cacheStore.write('https://humanitix.com/au/search/au--wa--perth?categories=sportsAndFitness', {
+    fetchedAt: new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString(),
+    body: sampleHtml
+  });
+
+  try {
+    // 1. Cache-only run: 0 live fetches -> skip Firestore upsert
+    let batchUpsertCalls = 0;
+    const baseAdapter = createMemoryAdapter();
+    const trackedAdapter = {
+      ...baseAdapter,
+      async batchUpsertActivities(items) {
+        batchUpsertCalls += 1;
+        return baseAdapter.batchUpsertActivities(items);
+      }
+    };
+    const logs = [];
+    const cacheOnlySummary = await runHumanitixSync({
+      adapter: trackedAdapter,
+      cacheStore,
+      sleepFn: async () => {},
+      options: { feeds, maxPages: 1, maxFetches: 8, delayMs: 0, now },
+      fetchFn: async () => {
+        throw new Error('fetchFn should not be called on fresh cache');
+      },
+      logger: { log: (msg) => logs.push(msg), warn() {}, error() {} }
+    });
+
+    assert.equal(cacheOnlySummary.cacheHits, 1);
+    assert.equal(cacheOnlySummary.liveFetches, 0);
+    assert.equal(cacheOnlySummary.upserted, 0);
+    assert.equal(cacheOnlySummary.skippedUpsert, true);
+    assert.equal(batchUpsertCalls, 0, 'Must not call batchUpsertActivities when 0 live fetches occurred');
+    assert.ok(logs.some(msg => /skip/i.test(msg) && /upsert/i.test(msg)), 'Should log clearly that Firestore upsert was skipped');
+
+    // 2. Non-forced (refresh: false) live-fetch run on expired cache -> upserts to Firestore
+    const futureNow = new Date(now.getTime() + 30 * 60 * 60 * 1000);
+    const liveFetchSummary = await runHumanitixSync({
+      adapter: trackedAdapter,
+      cacheStore,
+      sleepFn: async () => {},
+      options: { feeds, maxPages: 1, maxFetches: 8, delayMs: 0, refresh: false, now: futureNow },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => sampleHtml
+      }),
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(liveFetchSummary.liveFetches, 1);
+    assert.equal(liveFetchSummary.upserted, 1);
+    assert.equal(liveFetchSummary.skippedUpsert, false);
+    assert.equal(batchUpsertCalls, 1, 'Should call batchUpsertActivities on non-forced live fetch');
+
+    // 3. Forced refresh run: live fetch occurs -> upserts to Firestore as before
+    const refreshSummary = await runHumanitixSync({
+      adapter: trackedAdapter,
+      cacheStore,
+      sleepFn: async () => {},
+      options: { feeds, maxPages: 1, maxFetches: 8, delayMs: 0, refresh: true, now: futureNow },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => sampleHtml
+      }),
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(refreshSummary.liveFetches, 1);
+    assert.equal(refreshSummary.upserted, 1);
+    assert.equal(refreshSummary.skippedUpsert, false);
+    assert.equal(batchUpsertCalls, 2, 'Should call batchUpsertActivities when refresh is enabled');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
