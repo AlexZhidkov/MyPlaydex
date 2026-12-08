@@ -1467,7 +1467,8 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     ...(rawFetchFn !== undefined ? { fetchFn: rawFetchFn } : {}),
     options: {
       ...parsedArgs,
-      dryRun: effectiveDryRun
+      dryRun: effectiveDryRun,
+      ...(options.now !== undefined ? { now: options.now } : {})
     },
     logger
   });

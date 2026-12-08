@@ -590,11 +590,28 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         firecrawlClient,
         dnsLookup: okDnsLookup,
         cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-unset.json')),
+        now,
         logger: { log() {}, warn() {}, error() {} }
       }
     );
     assert.equal(unsetSummary.llmFallbackCalls, 0);
     assert.equal(unsetSummary.upsertedCount, 1);
+
+    // Verify main() genuinely enforces injected now (drops 2026-12-05 Activity when now is 2026-12-10)
+    const pastSummary = await main(
+      ['--apply', '--max-domains', '1', '--no-pdf-seeds'],
+      { FIRECRAWL_LOCAL_URL: 'http://127.0.0.1:3002' },
+      {
+        adapter: createMemoryAdapter({ organizers, venues }),
+        firecrawlClient,
+        dnsLookup: okDnsLookup,
+        cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-unset-past.json')),
+        now: new Date('2026-12-10T10:00:00+08:00'),
+        logger: { log() {}, warn() {}, error() {} }
+      }
+    );
+    assert.equal(pastSummary.llmFallbackCalls, 0);
+    assert.equal(pastSummary.upsertedCount, 0);
   });
 
   it('Seam 7: skips known dead domains, rejects credentialed URLs, and backs off failing domains without stalling the queue', async () => {
@@ -1247,6 +1264,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         dnsLookup,
         rawFetchFn: async () => ({ ok: false, status: 504, headers: new Headers() }),
         cacheStore: createFileCacheStore(path.join(tmpDir, 'cache-unset.json')),
+        now,
         logger: {
           log: msg => unsetLogs.push(msg),
           warn: msg => unsetWarnings.push(msg),
@@ -1639,7 +1657,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'healthy-cache.json')),
       dnsLookup: okDnsLookup,
-      options: { dryRun: false, maxDomains: 1 },
+      options: { dryRun: false, maxDomains: 1, now: new Date('2026-11-28T10:00:00+08:00') },
       logger: { log() {}, warn() {}, error() {} }
     });
 

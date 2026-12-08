@@ -23,6 +23,8 @@ import { deriveFacebookEventsTabUrl } from '../src/url-utils.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 describe('Facebook Public Events Sync CLI (Issue #20)', () => {
+  const TEST_NOW = new Date('2026-12-01T10:00:00+08:00');
+
   it('Seam 1: parseCliArgs parses --url, --input, --organizer, --dry-run, --refresh, --limit, --use-adc, and --project', () => {
     const parsed = parseCliArgs([
       '--url=https://m.facebook.com/events/123456789?fbclid=abc',
@@ -400,7 +402,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       const inputRes = await main(
         [`--input=${icsPath}`, '--dry-run'],
         dryRunEnv,
-        { envFilePath: envPath, logger: { log: () => {} } }
+        { envFilePath: envPath, now: TEST_NOW, logger: { log: () => {} } }
       );
       assert.equal(inputRes.dryRun, true);
       assert.equal(inputRes.upserted, 0);
@@ -437,7 +439,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       await main(
         ['--url=https://m.facebook.com/events/222333444?fbclid=dropme', '--dry-run'],
         { FACEBOOK_COOKIE: 'c_user=999; xs=abc' },
-        { fetchFn: mockFetch, cacheStore, logger: { log: () => {} } }
+        { fetchFn: mockFetch, cacheStore, now: TEST_NOW, logger: { log: () => {} } }
       );
       assert.equal(fetchCalls.length, 1);
       assert.equal(fetchCalls[0].url, 'https://www.facebook.com/events/222333444');
@@ -447,7 +449,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       await main(
         ['--url=https://www.facebook.com/events/222333444', '--dry-run'],
         { FACEBOOK_COOKIE: 'c_user=999; xs=abc' },
-        { fetchFn: mockFetch, cacheStore, logger: { log: () => {} } }
+        { fetchFn: mockFetch, cacheStore, now: TEST_NOW, logger: { log: () => {} } }
       );
       assert.equal(fetchCalls.length, 1);
 
@@ -455,7 +457,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       await main(
         ['--url=https://www.facebook.com/events/222333444', '--dry-run', '--refresh'],
         { FACEBOOK_COOKIE: 'c_user=999; xs=abc' },
-        { fetchFn: mockFetch, cacheStore, logger: { log: () => {} } }
+        { fetchFn: mockFetch, cacheStore, now: TEST_NOW, logger: { log: () => {} } }
       );
       assert.equal(fetchCalls.length, 2);
     } finally {
@@ -513,7 +515,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
         };
       },
       cacheStore: { read: async () => null, write: async () => {} },
-      options: { limit: 1 },
+      options: { limit: 1, now: TEST_NOW },
       logger: { log: () => {} }
     });
 
@@ -585,7 +587,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: makeFetch(),
       cacheStore: { read: async () => null, write: async () => {} },
-      options: {},
+      options: { now: TEST_NOW },
       logger: { log: () => {} }
     });
     assert.deepEqual(fetchedUrls, [
@@ -601,7 +603,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: makeFetch(),
       cacheStore: { read: async () => null, write: async () => {} },
-      options: { organizer: 'org_beta' },
+      options: { organizer: 'org_beta', now: TEST_NOW },
       logger: { log: () => {} }
     });
     assert.deepEqual(fetchedUrls, [
@@ -679,7 +681,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: mockFetch,
       cacheStore,
-      options: {},
+      options: { now: TEST_NOW },
       logger: { log: () => {} }
     });
 
@@ -699,7 +701,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: mockFetch,
       cacheStore,
-      options: {},
+      options: { now: TEST_NOW },
       logger: { log: () => {} }
     });
     assert.equal(fetchCalls.length, 0);
@@ -765,7 +767,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: async () => ({ ok: true, status: 200, text: async () => html }),
       cacheStore: { read: async () => null, write: async () => {} },
-      options: { organizer: 'org_perth_vb' },
+      options: { organizer: 'org_perth_vb', now: TEST_NOW },
       logger: { log: () => {} }
     });
 
@@ -865,7 +867,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: async () => ({ ok: true, status: 200, text: async () => html }),
       cacheStore: { read: async () => null, write: async () => {} },
-      options: { url: 'https://www.facebook.com/perthredbacks' },
+      options: { url: 'https://www.facebook.com/perthredbacks', now: TEST_NOW },
       logger: { log: () => {} }
     });
 
@@ -960,7 +962,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: mockFetch,
       cacheStore: { read: async () => null, write: async () => {} },
-      options: {},
+      options: { now: TEST_NOW },
       logger: {
         log: (...args) => logs.push(args.join(' ')),
         warn: (...args) => warnings.push(args.join(' '))
@@ -1275,7 +1277,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
         read: async () => null,
         write: async () => { throw new RangeError('Invalid string length'); }
       },
-      options: { url: 'https://www.facebook.com/events/666777888/', dryRun: true },
+      options: { url: 'https://www.facebook.com/events/666777888/', dryRun: true, now: TEST_NOW },
       logger: { log: () => {}, warn: (...args) => warnings.push(args.join(' ')) }
     });
 
@@ -1467,7 +1469,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: mockFetch,
       cacheStore,
-      options: {},
+      options: { now: TEST_NOW },
       logger: { log: () => {}, warn: () => {} }
     });
 
@@ -1504,7 +1506,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       },
       fetchFn: mockFetch,
       cacheStore,
-      options: { dryRun: true },
+      options: { dryRun: true, now: TEST_NOW },
       logger: { log: () => {}, warn: () => {} }
     });
     assert.deepEqual(fetchCalls, []);
@@ -1516,7 +1518,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       adapter: mockAdapter,
       fetchFn: mockFetch,
       cacheStore,
-      options: { url: 'https://m.facebook.com/pageok?fbclid=xyz', refresh: true, dryRun: true },
+      options: { url: 'https://m.facebook.com/pageok?fbclid=xyz', refresh: true, dryRun: true, now: TEST_NOW },
       logger: { log: () => {}, warn: () => {} }
     });
     assert.deepEqual(fetchCalls, ['https://www.facebook.com/pageok/events']);
