@@ -232,7 +232,10 @@ export function resolveUrl(baseUrl, href, currentUrl = null) {
  */
 export function normalizeTimeRangeText(text = '') {
   if (!text || typeof text !== 'string') return '';
-  return text.replace(
+  const withNoon = text
+    .replace(/\b12(?:[:.]00)?\s*(?:noon|midday)\b/gi, '12:00pm')
+    .replace(/\b(?:noon|midday)\b/gi, '12:00pm');
+  return withNoon.replace(
     /\b(\d{1,2})(?:([:.])(\d{2}))?\s*([-–—]|to)\s*(\d{1,2})(?:[:.](\d{2}))?\s*(am|pm)\b/gi,
     (full, sHourRaw, sep, sMinRaw, dash, eHourRaw, eMinRaw, endMeridiemRaw) => {
       const sHour = Number.parseInt(sHourRaw, 10);

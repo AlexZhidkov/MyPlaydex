@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createStirlingCrawler, STIRLING_LGA_CENTROID } from '../src/crawlers/stirling-crawler.js';
+import { createStirlingCrawler, STIRLING_ENDPOINT, STIRLING_LGA_CENTROID } from '../src/crawlers/stirling-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
@@ -194,3 +194,152 @@ test('Seam 3: Stirling Crawler throws descriptive error on HTTP failure', async 
     /Stirling API responded with HTTP 500: Internal Server Error/
   );
 });
+
+test('Seam 3: Stirling Crawler posts to /ksearch/eventresult with lowercase events searchindex', async () => {
+  assert.equal(STIRLING_ENDPOINT, 'https://www.stirling.wa.gov.au/ksearch/eventresult');
+
+  const requests = [];
+  const mockFetch = async (url, init) => {
+    requests.push({ url, init });
+    return {
+      ok: true,
+      async json() {
+        return { Total: 0, Data: [] };
+      }
+    };
+  };
+
+  const crawler = createStirlingCrawler({ fetchFn: mockFetch, pageDelayMs: 0, now: TEST_NOW });
+  await crawler.fetchListings();
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://www.stirling.wa.gov.au/ksearch/eventresult');
+  assert.equal(requests[0].init.method, 'POST');
+  const searchParam = JSON.parse(requests[0].init.headers.SearchParam);
+  const indexParam = searchParam.find(p => p.key === 'searchindexes');
+  assert.deepEqual(indexParam, { key: 'searchindexes', values: ['events'], or: 'true', operator: 'eq' });
+});
+
+test('Seam 3: Stirling Crawler parses modern /ksearch/eventresult payload end-to-end with venue suburb, cost, and schedule', async () => {
+  const now = new Date('2026-12-08T08:00:00+08:00');
+  const mockFetch = async () => ({
+    ok: true,
+    async json() {
+      return {
+        Total: 4,
+        Data: [
+          {
+            ArticleReleaseDate: '2026-12-11T00:00:00',
+            ArticleReleaseDateString: 'Fridays fortnightly 9.30am - 10.00am, commencing 13 November',
+            ArticleReleaseTimeString: '',
+            ArticleTeaser: '/getContentAsset/abc/auslan.webp?language=en',
+            Categories: ['Children', 'Library'],
+            Suburbs: ['Tuart Hill'],
+            EventLocationTitle: 'Stirling Libraries - Osborne',
+            EventCost: 'Free',
+            EventFree: true,
+            ArticleTitle: 'Auslan Storytime - Stirling Libraries - Osborne - Term 4',
+            ArticleSummary: 'Join us for Auslan Storytime.',
+            PageUrl: '/attractions-and-recreation/arts-and-events/events-calendar/auslan-storytime-stirling-libraries-osborne-term-4'
+          },
+          {
+            ArticleReleaseDate: '2026-12-04T00:00:00',
+            ArticleReleaseDateString: 'Friday 27 November – Sunday 27 December, 7.00pm – 10.00pm',
+            ArticleReleaseTimeString: '',
+            Categories: ['Families', 'Christmas'],
+            Suburbs: [],
+            EventLocationTitle: 'Various locations',
+            EventCost: 'Free',
+            EventFree: true,
+            ArticleTitle: 'City of Stirling Christmas Lights 2026',
+            ArticleSummary: 'Explore the Stirling Christmas Lights.',
+            PageUrl: '/attractions-and-recreation/arts-and-events/events-calendar/city-of-stirling-christmas-lights-2026'
+          },
+          {
+            ArticleReleaseDate: '2026-12-12T00:00:00',
+            ArticleReleaseDateString: '12 December 2026',
+            ArticleReleaseTimeString: '11.00AM - 2.00PM',
+            Categories: ['Arts and culture'],
+            Suburbs: ['Scarborough'],
+            EventLocationTitle: 'Stirling Leisure – Scarborough Community Centre',
+            EventCost: '65',
+            EventFree: false,
+            ArticleTitle: 'Repeated Portraits Workshop',
+            ArticleSummary: 'Hands-on portrait painting.',
+            PageUrl: '/attractions-and-recreation/arts-and-events/events-calendar/repeated-portraits-workshop'
+          },
+          {
+            ArticleReleaseDate: '2026-12-03T00:00:00',
+            ArticleReleaseDateString: '3 December 2026',
+            ArticleReleaseTimeString: '10.00AM - 2.00PM',
+            Categories: ['Community'],
+            Suburbs: ['Balga'],
+            EventLocationTitle: 'Balga Community Centre',
+            EventCost: 'Free',
+            EventFree: true,
+            ArticleTitle: 'Balga Community Action Day',
+            ArticleSummary: 'Past community action day.',
+            PageUrl: '/attractions-and-recreation/arts-and-events/events-calendar/balga-community-action-day'
+          }
+        ]
+      };
+    }
+  });
+
+  const crawler = createStirlingCrawler({ fetchFn: mockFetch, pageDelayMs: 0, now });
+  const listings = await crawler.fetchListings();
+
+  assert.equal(listings.length, 3);
+  assert.equal(listings.some(l => l.title === 'Balga Community Action Day'), false);
+
+  const auslan = listings[0];
+  assert.equal(auslan.source_id, 'auslan_storytime_stirling_libraries_osborne_term_4');
+  assert.equal(auslan.venue_name, 'Stirling Libraries - Osborne');
+  assert.equal(auslan.suburb, 'Tuart Hill');
+  assert.equal(auslan.address, 'Stirling Libraries - Osborne, Tuart Hill');
+  assert.equal(auslan.cost_description, 'Free');
+  assert.equal(auslan.is_free, true);
+  assert.equal(auslan.category, 'family');
+
+  // Verify resolveActivityVenueAndCoordinates resolves Suburbs: ['Tuart Hill'] rather than LGA centroid
+  const tuartHillSuburb = getSuburbByPostcodeOrName('Tuart Hill');
+  const resolved = resolveActivityVenueAndCoordinates(auslan, {
+    venuesCatalog: [],
+    organizersCatalog: [],
+    fallbackCentroid: crawler.fallbackCentroid
+  });
+  assert.equal(resolved.outOfArea, false);
+  assert.deepEqual(resolved.coordinates, { lat: tuartHillSuburb.lat, lng: tuartHillSuburb.lng });
+
+  const sanitizedAuslan = sanitizeActivity({
+    ...auslan,
+    coordinates: resolved.coordinates
+  });
+  assert.equal(sanitizedAuslan.id, 'stirling_auslan_storytime_stirling_libraries_osborne_term_4');
+  assert.equal(sanitizedAuslan.schedule.start_date, '2026-12-11');
+  assert.equal(sanitizedAuslan.schedule.start_time, '09:30');
+  assert.equal(sanitizedAuslan.schedule.end_time, '10:00');
+  assert.equal(sanitizedAuslan.schedule.recurrence, 'none');
+
+  const lights = sanitizeActivity({
+    ...listings[1],
+    coordinates: STIRLING_LGA_CENTROID
+  });
+  assert.equal(lights.schedule.start_date, '2026-11-27');
+  assert.equal(lights.schedule.end_date, '2026-12-27');
+  assert.equal(lights.schedule.start_time, '19:00');
+  assert.equal(lights.schedule.end_time, '22:00');
+
+  const portraits = sanitizeActivity({
+    ...listings[2],
+    coordinates: STIRLING_LGA_CENTROID
+  });
+  assert.equal(portraits.category, 'arts');
+  assert.equal(portraits.cost.display_price, '$65');
+  assert.equal(portraits.cost.is_free, false);
+  assert.equal(portraits.schedule.start_date, '2026-12-12');
+  assert.equal(portraits.schedule.start_time, '11:00');
+  assert.equal(portraits.schedule.end_time, '14:00');
+});
+
+

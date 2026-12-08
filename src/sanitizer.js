@@ -236,7 +236,7 @@ export function determineIsFree(costDescription = '', explicitIsFree = undefined
   return false;
 }
 
-const DAY_NAME_TO_INT = {
+export const DAY_NAME_TO_INT = {
   sunday: 0,
   sundays: 0,
   sun: 0,
@@ -287,29 +287,32 @@ const MONTH_NAME_TO_NUM = {
   december: 12
 };
 
+const AWST_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Australia/Perth',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit'
+});
+
+const AWST_TIME_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Australia/Perth',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23'
+});
+
 /**
  * Formats a Date object or timestamp into AWST (UTC+08:00) date and time strings.
  *
  * @param {Date} date
  * @returns {{ date: string, time: string }}
  */
-function formatAwstDateTime(date) {
+export function formatAwstDateTime(date) {
   // AWST is UTC+8 with no daylight saving time
-  const awstDateStr = new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Australia/Perth',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit'
-  }).format(date);
-
-  const awstTimeStr = new Intl.DateTimeFormat('en-GB', {
-    timeZone: 'Australia/Perth',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false
-  }).format(date);
-
-  return { date: awstDateStr, time: awstTimeStr };
+  return {
+    date: AWST_DATE_FORMATTER.format(date),
+    time: AWST_TIME_FORMATTER.format(date)
+  };
 }
 
 /**
@@ -317,9 +320,12 @@ function formatAwstDateTime(date) {
  * or human-readable date strings (e.g. "08 Nov 2026 - 20 Dec 2026").
  *
  * @param {string} text
+ * @param {object} [options]
+ * @param {number | null} [options.fallbackYear]
+ * @param {number | null} [options.fallbackMonth]
  * @returns {string[]} Array of YYYY-MM-DD strings
  */
-function extractDatesFromText(text) {
+export function extractDatesFromText(text, options = {}) {
   if (!text || typeof text !== 'string') return [];
   const trimmed = text.trim();
   if (!trimmed) return [];
@@ -343,20 +349,56 @@ function extractDatesFromText(text) {
   }
   if (slashDates.length > 0) return slashDates;
 
-  // 3. Human-readable day + month name + year (e.g. "8 November 2026", "08 Nov - 20 Dec 2026")
-  const fallbackYearMatch = trimmed.match(/\b(20\d{2})\b/);
-  const fallbackYear = fallbackYearMatch ? Number(fallbackYearMatch[1]) : null;
-  const namedMatches = [];
-  const namedRegex = /\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(\d{4}))?\b/gi;
-  for (const m of trimmed.matchAll(namedRegex)) {
+  // 3. Human-readable day + month name + year (e.g. "8 November 2026", "08 Nov - 20 Dec 2026", "20 - 27 December 2026")
+  const expandedText = trimmed.replace(
+    /\b(\d{1,2})\s*(?:[-–—]|to)\s*(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(20\d{2}))?\b/gi,
+    (_, d1, d2, month, year) => year ? `${d1} ${month} ${year} - ${d2} ${month} ${year}` : `${d1} ${month} - ${d2} ${month}`
+  );
+  const explicitYearMatch = trimmed.match(/\b(20\d{2})\b/);
+  const fallbackYear = options.fallbackYear ?? (explicitYearMatch ? Number(explicitYearMatch[1]) : null);
+  const fallbackMonth = options.fallbackMonth ?? null;
+
+  const parsed = [];
+  const namedRegex = /\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(20\d{2}))?\b/gi;
+  for (const m of expandedText.matchAll(namedRegex)) {
     const day = Number(m[1]);
     const month = MONTH_NAME_TO_NUM[m[2].toLowerCase()];
-    const year = m[3] ? Number(m[3]) : fallbackYear;
-    if (month && day >= 1 && day <= 31 && year) {
-      namedMatches.push(`${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`);
+    const explicitYear = m[3] ? Number(m[3]) : null;
+    if (month && day >= 1 && day <= 31) {
+      parsed.push({ day, month, explicitYear, year: explicitYear });
     }
   }
-  return namedMatches;
+  if (parsed.length === 0) return [];
+  if (!fallbackYear && parsed.every(d => !d.explicitYear)) return [];
+
+  const first = parsed[0];
+  if (first.explicitYear) {
+    first.year = first.explicitYear;
+  } else if (parsed.length >= 2 && parsed[parsed.length - 1].explicitYear) {
+    const last = parsed[parsed.length - 1];
+    first.year = last.month < first.month ? last.explicitYear - 1 : last.explicitYear;
+  } else if (
+    parsed.length >= 2 &&
+    fallbackMonth &&
+    parsed[parsed.length - 1].month < first.month &&
+    fallbackMonth <= parsed[parsed.length - 1].month
+  ) {
+    first.year = fallbackYear - 1;
+  } else {
+    first.year = fallbackYear;
+  }
+
+  for (let i = 1; i < parsed.length; i++) {
+    if (parsed[i].explicitYear) {
+      parsed[i].year = parsed[i].explicitYear;
+    } else if (parsed[i - 1].year) {
+      parsed[i].year = parsed[i].month < parsed[i - 1].month ? parsed[i - 1].year + 1 : parsed[i - 1].year;
+    }
+  }
+
+  return parsed
+    .filter(d => d.year)
+    .map(d => `${d.year}-${String(d.month).padStart(2, '0')}-${String(d.day).padStart(2, '0')}`);
 }
 
 /**
@@ -365,7 +407,7 @@ function extractDatesFromText(text) {
  * @param {string} text
  * @returns {string[]} Array of HH:mm strings
  */
-function extractTimesFromText(text) {
+export function extractTimesFromText(text) {
   if (!text || typeof text !== 'string') return [];
   const trimmed = text.trim();
   if (!trimmed) return [];

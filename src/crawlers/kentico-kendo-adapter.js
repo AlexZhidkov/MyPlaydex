@@ -4,7 +4,14 @@
  * Kentico Kendo UI JSON search endpoints.
  */
 
-import { determineIsFree, slugify } from '../sanitizer.js';
+import {
+  DAY_NAME_TO_INT,
+  determineIsFree,
+  extractDatesFromText,
+  extractTimesFromText,
+  formatAwstDateTime,
+  slugify
+} from '../sanitizer.js';
 import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
@@ -15,6 +22,7 @@ import {
   paginateCouncilPages,
   resolveCouncilCategoryAndSubcategory
 } from './council-utils.js';
+import { normalizeTimeRangeText } from './html-utils.js';
 
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (compatible; MyPlaydexCrawler/1.0; +https://myplaydex.com/bot)';
 
@@ -61,16 +69,160 @@ function normalizeKenticoTimestamp(rawDate) {
   return trimmed;
 }
 
-function extractKenticoStartDate(item) {
-  const raw = item.EventStartDate || item.StartDate || item.EventDate || item.EventDisplayDate || item.ArticleReleaseDate || null;
-  return normalizeKenticoTimestamp(raw);
+function parseReleaseDateMetadata(rawReleaseDate) {
+  const normalized = normalizeKenticoTimestamp(rawReleaseDate);
+  if (typeof normalized !== 'string' || !normalized) {
+    return { releaseDate: null, releaseYear: null, releaseMonth: null, releaseNonMidnightTime: null };
+  }
+
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) {
+    return { releaseDate: null, releaseYear: null, releaseMonth: null, releaseNonMidnightTime: null };
+  }
+
+  const { date: releaseDate, time: awstTime } = formatAwstDateTime(parsed);
+  const [yearStr, monthStr] = releaseDate.split('-');
+
+  return {
+    releaseDate,
+    releaseYear: Number(yearStr),
+    releaseMonth: Number(monthStr),
+    releaseNonMidnightTime: awstTime !== '00:00' ? awstTime : null
+  };
+}
+
+function extractFirstNonEmptyTimes(timeStr, dateStr) {
+  for (const candidate of [timeStr, dateStr]) {
+    if (!candidate) continue;
+    const times = extractTimesFromText(normalizeTimeRangeText(candidate));
+    if (times.length > 0) {
+      return times;
+    }
+  }
+  return [];
+}
+
+function extractKenticoSchedule(item) {
+  const legacyRawStart = item.EventStartDate || item.StartDate || item.EventDate || item.EventDisplayDate || null;
+  if (legacyRawStart) {
+    const legacyEnd = item.EventEndDate || item.EndDate || null;
+    return {
+      start_time: normalizeKenticoTimestamp(legacyRawStart),
+      ...(legacyEnd ? { end_time: legacyEnd } : {})
+    };
+  }
+
+  const rawReleaseDate = item.ArticleReleaseDate || null;
+  const dateStr = firstNonEmptyString(item.ArticleReleaseDateString);
+  const timeStr = firstNonEmptyString(item.ArticleReleaseTimeString);
+  if (!rawReleaseDate && !dateStr && !timeStr) {
+    return { start_time: null };
+  }
+
+  const {
+    releaseDate,
+    releaseYear,
+    releaseMonth,
+    releaseNonMidnightTime
+  } = parseReleaseDateMetadata(rawReleaseDate);
+
+  const extractedTimes = extractFirstNonEmptyTimes(timeStr, dateStr);
+  const startTime = extractedTimes[0] || releaseNonMidnightTime || null;
+  const endTime = extractedTimes[1] || null;
+
+  const isNonWeekly = /\b(?:fortnight(?:ly)?|bi-?weekly|monthly|of\s+(?:every|each)\s+month|every\s+month|each\s+month)\b/i.test(dateStr);
+  const isWeekly = !isNonWeekly && /\b(?:weekly|every\s+(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)|sundays|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays)\b/i.test(dateStr);
+
+  const dayMatch = dateStr.match(/\b(sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\b/i);
+  let dayOfWeek = dayMatch ? DAY_NAME_TO_INT[dayMatch[1].toLowerCase()] : null;
+  if (isWeekly && dayOfWeek === null && releaseDate) {
+    const d = new Date(`${releaseDate}T12:00:00Z`);
+    if (!Number.isNaN(d.getTime())) {
+      dayOfWeek = d.getUTCDay();
+    }
+  }
+
+  const extractedDates = extractDatesFromText(dateStr, {
+    fallbackYear: releaseYear,
+    fallbackMonth: releaseMonth
+  });
+
+  let startDate = null;
+  let endDate = null;
+  const recurrence = isWeekly ? 'weekly' : 'none';
+
+  if (isWeekly) {
+    if (extractedDates.length >= 2) {
+      startDate = extractedDates[0];
+      endDate = extractedDates[extractedDates.length - 1];
+    } else if (extractedDates.length === 1 && /\b(?:until|til|till|ending|ends|through|to)\b/i.test(dateStr)) {
+      startDate = null;
+      endDate = extractedDates[0];
+    } else {
+      startDate = extractedDates[0] || null;
+      endDate = null;
+    }
+  } else if (isNonWeekly) {
+    startDate = releaseDate || extractedDates[0] || null;
+    endDate = null;
+  } else {
+    startDate = extractedDates.length >= 2 ? extractedDates[0] : (releaseDate || extractedDates[0] || null);
+    endDate = extractedDates.length >= 2 ? extractedDates[extractedDates.length - 1] : null;
+  }
+
+  return {
+    ...(startDate ? { start_date: startDate } : {}),
+    ...(endDate ? { end_date: endDate } : (isWeekly ? { end_date: null } : {})),
+    start_time: startTime,
+    ...(endTime ? { end_time: endTime } : {}),
+    recurrence,
+    ...(isWeekly && dayOfWeek !== null ? { day_of_week: dayOfWeek } : {})
+  };
+}
+
+function firstNonEmptyString(value) {
+  if (Array.isArray(value)) {
+    const found = value.find(v => typeof v === 'string' && v.trim().length > 0);
+    return found ? found.trim() : '';
+  }
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function extractCostText(value) {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return firstNonEmptyString(value);
 }
 
 function extractKenticoVenueName(item) {
-  const rawVenues = Array.isArray(item.Venues)
-    ? item.Venues.find(v => typeof v === 'string' && v.trim().length > 0)
-    : item.Venues;
-  return (item.ArticleAddressTitle || item.VenueName || item.Location || rawVenues || '').trim();
+  return (
+    firstNonEmptyString(item.ArticleAddressTitle) ||
+    firstNonEmptyString(item.EventLocationTitle) ||
+    firstNonEmptyString(item.VenueName) ||
+    firstNonEmptyString(item.Location) ||
+    firstNonEmptyString(item.Venues)
+  );
+}
+
+function extractKenticoSuburb(item) {
+  return firstNonEmptyString(item.Suburbs) || firstNonEmptyString(item.Suburb);
+}
+
+function extractKenticoCost(item) {
+  let costStr = extractCostText(item.Cost) || extractCostText(item.EventCost);
+  const explicitIsFree = typeof item.EventFree === 'boolean' ? item.EventFree : undefined;
+
+  if (/^\d+(?:\.\d{1,2})?$/.test(costStr)) {
+    costStr = Number(costStr) === 0 ? 'Free' : `$${costStr}`;
+  } else if (!costStr && explicitIsFree === true) {
+    costStr = 'Free';
+  }
+
+  return {
+    costStr,
+    isFree: determineIsFree(costStr, explicitIsFree)
+  };
 }
 
 function extractKenticoDescription(item) {
@@ -91,9 +243,31 @@ function deriveSlugFromPageUrl(pageUrl) {
   }
 }
 
-function mapKenticoRecord(item, index, config) {
+function extractFilterableFields(record) {
+  const venueName = extractKenticoVenueName(record);
+  const explicitAddress = firstNonEmptyString(record.ArticleAddress) || firstNonEmptyString(record.Address);
+  const schedule = extractKenticoSchedule(record);
+  const rawTags = record.ArticleCategories || record.Categories || record.Category || '';
+  const rawCategory = Array.isArray(rawTags) ? rawTags.join(', ') : String(rawTags || '');
+
+  return {
+    venueName,
+    explicitAddress,
+    schedule,
+    rawTags,
+    filterInput: {
+      ...record,
+      venueName,
+      address: explicitAddress,
+      category: rawCategory,
+      ...schedule
+    }
+  };
+}
+
+function mapKenticoRecord(item, config, extracted) {
+  const { venueName, explicitAddress, schedule, rawTags } = extracted;
   const title = (item.ArticleTitle || item.Title || '').trim() || 'Community Activity';
-  const rawTags = item.ArticleCategories || item.Categories || item.Category || '';
   const { category, subcategory } = resolveCouncilCategoryAndSubcategory(rawTags, title);
 
   const hasCoords =
@@ -106,18 +280,20 @@ function mapKenticoRecord(item, index, config) {
     ? { lat: item.Latitude, lng: item.Longitude }
     : undefined;
 
-  const venueName = extractKenticoVenueName(item);
-  const address = (item.ArticleAddress || item.Address || venueName || '').trim();
+  const suburb = extractKenticoSuburb(item);
+  const address = explicitAddress || (
+    venueName && suburb && !venueName.toLowerCase().includes(suburb.toLowerCase())
+      ? `${venueName}, ${suburb}`
+      : (venueName || suburb)
+  );
   const url = resolveUrl(config.baseUrl, item.PageUrl);
-  const costStr = typeof item.Cost === 'string' ? item.Cost.trim() : '';
-  const rawStart = extractKenticoStartDate(item);
-  const rawEnd = item.EventEndDate || item.EndDate || null;
+  const { costStr, isFree } = extractKenticoCost(item);
   const organizer = resolveOrganizer(item, config.defaultOrganizer);
   const sourceId = deriveDeterministicCouncilSourceId({
     nativeId: item.NodeGUID || item.ArticleID || item.id || deriveSlugFromPageUrl(item.PageUrl),
     url: item.PageUrl ? url : '',
     title,
-    startTime: rawStart
+    startTime: schedule.start_date || schedule.start_time || null
   });
 
   return {
@@ -138,12 +314,12 @@ function mapKenticoRecord(item, index, config) {
     },
     ...(venueName ? { venue_name: venueName } : {}),
     ...(address ? { address } : {}),
+    ...(suburb ? { suburb } : {}),
     ...(coordinates ? { coordinates } : {}),
-    start_time: rawStart,
-    ...(rawEnd ? { end_time: rawEnd } : {}),
+    ...schedule,
     cost_description: costStr,
     display_price: costStr,
-    is_free: determineIsFree(costStr),
+    is_free: isFree,
     demographics: {
       gender: 'all',
       age: 'all'
@@ -233,22 +409,10 @@ export function createKenticoKendoCrawler(config, options = {}) {
           const hasMore = records.length > 0 && (total !== null ? (page * pageSize < total) : (records.length >= pageSize));
 
           const mappedAndFiltered = [];
-          for (let i = 0; i < records.length; i++) {
-            const record = records[i];
-            const rawStart = extractKenticoStartDate(record);
-            const rawEnd = record.EventEndDate || record.EndDate || null;
-            const venueName = extractKenticoVenueName(record);
-            const rawCategory = Array.isArray(record.ArticleCategories || record.Categories)
-              ? (record.ArticleCategories || record.Categories).join(', ')
-              : (record.ArticleCategories || record.Categories || record.Category || '');
-            if (filterCouncilItem({
-              ...record,
-              venueName,
-              category: rawCategory,
-              start_time: rawStart,
-              ...(rawEnd ? { end_time: rawEnd } : {})
-            }, filterOptions)) {
-              mappedAndFiltered.push(mapKenticoRecord(record, skip + i, config));
+          for (const record of records) {
+            const extracted = extractFilterableFields(record);
+            if (filterCouncilItem(extracted.filterInput, filterOptions)) {
+              mappedAndFiltered.push(mapKenticoRecord(record, config, extracted));
             }
           }
 

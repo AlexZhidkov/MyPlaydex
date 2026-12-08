@@ -92,6 +92,8 @@ test('normalizeTimeRangeText infers start meridiem for shorthand time ranges', (
   assert.equal(normalizeTimeRangeText('11:00 - 2:00pm'), '11:00am - 2:00pm');
   assert.equal(normalizeTimeRangeText('12:00 - 2:00pm'), '12:00pm - 2:00pm');
   assert.equal(normalizeTimeRangeText('9 - 12pm'), '9am - 12pm');
+  assert.equal(normalizeTimeRangeText('8.00am - 12.00 noon'), '8.00am - 12:00pm');
+  assert.equal(normalizeTimeRangeText('10 - noon'), '10am - 12:00pm');
   assert.equal(normalizeTimeRangeText('4pm - 8pm'), '4pm - 8pm');
   assert.equal(normalizeTimeRangeText(''), '');
 });

@@ -323,3 +323,461 @@ test('Kentico/Kendo adapter emits empty cost when upstream Cost is absent instea
   assert.equal(paid.display_price, '$25');
   assert.equal(paid.is_free, false);
 });
+
+test('Kentico/Kendo adapter extracts EventLocationTitle and Suburbs while keeping online-only filtering intact', async () => {
+  const now = new Date('2026-11-01T08:00:00+08:00');
+  const crawler = createKenticoKendoCrawler(BASE_CONFIG, {
+    now,
+    pageDelayMs: 0,
+    fetchFn: async () => ({
+      ok: true,
+      async json() {
+        return {
+          Total: 4,
+          Data: [
+            {
+              ArticleTitle: 'Civic Storytime',
+              Categories: ['Children'],
+              EventLocationTitle: 'Civic Library - North',
+              Suburbs: ['Tuart Hill'],
+              EventDisplayDate: '2026-11-20T09:30:00+08:00',
+              PageUrl: '/events/civic-storytime'
+            },
+            {
+              ArticleTitle: 'Coastal Craft Group',
+              Categories: ['Hobbies'],
+              EventLocationTitle: 'Coastal Community Hub',
+              Suburbs: ['Coastal'],
+              EventDisplayDate: '2026-11-21T10:00:00+08:00',
+              PageUrl: '/events/coastal-craft'
+            },
+            {
+              ArticleTitle: 'Community Cycling Rides',
+              Categories: ['Community'],
+              EventLocationTitle: '',
+              Suburbs: ['Yokine'],
+              EventDisplayDate: '2026-11-22T09:00:00+08:00',
+              PageUrl: '/events/rides-yokine'
+            },
+            {
+              ArticleTitle: 'Digital Drop-in Session',
+              Categories: ['Community'],
+              EventLocationTitle: 'Online',
+              Suburbs: ['Yokine'],
+              EventDisplayDate: '2026-11-23T14:00:00+08:00',
+              PageUrl: '/events/digital-drop-in'
+            }
+          ]
+        };
+      }
+    })
+  });
+
+  const listings = await crawler.fetchListings();
+  assert.equal(listings.length, 3);
+
+  const library = listings.find(l => l.source_id === 'civic_storytime');
+  assert.equal(library.venue_name, 'Civic Library - North');
+  assert.equal(library.venue.name, 'Civic Library - North');
+  assert.equal(library.suburb, 'Tuart Hill');
+  assert.equal(library.address, 'Civic Library - North, Tuart Hill');
+  assert.equal(library.venue.address, 'Civic Library - North, Tuart Hill');
+
+  const coastal = listings.find(l => l.source_id === 'coastal_craft');
+  assert.equal(coastal.venue_name, 'Coastal Community Hub');
+  assert.equal(coastal.suburb, 'Coastal');
+  assert.equal(coastal.address, 'Coastal Community Hub');
+
+  const yokine = listings.find(l => l.source_id === 'rides_yokine');
+  assert.equal(yokine.venue_name, undefined);
+  assert.equal(yokine.venue.name, undefined);
+  assert.equal(yokine.suburb, 'Yokine');
+  assert.equal(yokine.address, 'Yokine');
+  assert.equal(yokine.venue.address, 'Yokine');
+});
+
+test('Kentico/Kendo adapter maps EventCost (string & numeric) and EventFree fields while preserving unknown-cost policy', async () => {
+  const now = new Date('2026-11-01T08:00:00+08:00');
+  const crawler = createKenticoKendoCrawler(BASE_CONFIG, {
+    now,
+    pageDelayMs: 0,
+    fetchFn: async () => ({
+      ok: true,
+      async json() {
+        return {
+          Total: 8,
+          Data: [
+            {
+              NodeGUID: 'cost-free-both',
+              ArticleTitle: 'Free Concert',
+              Categories: ['Music'],
+              EventLocationTitle: 'Civic Park',
+              EventCost: 'Free',
+              EventFree: true,
+              EventDisplayDate: '2026-11-20T18:00:00+08:00',
+              PageUrl: '/events/cost-free-both'
+            },
+            {
+              NodeGUID: 'cost-free-flag-only',
+              ArticleTitle: 'Flag Only Free Event',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Park',
+              EventCost: '',
+              EventFree: true,
+              EventDisplayDate: '2026-11-21T18:00:00+08:00',
+              PageUrl: '/events/cost-free-flag-only'
+            },
+            {
+              NodeGUID: 'cost-bare-number',
+              ArticleTitle: 'Portrait Workshop',
+              Categories: ['Arts'],
+              EventLocationTitle: 'Arts Hub',
+              EventCost: '65',
+              EventFree: false,
+              EventDisplayDate: '2026-11-22T11:00:00+08:00',
+              PageUrl: '/events/cost-bare-number'
+            },
+            {
+              NodeGUID: 'cost-zero-number',
+              ArticleTitle: 'Zero Cost Picnic',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Park',
+              EventCost: '0',
+              EventFree: true,
+              EventDisplayDate: '2026-11-23T11:00:00+08:00',
+              PageUrl: '/events/cost-zero-number'
+            },
+            {
+              NodeGUID: 'cost-json-number-paid',
+              ArticleTitle: 'Numeric Paid Workshop',
+              Categories: ['Arts'],
+              EventLocationTitle: 'Arts Hub',
+              EventCost: 65,
+              EventFree: false,
+              EventDisplayDate: '2026-11-23T14:00:00+08:00',
+              PageUrl: '/events/cost-json-number-paid'
+            },
+            {
+              NodeGUID: 'cost-json-number-zero',
+              ArticleTitle: 'Numeric Zero Picnic',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Park',
+              EventCost: 0,
+              EventFree: true,
+              EventDisplayDate: '2026-11-23T16:00:00+08:00',
+              PageUrl: '/events/cost-json-number-zero'
+            },
+            {
+              NodeGUID: 'cost-partial-free-paid',
+              ArticleTitle: 'Outdoor Movie Night',
+              Categories: ['Families'],
+              EventLocationTitle: 'Civic Reserve',
+              EventCost: '$5, Children under 5 free',
+              EventFree: false,
+              EventDisplayDate: '2026-11-24T17:30:00+08:00',
+              PageUrl: '/events/cost-partial-free-paid'
+            },
+            {
+              NodeGUID: 'cost-absent',
+              ArticleTitle: 'Unknown Cost Yoga',
+              Categories: ['Health'],
+              EventLocationTitle: 'Civic Park',
+              EventDisplayDate: '2026-11-25T08:00:00+08:00',
+              PageUrl: '/events/cost-absent'
+            }
+          ]
+        };
+      }
+    })
+  });
+
+  const listings = await crawler.fetchListings();
+  assert.equal(listings.length, 8);
+
+  const byId = Object.fromEntries(listings.map(l => [l.source_id, l]));
+  assert.equal(byId['cost-free-both'].display_price, 'Free');
+  assert.equal(byId['cost-free-both'].is_free, true);
+
+  assert.equal(byId['cost-free-flag-only'].display_price, 'Free');
+  assert.equal(byId['cost-free-flag-only'].is_free, true);
+
+  assert.equal(byId['cost-bare-number'].display_price, '$65');
+  assert.equal(byId['cost-bare-number'].is_free, false);
+
+  assert.equal(byId['cost-zero-number'].display_price, 'Free');
+  assert.equal(byId['cost-zero-number'].is_free, true);
+
+  assert.equal(byId['cost-json-number-paid'].display_price, '$65');
+  assert.equal(byId['cost-json-number-paid'].is_free, false);
+
+  assert.equal(byId['cost-json-number-zero'].display_price, 'Free');
+  assert.equal(byId['cost-json-number-zero'].is_free, true);
+
+  assert.equal(byId['cost-partial-free-paid'].display_price, '$5, Children under 5 free');
+  assert.equal(byId['cost-partial-free-paid'].is_free, false);
+
+  assert.equal(byId['cost-absent'].display_price, '');
+  assert.equal(byId['cost-absent'].cost_description, '');
+  assert.equal(byId['cost-absent'].is_free, false);
+});
+
+test('Kentico/Kendo adapter extracts structured schedules from ArticleReleaseDate, ArticleReleaseDateString, and ArticleReleaseTimeString', async () => {
+  const now = new Date('2026-12-08T08:00:00+08:00');
+  const crawler = createKenticoKendoCrawler(BASE_CONFIG, {
+    now,
+    pageDelayMs: 0,
+    fetchFn: async () => ({
+      ok: true,
+      async json() {
+        return {
+          Total: 15,
+          Data: [
+            // 1. One-off date + ArticleReleaseTimeString (also no NodeGUID/PageUrl -> source_id uses start_date)
+            {
+              ArticleTitle: 'Evening Carols',
+              Categories: ['Music'],
+              EventLocationTitle: 'Civic Amphitheatre',
+              Suburbs: ['Subiaco'],
+              ArticleReleaseDate: '2026-12-13T00:00:00',
+              ArticleReleaseDateString: '13 December 2026',
+              ArticleReleaseTimeString: '6.30PM - 8.30PM'
+            },
+            // 2. Date-only with midnight ArticleReleaseDate and empty ArticleReleaseTimeString (no fake 00:00)
+            {
+              ArticleTitle: 'Civic Reserve Guided Ride',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Reserve',
+              Suburbs: ['Yokine'],
+              ArticleReleaseDate: '2026-12-13T00:00:00',
+              ArticleReleaseDateString: 'See event description for details',
+              ArticleReleaseTimeString: '',
+              PageUrl: '/events/guided-ride-details'
+            },
+            // 3. Non-midnight ArticleReleaseDate preserves time
+            {
+              ArticleTitle: 'Foreshore Social Volleyball',
+              Categories: ['Sports'],
+              EventLocationTitle: 'Foreshore Courts',
+              ArticleReleaseDate: '2026-12-14T09:00:00',
+              ArticleReleaseDateString: '14 December 2026',
+              PageUrl: '/events/foreshore-volleyball'
+            },
+            // 4. Multi-day yearless range with past ArticleReleaseDate -> NOT expired
+            {
+              ArticleTitle: 'Festival Lights 2026',
+              Categories: ['Families'],
+              EventLocationTitle: 'Various locations',
+              ArticleReleaseDate: '2026-12-04T00:00:00',
+              ArticleReleaseDateString: 'Friday 27 November – Sunday 27 December, 7.00pm – 10.00pm',
+              ArticleReleaseTimeString: '',
+              PageUrl: '/events/festival-lights'
+            },
+            // 5. Year-rollover multi-day range (both yearless and explicit end year)
+            {
+              ArticleTitle: 'Summer Holiday Trail',
+              Categories: ['Families'],
+              EventLocationTitle: 'Civic Gardens',
+              ArticleReleaseDate: '2026-12-22T00:00:00',
+              ArticleReleaseDateString: '20 December – 10 January',
+              ArticleReleaseTimeString: '8.00am - 5.00pm',
+              PageUrl: '/events/summer-trail'
+            },
+            {
+              ArticleTitle: 'New Year Holiday Trail',
+              Categories: ['Families'],
+              EventLocationTitle: 'Civic Gardens',
+              ArticleReleaseDate: '2026-12-22T00:00:00',
+              ArticleReleaseDateString: '20 December – 10 January 2027',
+              ArticleReleaseTimeString: '8.00am - 5.00pm',
+              PageUrl: '/events/new-year-trail'
+            },
+            // 6. Same-month range "20 – 27 December 2026"
+            {
+              ArticleTitle: 'Summer Sculpture Walk',
+              Categories: ['Arts'],
+              EventLocationTitle: 'Civic Park',
+              ArticleReleaseDate: '2026-12-04T00:00:00',
+              ArticleReleaseDateString: '20 – 27 December 2026',
+              ArticleReleaseTimeString: '9.00am - 4.00pm',
+              PageUrl: '/events/sculpture-walk'
+            },
+            // 7. Perpetual weekly with past ArticleReleaseDate and "12.00 noon" -> NOT expired
+            {
+              ArticleTitle: 'Saturday Farmers Market',
+              Categories: ['Food & Markets'],
+              EventLocationTitle: 'Civic Primary School',
+              Suburbs: ['Yokine'],
+              ArticleReleaseDate: '2026-12-05T00:00:00',
+              ArticleReleaseDateString: 'Saturdays weekly, 8.00am - 12.00 noon',
+              ArticleReleaseTimeString: '',
+              PageUrl: '/events/farmers-market'
+            },
+            // 8. Finite weekly series with explicit start & end dates
+            {
+              ArticleTitle: 'Well and Wise',
+              Categories: ['Health & Wellbeing'],
+              EventLocationTitle: 'Civic Community Hub',
+              ArticleReleaseDate: '2026-12-02T00:00:00',
+              ArticleReleaseDateString: 'Every Wednesday from 12 August 2026 to 12 December 2026',
+              ArticleReleaseTimeString: '11.00AM - 12.30PM',
+              PageUrl: '/events/well-and-wise'
+            },
+            // 9. End-bounded finite weekly series ("until 16 December 2026")
+            {
+              ArticleTitle: 'Wednesday Social Run',
+              Categories: ['Sports'],
+              EventLocationTitle: 'Civic Reserve',
+              ArticleReleaseDate: '2026-12-02T00:00:00',
+              ArticleReleaseDateString: 'Every Wednesday until 16 December 2026',
+              ArticleReleaseTimeString: '6.00PM - 7.00PM',
+              PageUrl: '/events/wednesday-run'
+            },
+            // 10. Fortnightly non-weekly recurrence -> recurrence: 'none', uses ArticleReleaseDate
+            {
+              ArticleTitle: 'Fortnightly Storytime',
+              Categories: ['Children'],
+              EventLocationTitle: 'Civic Library',
+              Suburbs: ['Tuart Hill'],
+              ArticleReleaseDate: '2026-12-11T00:00:00',
+              ArticleReleaseDateString: 'Fridays fortnightly 9.30am - 10.00am, commencing 13 November',
+              ArticleReleaseTimeString: '',
+              PageUrl: '/events/fortnightly-storytime'
+            },
+            // 11. Monthly non-weekly recurrence -> recurrence: 'none', uses ArticleReleaseDate
+            {
+              ArticleTitle: 'Monthly Co-Working',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Business Hub',
+              Suburbs: ['Balcatta'],
+              ArticleReleaseDate: '2026-12-13T00:00:00',
+              ArticleReleaseDateString: 'Second Wednesday of every month, 9.00am – 3.00pm',
+              ArticleReleaseTimeString: '',
+              PageUrl: '/events/coworking-monthly'
+            },
+            // 12. Modern record with no date/time fields preserves start_time: null
+            {
+              ArticleTitle: 'Undated Social Club',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Hall',
+              PageUrl: '/events/undated-club'
+            },
+            // 13. Genuinely expired one-off -> filtered out
+            {
+              ArticleTitle: 'Past Action Day',
+              Categories: ['Community'],
+              EventLocationTitle: 'Civic Reserve',
+              ArticleReleaseDate: '2026-12-03T00:00:00',
+              ArticleReleaseDateString: '3 December 2026',
+              ArticleReleaseTimeString: '10.00AM - 2.00PM',
+              PageUrl: '/events/past-action-day'
+            }
+          ]
+        };
+      }
+    })
+  });
+
+  const listings = await crawler.fetchListings();
+  assert.equal(listings.length, 13);
+  assert.equal(listings.some(l => l.source_id === 'past_action_day'), false);
+
+  const byId = Object.fromEntries(listings.map(l => [l.source_id, l]));
+  const sanitizeWithCoords = (raw) => sanitizeActivity({
+    ...raw,
+    coordinates: BASE_CONFIG.fallbackCentroid
+  });
+
+  // 1. One-off date + ArticleReleaseTimeString + start_date fallback in source_id
+  assert.ok(byId.evening_carols_2026_12_13, 'source_id without NodeGUID/PageUrl should include start_date');
+  const carols = sanitizeWithCoords(byId.evening_carols_2026_12_13);
+  assert.equal(carols.schedule.start_date, '2026-12-13');
+  assert.equal(carols.schedule.start_time, '18:30');
+  assert.equal(carols.schedule.end_time, '20:30');
+  assert.equal(carols.schedule.recurrence, 'none');
+
+  // 2. Date-only with midnight ArticleReleaseDate -> start_time is null (no fake 00:00)
+  const ride = sanitizeWithCoords(byId.guided_ride_details);
+  assert.equal(ride.schedule.start_date, '2026-12-13');
+  assert.equal(ride.schedule.start_time, null);
+
+  // 3. Non-midnight ArticleReleaseDate preserves time
+  const volley = sanitizeWithCoords(byId.foreshore_volleyball);
+  assert.equal(volley.schedule.start_date, '2026-12-14');
+  assert.equal(volley.schedule.start_time, '09:00');
+
+  // 4. Multi-day yearless range with past ArticleReleaseDate -> kept & parsed
+  const lights = sanitizeWithCoords(byId.festival_lights);
+  assert.equal(lights.schedule.start_date, '2026-11-27');
+  assert.equal(lights.schedule.end_date, '2026-12-27');
+  assert.equal(lights.schedule.start_time, '19:00');
+  assert.equal(lights.schedule.end_time, '22:00');
+  assert.equal(lights.schedule.recurrence, 'none');
+
+  // 5. Year-rollover multi-day ranges
+  const trail = sanitizeWithCoords(byId.summer_trail);
+  assert.equal(trail.schedule.start_date, '2026-12-20');
+  assert.equal(trail.schedule.end_date, '2027-01-10');
+  assert.equal(trail.schedule.start_time, '08:00');
+  assert.equal(trail.schedule.end_time, '17:00');
+
+  const newYearTrail = sanitizeWithCoords(byId.new_year_trail);
+  assert.equal(newYearTrail.schedule.start_date, '2026-12-20');
+  assert.equal(newYearTrail.schedule.end_date, '2027-01-10');
+
+  // 6. Same-month range "20 – 27 December 2026"
+  const sculpture = sanitizeWithCoords(byId.sculpture_walk);
+  assert.equal(sculpture.schedule.start_date, '2026-12-20');
+  assert.equal(sculpture.schedule.end_date, '2026-12-27');
+  assert.equal(sculpture.schedule.start_time, '09:00');
+  assert.equal(sculpture.schedule.end_time, '16:00');
+
+  // 7. Perpetual weekly with past ArticleReleaseDate and "12.00 noon"
+  const market = sanitizeWithCoords(byId.farmers_market);
+  assert.equal(market.schedule.recurrence, 'weekly');
+  assert.equal(market.schedule.day_of_week, 6);
+  assert.equal(market.schedule.start_date, null);
+  assert.equal(market.schedule.end_date, null);
+  assert.equal(market.schedule.start_time, '08:00');
+  assert.equal(market.schedule.end_time, '12:00');
+  assert.equal(market.expire_at, null);
+
+  // 8. Finite weekly series with explicit start & end
+  const wellWise = sanitizeWithCoords(byId.well_and_wise);
+  assert.equal(wellWise.schedule.recurrence, 'weekly');
+  assert.equal(wellWise.schedule.day_of_week, 3);
+  assert.equal(wellWise.schedule.start_date, '2026-08-12');
+  assert.equal(wellWise.schedule.end_date, '2026-12-12');
+  assert.equal(wellWise.schedule.start_time, '11:00');
+  assert.equal(wellWise.schedule.end_time, '12:30');
+
+  // 9. End-bounded finite weekly series ("until 16 December 2026")
+  const wedRun = sanitizeWithCoords(byId.wednesday_run);
+  assert.equal(wedRun.schedule.recurrence, 'weekly');
+  assert.equal(wedRun.schedule.day_of_week, 3);
+  assert.equal(wedRun.schedule.start_date, null);
+  assert.equal(wedRun.schedule.end_date, '2026-12-16');
+  assert.equal(wedRun.schedule.start_time, '18:00');
+  assert.equal(wedRun.schedule.end_time, '19:00');
+
+  // 10. Fortnightly non-weekly recurrence
+  const storytime = sanitizeWithCoords(byId.fortnightly_storytime);
+  assert.equal(storytime.schedule.recurrence, 'none');
+  assert.equal(storytime.schedule.start_date, '2026-12-11');
+  assert.equal(storytime.schedule.end_date, null);
+  assert.equal(storytime.schedule.start_time, '09:30');
+  assert.equal(storytime.schedule.end_time, '10:00');
+
+  // 11. Monthly non-weekly recurrence
+  const cowork = sanitizeWithCoords(byId.coworking_monthly);
+  assert.equal(cowork.schedule.recurrence, 'none');
+  assert.equal(cowork.schedule.start_date, '2026-12-13');
+  assert.equal(cowork.schedule.end_date, null);
+  assert.equal(cowork.schedule.start_time, '09:00');
+  assert.equal(cowork.schedule.end_time, '15:00');
+
+  // 12. Undated modern record preserves start_time: null
+  assert.equal(byId.undated_club.start_time, null);
+});
+
+
+
