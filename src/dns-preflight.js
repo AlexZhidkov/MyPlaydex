@@ -10,8 +10,41 @@ import dns from 'node:dns';
 export const DEFAULT_DNS_CANARY_HOST = 'google.com';
 export const DEFAULT_DNS_TIMEOUT_MS = 5000;
 export const DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD = 3;
+export const DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD = 3;
+export const DEFAULT_TRANSIENT_DNS_COOLDOWN_MS = 48 * 60 * 60 * 1000;
 
 const NOT_FOUND_DNS_CODES = new Set(['ENOTFOUND', 'EAI_NONAME']);
+const TRANSIENT_DNS_KEY_PREFIX = 'dns_transient|';
+
+/**
+ * Extracts a normalized lowercase hostname (without trailing dot) from a URL or bare host,
+ * or returns null if invalid.
+ *
+ * @param {unknown} urlOrHost
+ * @returns {string|null}
+ */
+export function extractDnsHostname(urlOrHost) {
+  if (typeof urlOrHost !== 'string') return null;
+  const trimmed = urlOrHost.trim();
+  if (!trimmed) return null;
+
+  let hostname = '';
+  if (trimmed.includes('://')) {
+    try {
+      hostname = new URL(trimmed).hostname;
+    } catch {
+      return null;
+    }
+  } else {
+    if (/[\s/?#@:]/.test(trimmed)) {
+      return null;
+    }
+    hostname = trimmed;
+  }
+
+  const normalized = hostname.toLowerCase().replace(/\.$/, '');
+  return normalized || null;
+}
 
 /**
  * Performs a DNS lookup for `hostname` with a hard timeout so stalled resolvers
@@ -65,6 +98,131 @@ export function classifyDnsError(err) {
   return 'transient';
 }
 
+function parseTimestampMs(value) {
+  if (typeof value === 'number') return value;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'string') return Date.parse(value);
+  return NaN;
+}
+
+/**
+ * Creates a cache-backed tracker for repeated transient DNS failures (such as `EAI_AGAIN`
+ * or `ETIMEDOUT`) per domain, activating a temporary cooldown after `failureThreshold`
+ * consecutive failures and clearing once DNS resolves again.
+ *
+ * @param {object} [options={}]
+ * @returns {{ cooldownMs: number, isInCooldown: (urlOrHost: string, now?: Date | string | number) => Promise<boolean>, recordFailure: (urlOrHost: string, ctx?: { now?: Date | string | number, code?: string, message?: string }) => Promise<object | null>, clear: (urlOrHost: string) => Promise<boolean> }}
+ */
+export function createTransientDnsCooldown({
+  cacheStore = null,
+  failureThreshold = DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
+  cooldownMs = DEFAULT_TRANSIENT_DNS_COOLDOWN_MS
+} = {}) {
+  const effectiveThreshold = Number.isFinite(failureThreshold) && failureThreshold >= 1
+    ? Math.floor(failureThreshold)
+    : DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD;
+  const effectiveCooldownMs = Number.isFinite(cooldownMs) && cooldownMs >= 0
+    ? cooldownMs
+    : DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
+
+  function keyFor(urlOrHost) {
+    const hostname = extractDnsHostname(urlOrHost);
+    return hostname ? `${TRANSIENT_DNS_KEY_PREFIX}${hostname}` : null;
+  }
+
+  async function isInCooldown(urlOrHost, now = new Date()) {
+    if (!cacheStore) return false;
+    const key = keyFor(urlOrHost);
+    if (!key) return false;
+
+    const entry = await cacheStore.read(key);
+    const consecutiveFailures = Number.isFinite(entry?.consecutiveFailures)
+      ? entry.consecutiveFailures
+      : 0;
+    if (consecutiveFailures < effectiveThreshold) {
+      return false;
+    }
+
+    const lastFailedAtMs = entry?.lastFailedAt ? Date.parse(entry.lastFailedAt) : NaN;
+    const nowMs = parseTimestampMs(now);
+    if (!Number.isFinite(nowMs) || !Number.isFinite(lastFailedAtMs)) {
+      return false;
+    }
+
+    return (nowMs - lastFailedAtMs) < effectiveCooldownMs;
+  }
+
+  async function recordFailure(urlOrHost, {
+    now = new Date(),
+    code = 'EAI_AGAIN',
+    message = ''
+  } = {}) {
+    const hostname = extractDnsHostname(urlOrHost);
+    if (!hostname || !cacheStore) return null;
+
+    const key = `${TRANSIENT_DNS_KEY_PREFIX}${hostname}`;
+    const prev = await cacheStore.read(key);
+    const prevFailures = Number.isFinite(prev?.consecutiveFailures) ? prev.consecutiveFailures : 0;
+    const consecutiveFailures = prevFailures + 1;
+
+    const rawNowMs = parseTimestampMs(now);
+    const effectiveNowMs = Number.isFinite(rawNowMs) ? rawNowMs : Date.now();
+    const nowIso = new Date(effectiveNowMs).toISOString();
+    const firstFailedAt = prevFailures > 0 && typeof prev?.firstFailedAt === 'string'
+      ? prev.firstFailedAt
+      : nowIso;
+    const cooldownActive = consecutiveFailures >= effectiveThreshold && effectiveCooldownMs > 0;
+    const cooldownUntil = cooldownActive
+      ? new Date(effectiveNowMs + effectiveCooldownMs).toISOString()
+      : null;
+
+    const nextEntry = {
+      hostname,
+      consecutiveFailures,
+      firstFailedAt,
+      lastFailedAt: nowIso,
+      cooldownUntil,
+      lastCode: String(code || 'EAI_AGAIN'),
+      lastError: String(message || 'transient_dns_error').slice(0, 240)
+    };
+    await cacheStore.write(key, nextEntry);
+    return {
+      ...nextEntry,
+      cooldownActive
+    };
+  }
+
+  async function clear(urlOrHost) {
+    if (!cacheStore) return false;
+    const key = keyFor(urlOrHost);
+    if (!key) return false;
+
+    const prev = await cacheStore.read(key);
+    if (!prev) return false;
+
+    if (typeof cacheStore.delete === 'function') {
+      await cacheStore.delete(key);
+      return true;
+    }
+    if (typeof cacheStore.write === 'function' && Number.isFinite(prev.consecutiveFailures) && prev.consecutiveFailures > 0) {
+      await cacheStore.write(key, {
+        ...prev,
+        consecutiveFailures: 0,
+        cooldownUntil: null
+      });
+      return true;
+    }
+    return false;
+  }
+
+  return {
+    cooldownMs: effectiveCooldownMs,
+    isInCooldown,
+    recordFailure,
+    clear
+  };
+}
+
 /**
  * Creates a per-run DNS pre-flight guard with hostname memoization and
  * canary-backed outage detection.
@@ -92,10 +250,10 @@ export function createDnsPreflightGuard({
   }
 
   async function checkUrl(url) {
-    let hostname;
-    try {
-      hostname = new URL(url).hostname.toLowerCase();
-    } catch {
+    const hostname = typeof url === 'string' && url.trim().includes('://')
+      ? extractDnsHostname(url)
+      : null;
+    if (!hostname) {
       return { status: 'not_found', code: 'ERR_INVALID_URL', message: `Invalid URL: ${url}`, flushPending: false };
     }
 
@@ -116,19 +274,17 @@ export function createDnsPreflightGuard({
       const message = String(err?.message || err || 'DNS lookup failed');
       consecutiveFailures += 1;
 
-      if (status === 'not_found') {
-        hostResults.set(hostname, { status: 'not_found', code, message });
-      }
-
       if (consecutiveFailures >= consecutiveFailureThreshold) {
         const canary = await checkCanary();
         if (!canary.ok) {
           return { status: 'outage', code: canary.code, message: canary.message };
         }
         consecutiveFailures = 0;
+        hostResults.set(hostname, { status, code, message });
         return { status, code, message, flushPending: true };
       }
 
+      hostResults.set(hostname, { status, code, message });
       return { status, code, message, flushPending: false };
     }
   }

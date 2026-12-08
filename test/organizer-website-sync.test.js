@@ -13,6 +13,8 @@ import {
   DEFAULT_MAX_URLS_PER_DOMAIN,
   DEFAULT_PRODUCTIVE_COOLDOWN_MS,
   DEFAULT_SKIPPED_ORGANIZER_DOMAINS,
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   DEFAULT_ZERO_YIELD_BACKOFF_MS,
   extractOrganizerWebsiteActivities,
   filterCandidateUrls,
@@ -1945,5 +1947,407 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     // mappedclub: /v2/map returned /events, so homepage link-discovery fallback is not triggered
     assert.deepEqual(scrapedOrder.filter(u => u.includes('mappedclub.org.au')), ['https://mappedclub.org.au/events']);
     assert.equal(summary.upsertedCount, 2);
+  });
+
+  it('Seam 22 (Issue #89): activates temporary cooldown after repeated EAI_AGAIN failures, skips during cooldown, and recovers cleanly when DNS resolves again', async () => {
+    assert.equal(DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD, 3);
+    assert.equal(DEFAULT_TRANSIENT_DNS_COOLDOWN_MS, 48 * 60 * 60 * 1000);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-eai-cooldown-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const t0 = new Date('2026-11-28T10:00:00+08:00');
+    const t0Ms = t0.getTime();
+    const hourMs = 60 * 60 * 1000;
+
+    const organizers = [
+      { id: 'org_flaky', name: 'Flaky Organizer', website: 'https://flaky-eai.org.au/' },
+      { id: 'org_steady', name: 'Steady Organizer', website: 'https://steady-org.org.au/' }
+    ];
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+
+    let flakyResolves = false;
+    const dnsLookupCalls = [];
+    const dnsLookup = async (hostname) => {
+      dnsLookupCalls.push(hostname);
+      if (hostname === 'flaky-eai.org.au' && !flakyResolves) {
+        const err = new Error(`getaddrinfo EAI_AGAIN ${hostname}`);
+        err.code = 'EAI_AGAIN';
+        throw err;
+      }
+      return { address: '93.184.216.34', family: 4 };
+    };
+
+    const firecrawlCalls = [];
+    const firecrawlClient = {
+      async health() { return { status: 'ok' }; },
+      async map(url) {
+        firecrawlCalls.push(`map:${url}`);
+        return { url, links: [url], fromCache: false };
+      },
+      async scrape(url) {
+        firecrawlCalls.push(`scrape:${url}`);
+        return {
+          url,
+          html: `<script type="application/ld+json">${JSON.stringify({
+            '@type': 'Event',
+            name: 'Recovered Social Session',
+            startDate: '2026-12-20T08:00:00',
+            location: { '@type': 'Place', name: 'Kings Park', geo: { latitude: -31.9615, longitude: 115.8435 } }
+          })}</script>`,
+          links: []
+        };
+      },
+      async flushCache() {}
+    };
+
+    // Run 1 (t=0h) and Run 2 (t=+4h): below threshold -> skipped without cooldown activation
+    const run1 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t0 },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(run1.dnsTransientFailures, 1);
+    assert.equal(run1.dnsTransientCooldowns, 0);
+    assert.equal(run1.dnsDeadDomains, 0);
+    assert.equal(run1.processedDomains, 1);
+    assert.equal(await cacheStore.read('drip_checkpoint|https://flaky-eai.org.au/'), null);
+
+    // Run 2 (t=+4h): steady-org is on 7d cooldown; flaky-eai fails a 2nd time
+    const t4h = new Date(t0Ms + 4 * hourMs);
+    const eligibleBeforeRun2 = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      cacheStore,
+      now: t4h
+    });
+    assert.deepEqual(eligibleBeforeRun2.map(t => t.organizer.id), ['org_flaky']);
+
+    const run2 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t4h },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(run2.dnsTransientFailures, 1);
+    assert.equal(run2.dnsTransientCooldowns, 0);
+    assert.equal(run2.processedDomains, 0);
+
+    // Run 3 (t=+8h): 3rd consecutive EAI_AGAIN activates 48h cooldown
+    const t8h = new Date(t0Ms + 8 * hourMs);
+    const eligibleBeforeRun3 = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      cacheStore,
+      now: t8h
+    });
+    assert.deepEqual(eligibleBeforeRun3.map(t => t.organizer.id), ['org_flaky']);
+
+    const run3 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t8h },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(run3.dnsTransientFailures, 1);
+    assert.equal(run3.dnsTransientCooldowns, 1);
+    assert.equal(run3.dnsDeadDomains, 0);
+    assert.equal(await cacheStore.read('drip_checkpoint|https://flaky-eai.org.au/'), null);
+
+    // Run 4 (t=+12h, during 48h cooldown): target skipped before DNS lookup or Firecrawl
+    const t12h = new Date(t0Ms + 12 * hourMs);
+    const duringCooldownTargets = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      cacheStore,
+      now: t12h
+    });
+    assert.equal(duringCooldownTargets.length, 0);
+
+    // --force and --refresh still bypass the temporary cooldown
+    const forcedTargets = await selectDripOrganizerTargets({
+      organizersCatalog: [organizers[0]],
+      cacheStore,
+      now: t12h,
+      force: true
+    });
+    assert.deepEqual(forcedTargets.map(t => t.organizer.id), ['org_flaky']);
+    const refreshedTargets = await selectDripOrganizerTargets({
+      organizersCatalog: [organizers[0]],
+      cacheStore,
+      now: t12h,
+      refresh: true
+    });
+    assert.deepEqual(refreshedTargets.map(t => t.organizer.id), ['org_flaky']);
+
+    dnsLookupCalls.length = 0;
+    firecrawlCalls.length = 0;
+    const run4 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t12h },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(run4.eligibleDomains, 0);
+    assert.equal(run4.preflightRejectedDomains, 0);
+    assert.equal(run4.dnsTransientFailures, 0);
+    assert.equal(run4.dnsTransientCooldowns, 0);
+    assert.equal(dnsLookupCalls.length, 0);
+    assert.equal(firecrawlCalls.length, 0);
+
+    // Run 5 (t=+57h, past 48h cooldown): DNS recovers -> syncs Activity and clears transient DNS failure state
+    const t57h = new Date(t8h.getTime() + 49 * hourMs);
+    flakyResolves = true;
+    const recoveryAdapter = createMemoryAdapter({ organizers, venues });
+    const run5 = await runOrganizerWebsiteSync({
+      adapter: recoveryAdapter,
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t57h },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(run5.processedDomains, 1);
+    assert.equal(run5.upsertedCount, 1);
+    assert.equal(run5.dnsTransientFailures, 0);
+    assert.equal(run5.dnsTransientCooldowns, 0);
+
+    const recoveredCheckpoint = await cacheStore.read('drip_checkpoint|https://flaky-eai.org.au/');
+    assert.equal(recoveredCheckpoint.lastYieldCount, 1);
+    assert.equal(recoveredCheckpoint.consecutiveFailures, 0);
+
+    // Post-recovery resilience: after 7d productive cooldown expires, a single EAI_AGAIN must NOT re-trigger cooldown
+    const postRecoveryNow = new Date(t57h.getTime() + 8 * 24 * hourMs);
+    flakyResolves = false;
+    const run6 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: [organizers[0]], venues }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: postRecoveryNow },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(run6.dnsTransientFailures, 1);
+    assert.equal(run6.dnsTransientCooldowns, 0);
+
+    const stillEligible = await selectDripOrganizerTargets({
+      organizersCatalog: [organizers[0]],
+      cacheStore,
+      now: new Date(postRecoveryNow.getTime() + 4 * hourMs)
+    });
+    assert.deepEqual(stillEligible.map(t => t.organizer.id), ['org_flaky']);
+  });
+
+  it('Seam 23 (Issue #89): handles persistent EAI_AGAIN re-cooldown, shared-domain deduplication, dry-run cache isolation, and canary outage discarding', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-eai-edge-'));
+    const hourMs = 60 * 60 * 1000;
+    const t0 = new Date('2026-11-28T10:00:00+08:00');
+    const t0Ms = t0.getTime();
+
+    const makeOkFirecrawl = () => ({
+      async health() { return { status: 'ok' }; },
+      async map(url) { return { url, links: [url], fromCache: false }; },
+      async scrape(url) { return { url, html: '<html><body><p>Timetable</p></body></html>', markdown: '', links: [] }; },
+      async flushCache() {}
+    });
+
+    // 1. Persistent EAI_AGAIN after cooldown expires immediately re-enters 48h cooldown
+    const persistentCache = createFileCacheStore(path.join(tmpDir, 'persistent.json'));
+    const persistentOrg = [{ id: 'org_persist', name: 'Persistent Flaky Organizer', website: 'https://persist-eai.org.au/' }];
+    const persistentDnsCalls = [];
+    const alwaysEaiDns = async (hostname) => {
+      persistentDnsCalls.push(hostname);
+      if (hostname === 'google.com') {
+        return { address: '142.250.70.46', family: 4 };
+      }
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    for (let i = 0; i < 3; i += 1) {
+      await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({ organizers: persistentOrg }),
+        firecrawlClient: makeOkFirecrawl(),
+        cacheStore: persistentCache,
+        dnsLookup: alwaysEaiDns,
+        options: { dryRun: false, maxDomains: 1, now: new Date(t0Ms + i * 4 * hourMs) },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+    }
+
+    // Past 48h from 3rd failure (t0 + 8h + 49h = t0 + 57h), fails again -> immediately re-enters cooldown
+    const t57h = new Date(t0Ms + 57 * hourMs);
+    const reFailSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: persistentOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: persistentCache,
+      dnsLookup: alwaysEaiDns,
+      options: { dryRun: false, maxDomains: 1, now: t57h },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(reFailSummary.dnsTransientFailures, 1);
+    assert.equal(reFailSummary.dnsTransientCooldowns, 1);
+
+    // 4h later, skipped cleanly without invoking DNS lookup
+    persistentDnsCalls.length = 0;
+    const skippedAgain = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: persistentOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: persistentCache,
+      dnsLookup: alwaysEaiDns,
+      options: { dryRun: false, maxDomains: 1, now: new Date(t57h.getTime() + 4 * hourMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(skippedAgain.eligibleDomains, 0);
+    assert.equal(persistentDnsCalls.length, 0);
+
+    // 2. Two targets sharing the same domain only count once per run and both skip once cooldown activates
+    const sharedCache = createFileCacheStore(path.join(tmpDir, 'shared.json'));
+    const sharedSeeds = [
+      { organizerId: 'org_shared_1', organizerName: 'Shared Leisure 1', url: 'https://shared-flaky.wa.gov.au/pool.pdf', venueName: 'Pool' },
+      { organizerId: 'org_shared_2', organizerName: 'Shared Leisure 2', url: 'https://shared-flaky.wa.gov.au/gym.pdf', venueName: 'Gym' }
+    ];
+    for (let runIdx = 0; runIdx < 2; runIdx += 1) {
+      const res = await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter(),
+        firecrawlClient: makeOkFirecrawl(),
+        cacheStore: sharedCache,
+        dnsLookup: alwaysEaiDns,
+        options: { dryRun: false, maxDomains: 5, pdfTimetableSeeds: sharedSeeds, now: new Date(t0Ms + runIdx * 4 * hourMs) },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+      assert.equal(res.dnsTransientFailures, 2);
+      assert.equal(res.dnsTransientCooldowns, 0);
+      const stillQueued = await selectDripOrganizerTargets({
+        pdfTimetableSeeds: sharedSeeds,
+        cacheStore: sharedCache,
+        now: new Date(t0Ms + (runIdx * 4 + 1) * hourMs)
+      });
+      assert.equal(stillQueued.length, 2);
+    }
+
+    const sharedRun3 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter(),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: sharedCache,
+      dnsLookup: alwaysEaiDns,
+      options: { dryRun: false, maxDomains: 5, pdfTimetableSeeds: sharedSeeds, now: new Date(t0Ms + 8 * hourMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(sharedRun3.dnsTransientCooldowns, 1);
+    const sharedAfterCooldown = await selectDripOrganizerTargets({
+      pdfTimetableSeeds: sharedSeeds,
+      cacheStore: sharedCache,
+      now: new Date(t0Ms + 12 * hourMs)
+    });
+    assert.equal(sharedAfterCooldown.length, 0);
+
+    // 3. dryRun: true leaves cache untouched (neither increments failures nor clears existing failure state)
+    const dryCache = createFileCacheStore(path.join(tmpDir, 'dry.json'));
+    const dryOrg = [{ id: 'org_dry', name: 'Dry Organizer', website: 'https://dry-eai.org.au/' }];
+    let dryShouldResolve = false;
+    const dryDnsLookup = async (hostname) => {
+      if (hostname === 'google.com' || dryShouldResolve) {
+        return { address: '93.184.216.34', family: 4 };
+      }
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    // Seed 2 real failures
+    await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: dryOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: dryCache,
+      dnsLookup: dryDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t0 },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: dryOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: dryCache,
+      dnsLookup: dryDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: new Date(t0Ms + 4 * hourMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    const beforeDry = await dryCache.read('dns_transient|dry-eai.org.au');
+    assert.equal(beforeDry.consecutiveFailures, 2);
+
+    // Dry-run failure must not increment to 3 or activate cooldown
+    const dryFailRun = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: dryOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: dryCache,
+      dnsLookup: dryDnsLookup,
+      options: { dryRun: true, maxDomains: 1, now: new Date(t0Ms + 8 * hourMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(dryFailRun.dnsTransientFailures, 1);
+    assert.equal(dryFailRun.dnsTransientCooldowns, 0);
+    assert.equal((await dryCache.read('dns_transient|dry-eai.org.au')).consecutiveFailures, 2);
+
+    // Dry-run recovery must not clear the existing failure state
+    dryShouldResolve = true;
+    await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: dryOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: dryCache,
+      dnsLookup: dryDnsLookup,
+      options: { dryRun: true, maxDomains: 1, now: new Date(t0Ms + 9 * hourMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal((await dryCache.read('dns_transient|dry-eai.org.au')).consecutiveFailures, 2);
+
+    // 4. Mid-run / post-run DNS canary failure discards buffered transient failures so outage never poisons cooldown
+    const outageCache = createFileCacheStore(path.join(tmpDir, 'outage.json'));
+    const outageOrg = [{ id: 'org_outage', name: 'Outage Organizer', website: 'https://outage-eai.org.au/' }];
+    for (let i = 0; i < 2; i += 1) {
+      await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({ organizers: outageOrg }),
+        firecrawlClient: makeOkFirecrawl(),
+        cacheStore: outageCache,
+        dnsLookup: alwaysEaiDns,
+        options: { dryRun: false, maxDomains: 1, now: new Date(t0Ms + i * 4 * hourMs) },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+    }
+    assert.equal((await outageCache.read('dns_transient|outage-eai.org.au')).consecutiveFailures, 2);
+
+    let canaryChecks = 0;
+    const postRunOutageDns = async (hostname) => {
+      if (hostname === 'google.com') {
+        canaryChecks += 1;
+        if (canaryChecks === 1) {
+          return { address: '142.250.70.46', family: 4 };
+        }
+        throw Object.assign(new Error('getaddrinfo EAI_AGAIN google.com'), { code: 'EAI_AGAIN' });
+      }
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    const outageSummary = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: outageOrg }),
+      firecrawlClient: makeOkFirecrawl(),
+      cacheStore: outageCache,
+      dnsLookup: postRunOutageDns,
+      options: { dryRun: false, maxDomains: 1, now: new Date(t0Ms + 8 * hourMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(outageSummary.dnsOutageAborted, true);
+    assert.equal(outageSummary.skippedReason, 'dns_outage');
+    assert.equal(outageSummary.dnsTransientCooldowns, 0);
+    assert.equal((await outageCache.read('dns_transient|outage-eai.org.au')).consecutiveFailures, 2);
+    const stillEligibleAfterOutage = await selectDripOrganizerTargets({
+      organizersCatalog: outageOrg,
+      cacheStore: outageCache,
+      now: new Date(t0Ms + 9 * hourMs)
+    });
+    assert.deepEqual(stillEligibleAfterOutage.map(t => t.organizer.id), ['org_outage']);
   });
 });

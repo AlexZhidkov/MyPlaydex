@@ -32,9 +32,17 @@ import { matchVenueByNameOnly, reconcileListingWithCatalog } from './entity-matc
 import {
   DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
   DEFAULT_DNS_CANARY_HOST,
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   createDnsPreflightGuard,
-  defaultDnsLookup
+  createTransientDnsCooldown,
+  defaultDnsLookup,
+  extractDnsHostname
 } from './dns-preflight.js';
+export {
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD
+};
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
@@ -417,8 +425,96 @@ async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage
   });
 }
 
+function createDnsCheckpointBuffer({
+  cacheStore,
+  transientDnsCooldown,
+  dryRun,
+  now,
+  logger
+}) {
+  const pendingDeadCheckpoints = [];
+  const pendingTransientDnsFailures = [];
+  const recordedTransientHosts = new Set();
+  let dnsDeadDomains = 0;
+  let dnsTransientCooldowns = 0;
+
+  function addDead(target, errorMessage) {
+    pendingDeadCheckpoints.push({ target, errorMessage });
+  }
+
+  function addTransient(target, { code, message }) {
+    const transientHost = extractDnsHostname(target.websiteUrl);
+    if (transientHost && !recordedTransientHosts.has(transientHost)) {
+      recordedTransientHosts.add(transientHost);
+      pendingTransientDnsFailures.push({ target, code, message });
+    }
+  }
+
+  function hasPending() {
+    return pendingDeadCheckpoints.length > 0 || pendingTransientDnsFailures.length > 0;
+  }
+
+  function discard() {
+    pendingDeadCheckpoints.length = 0;
+    pendingTransientDnsFailures.length = 0;
+  }
+
+  async function flush() {
+    if (pendingDeadCheckpoints.length > 0) {
+      if (!dryRun && cacheStore) {
+        for (const item of pendingDeadCheckpoints) {
+          await writeDeadDomainCheckpoint({
+            cacheStore,
+            target: item.target,
+            now,
+            errorMessage: item.errorMessage
+          });
+          await transientDnsCooldown.clear(item.target.websiteUrl);
+        }
+      }
+      dnsDeadDomains += pendingDeadCheckpoints.length;
+      pendingDeadCheckpoints.length = 0;
+    }
+
+    if (pendingTransientDnsFailures.length > 0) {
+      if (!dryRun && cacheStore) {
+        const cooldownMs = transientDnsCooldown.cooldownMs ?? DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
+        const cooldownHours = Math.round((cooldownMs / (60 * 60 * 1000)) * 10) / 10;
+        for (const item of pendingTransientDnsFailures) {
+          const state = await transientDnsCooldown.recordFailure(item.target.websiteUrl, {
+            now,
+            code: item.code,
+            message: item.message
+          });
+          if (state?.cooldownActive) {
+            dnsTransientCooldowns += 1;
+            logger?.warn?.(
+              `[Organizer Website Sync] Activating ${cooldownHours}h transient DNS cooldown for ${state.hostname} after ${state.consecutiveFailures} consecutive ${state.lastCode} failures (until ${state.cooldownUntil}).`
+            );
+          }
+        }
+      }
+      pendingTransientDnsFailures.length = 0;
+    }
+  }
+
+  function getStats() {
+    return { dnsDeadDomains, dnsTransientCooldowns };
+  }
+
+  return {
+    addDead,
+    addTransient,
+    hasPending,
+    discard,
+    flush,
+    getStats
+  };
+}
+
 async function readDripTargetBackoffState({
   cacheStore,
+  transientDnsCooldown = null,
   websiteUrl,
   nowMs,
   force,
@@ -442,6 +538,10 @@ async function readDripTargetBackoffState({
   );
 
   if (!force && !refresh) {
+    if (transientDnsCooldown && await transientDnsCooldown.isInCooldown(websiteUrl, nowMs)) {
+      return { skip: true, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
+    }
+
     if (Number.isFinite(lastCrawledAtMs)) {
       const isProductive = lastYieldCount !== null && lastYieldCount > 0;
       const invalidatedByLlmUpgrade = !isProductive && llmEnabled && !checkpointLlmEnabled;
@@ -469,7 +569,8 @@ async function readDripTargetBackoffState({
  * putting unattempted Tier-1 PDF timetable seeds first, followed by Tier-1 Organizers
  * (0 active Activities, no Eventbrite/Meetup/Facebook Source Reference),
  * then Tier-2 harvested directory domains and existing Tier-2 Organizers,
- * while enforcing 7-day productive / 30-day zero-yield backoff and failure backoff.
+ * while enforcing 7-day productive / 30-day zero-yield backoff, failure backoff,
+ * and repeated transient-DNS cooldowns.
  *
  * @param {object} [params={}]
  * @returns {Promise<Array<object>>}
@@ -480,6 +581,7 @@ export async function selectDripOrganizerTargets({
   harvestedDomains = [],
   pdfTimetableSeeds = [],
   cacheStore = null,
+  transientDnsCooldown = null,
   now = new Date(),
   force = false,
   refresh = false,
@@ -490,9 +592,16 @@ export async function selectDripOrganizerTargets({
   zeroYieldBackoffMs = DEFAULT_ZERO_YIELD_BACKOFF_MS,
   failureBackoffMs = DEFAULT_FAILURE_BACKOFF_MS,
   deadDomainBackoffMs = DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
+  transientDnsFailureThreshold = DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
+  transientDnsCooldownMs = DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   skipDomains = DEFAULT_SKIPPED_ORGANIZER_DOMAINS
 } = {}) {
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  const resolvedTransientDnsCooldown = transientDnsCooldown || createTransientDnsCooldown({
+    cacheStore,
+    failureThreshold: transientDnsFailureThreshold,
+    cooldownMs: transientDnsCooldownMs
+  });
   const activitiesByOrgId = new Map();
   for (const act of activitiesCatalog) {
     const orgId = act?.organizer?.id;
@@ -518,6 +627,7 @@ export async function selectDripOrganizerTargets({
 
     const backoff = await readDripTargetBackoffState({
       cacheStore,
+      transientDnsCooldown: resolvedTransientDnsCooldown,
       websiteUrl,
       nowMs,
       force,
@@ -560,6 +670,7 @@ export async function selectDripOrganizerTargets({
 
       const backoff = await readDripTargetBackoffState({
         cacheStore,
+        transientDnsCooldown: resolvedTransientDnsCooldown,
         websiteUrl: seedUrl,
         nowMs,
         force,
@@ -604,6 +715,7 @@ export async function selectDripOrganizerTargets({
 
       const backoff = await readDripTargetBackoffState({
         cacheStore,
+        transientDnsCooldown: resolvedTransientDnsCooldown,
         websiteUrl,
         nowMs,
         force,
@@ -881,6 +993,7 @@ function buildEmptySyncSummary({
     preflightRejectedDomains: 0,
     dnsDeadDomains: 0,
     dnsTransientFailures: 0,
+    dnsTransientCooldowns: 0,
     dnsOutageAborted: false,
     mappedUrls: 0,
     scrapedUrls: 0,
@@ -925,6 +1038,8 @@ export async function runOrganizerWebsiteSync({
   const maxDomains = options.maxDomains ?? DEFAULT_MAX_DOMAINS;
   const maxUrlsPerDomain = options.maxUrlsPerDomain ?? DEFAULT_MAX_URLS_PER_DOMAIN;
   const maxPreflightRejections = options.maxPreflightRejections ?? (maxDomains * DEFAULT_PREFLIGHT_REJECTION_MULTIPLIER);
+  const transientDnsFailureThreshold = options.transientDnsFailureThreshold ?? DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD;
+  const transientDnsCooldownMs = options.transientDnsCooldownMs ?? DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
   const now = options.now instanceof Date ? options.now : (options.now ? new Date(options.now) : new Date());
   const llmEnabled = Boolean(geminiClient);
 
@@ -1001,24 +1116,32 @@ export async function runOrganizerWebsiteSync({
     ? options.pdfTimetableSeeds
     : (options.includePdfSeeds && !options.organizer ? DEFAULT_PDF_TIMETABLE_SEEDS : []);
 
+  const transientDnsCooldown = createTransientDnsCooldown({
+    cacheStore,
+    failureThreshold: transientDnsFailureThreshold,
+    cooldownMs: transientDnsCooldownMs
+  });
+
   const targets = await selectDripOrganizerTargets({
     organizersCatalog,
     activitiesCatalog,
     harvestedDomains,
     pdfTimetableSeeds,
     cacheStore,
+    transientDnsCooldown,
     now,
     force,
     refresh,
     llmEnabled,
     organizerId: options.organizer,
     maxDomains: maxDomains + maxPreflightRejections,
+    transientDnsFailureThreshold,
+    transientDnsCooldownMs,
     ...(options.skipDomains !== undefined ? { skipDomains: options.skipDomains } : {})
   });
 
   let processedDomains = 0;
   let preflightRejectedDomains = 0;
-  let dnsDeadDomains = 0;
   let dnsTransientFailures = 0;
   let dnsOutageAborted = false;
   let mappedUrls = 0;
@@ -1033,23 +1156,13 @@ export async function runOrganizerWebsiteSync({
   let extractedCount = 0;
   const validActivities = [];
   const cleanUrlSourceKeys = new Map();
-  const pendingDeadCheckpoints = [];
-
-  async function flushPendingDeadCheckpoints() {
-    if (pendingDeadCheckpoints.length === 0) return;
-    if (!dryRun && cacheStore) {
-      for (const item of pendingDeadCheckpoints) {
-        await writeDeadDomainCheckpoint({
-          cacheStore,
-          target: item.target,
-          now,
-          errorMessage: item.errorMessage
-        });
-      }
-    }
-    dnsDeadDomains += pendingDeadCheckpoints.length;
-    pendingDeadCheckpoints.length = 0;
-  }
+  const dnsCheckpoints = createDnsCheckpointBuffer({
+    cacheStore,
+    transientDnsCooldown,
+    dryRun,
+    now,
+    logger
+  });
 
   const dnsGuard = createDnsPreflightGuard({
     lookupFn: dnsLookup,
@@ -1081,19 +1194,19 @@ export async function runOrganizerWebsiteSync({
 
       const preflight = await dnsGuard.checkUrl(target.websiteUrl);
       if (preflight.status === 'outage') {
-        pendingDeadCheckpoints.length = 0;
+        dnsCheckpoints.discard();
         dnsOutageAborted = true;
         logger?.warn?.(`[Organizer Website Sync] DNS outage detected during pre-flight (${preflight.code || 'ERROR'}: ${preflight.message}); aborting run cleanly without writing dead-domain checkpoints.`);
         break;
       }
       if (preflight.status === 'not_found') {
         preflightRejectedDomains += 1;
-        pendingDeadCheckpoints.push({
+        dnsCheckpoints.addDead(
           target,
-          errorMessage: `DNS pre-flight ${preflight.code || 'ENOTFOUND'}: ${preflight.message || target.websiteUrl}`
-        });
+          `DNS pre-flight ${preflight.code || 'ENOTFOUND'}: ${preflight.message || target.websiteUrl}`
+        );
         if (preflight.flushPending) {
-          await flushPendingDeadCheckpoints();
+          await dnsCheckpoints.flush();
         }
         logger?.warn?.(`[Organizer Website Sync] DNS pre-flight ${preflight.code || 'ENOTFOUND'} for ${target.websiteUrl}; skipping Chromium scrape.`);
         continue;
@@ -1101,15 +1214,26 @@ export async function runOrganizerWebsiteSync({
       if (preflight.status === 'transient') {
         preflightRejectedDomains += 1;
         dnsTransientFailures += 1;
+        dnsCheckpoints.addTransient(target, {
+          code: preflight.code || 'DNS_ERROR',
+          message: preflight.message || target.websiteUrl
+        });
         if (preflight.flushPending) {
-          await flushPendingDeadCheckpoints();
+          await dnsCheckpoints.flush();
         }
         logger?.warn?.(`[Organizer Website Sync] Transient DNS error (${preflight.code || 'DNS_ERROR'}) for ${target.websiteUrl}; skipping without dead-domain backoff.`);
         continue;
       }
 
-      if (pendingDeadCheckpoints.length > 0) {
-        await flushPendingDeadCheckpoints();
+      if (dnsCheckpoints.hasPending()) {
+        await dnsCheckpoints.flush();
+      }
+      if (!dryRun) {
+        const recoveredTransient = await transientDnsCooldown.clear(target.websiteUrl);
+        if (recoveredTransient) {
+          const recoveredHost = extractDnsHostname(target.websiteUrl) || target.websiteUrl;
+          logger?.log?.(`[Organizer Website Sync] DNS recovered for ${recoveredHost}; cleared transient DNS cooldown state.`);
+        }
       }
 
       processedDomains += 1;
@@ -1304,12 +1428,12 @@ export async function runOrganizerWebsiteSync({
         });
       }
     }
-    if (!dnsOutageAborted && pendingDeadCheckpoints.length > 0) {
+    if (!dnsOutageAborted && dnsCheckpoints.hasPending()) {
       const finalCanary = await dnsGuard.checkCanary();
       if (finalCanary.ok) {
-        await flushPendingDeadCheckpoints();
+        await dnsCheckpoints.flush();
       } else {
-        pendingDeadCheckpoints.length = 0;
+        dnsCheckpoints.discard();
         dnsOutageAborted = true;
         logger?.warn?.(`[Organizer Website Sync] Post-run DNS canary check failed (${finalCanary.code || 'ERROR'}: ${finalCanary.message}); discarding buffered dead-domain checkpoints.`);
       }
@@ -1357,11 +1481,12 @@ export async function runOrganizerWebsiteSync({
     }
   }
 
+  const { dnsDeadDomains, dnsTransientCooldowns } = dnsCheckpoints.getStats();
   const staleLogSummary = dryRun
     ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedToApply.length}`
     : `Deleted: ${deletedCount}, Pruned: ${prunedCount}`;
   logger?.log?.(
-    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains} (dryRun=${dryRun})`
+    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
   );
 
   return {
@@ -1375,6 +1500,7 @@ export async function runOrganizerWebsiteSync({
     preflightRejectedDomains,
     dnsDeadDomains,
     dnsTransientFailures,
+    dnsTransientCooldowns,
     dnsOutageAborted,
     mappedUrls,
     scrapedUrls,
