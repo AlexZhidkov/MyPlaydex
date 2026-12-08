@@ -2878,4 +2878,252 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       'https://www.facebook.com/gone410'
     ]);
   });
+
+  it('Issue #114: exponentially backs off repeated Comet error targets and clears contact.facebook after 16 days of errors while refreshing healthy targets normally', async () => {
+    const t0 = new Date('2026-11-01T09:00:00+08:00');
+    const cacheMap = new Map();
+    const cacheStore = {
+      async read(key) { return cacheMap.get(key) || null; },
+      async readMeta(key) {
+        const entry = cacheMap.get(key);
+        if (!entry) return null;
+        return { url: entry.url, fetchedAt: entry.fetchedAt, httpStatus: entry.httpStatus, notFound: entry.notFound };
+      },
+      async write(key, val) { cacheMap.set(key, val); },
+      async flush() {}
+    };
+
+    const cometErrorHtml = '<html><script>{"canonicalRouteName":"comet.fbweb.CometErrorRoute"}</script></html>';
+    const healthyActivityHtml = `
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SportsEvent',
+        name: 'Perth Morning Run',
+        url: 'https://www.facebook.com/events/111222333/',
+        startDate: '2026-12-15T08:00:00+08:00',
+        location: { '@type': 'Place', name: 'Langley Park', geo: { '@type': 'GeoCoordinates', latitude: -31.961, longitude: 115.869 } }
+      })}</script>
+    `;
+
+    const clearedOrganizerIds = [];
+    const fetchCalls = [];
+    const organizers = [
+      { id: 'org_comet', name: 'Broken Comet Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/brokencomet' } },
+      { id: 'org_healthy', name: 'Healthy Run Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/healthyrun' } }
+    ];
+    const adapter = {
+      async scanVenues() { return []; },
+      async scanOrganizers() { return organizers; },
+      async batchUpsertActivities(items) { return { upserted: items.length }; },
+      async batchClearOrganizerFacebook(ids) {
+        clearedOrganizerIds.push(...ids);
+        return { total: ids.length, updated: ids.length, failed: 0, batches: 1, errors: [], dryRun: false };
+      }
+    };
+
+    const fetchFn = async (url) => {
+      fetchCalls.push(url);
+      if (url.includes('brokencomet')) return { ok: true, status: 200, text: async () => cometErrorHtml };
+      return { ok: true, status: 200, text: async () => healthyActivityHtml };
+    };
+
+    // Run 1 (t0): both targets fetched
+    const run1 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: t0 },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(run1.valid, 1);
+    assert.deepEqual(clearedOrganizerIds, []);
+
+    // Run 2 (t0 + 7d + 1s): healthy refreshes (48h TTL expired), comet retries (7d TTL expired) -> 2nd consecutive error -> 14d cooldown
+    fetchCalls.length = 0;
+    const tDay7 = new Date(t0.getTime() + 7 * 24 * 60 * 60 * 1000 + 1000);
+    await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: tDay7 },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(fetchCalls.some(u => u.includes('brokencomet')));
+    assert.ok(fetchCalls.some(u => u.includes('healthyrun')));
+    assert.deepEqual(clearedOrganizerIds, []);
+
+    // Run 3 (t0 + 15d): within 14d cooldown (7d + 14d = 21d) -> brokencomet is skipped, healthy refreshes normally
+    fetchCalls.length = 0;
+    const tDay15 = new Date(t0.getTime() + 15 * 24 * 60 * 60 * 1000);
+    await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: tDay15 },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(fetchCalls.some(u => u.includes('brokencomet')), false);
+    assert.ok(fetchCalls.some(u => u.includes('healthyrun')));
+    assert.deepEqual(clearedOrganizerIds, []);
+
+    // Run 4a (t0 + 21d + 2s, dryRun: true): >= 16 days since first error in dry-run does NOT retire or clear contact.facebook
+    fetchCalls.length = 0;
+    const tDay21 = new Date(t0.getTime() + 21 * 24 * 60 * 60 * 1000 + 2000);
+    const run4Dry = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: true, now: tDay21 },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(fetchCalls.some(u => u.includes('brokencomet')));
+    assert.deepEqual(clearedOrganizerIds, []);
+    assert.equal(run4Dry.clearedTargets, 0);
+
+    // Run 4b (t0 + 21d + 3s, dryRun: false, refresh: true): live run >= 16 days clears contact.facebook and retires target
+    fetchCalls.length = 0;
+    const tDay21Live = new Date(tDay21.getTime() + 1000);
+    const run4 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: tDay21Live, refresh: true },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(fetchCalls.some(u => u.includes('brokencomet')));
+    assert.deepEqual(clearedOrganizerIds, ['org_comet']);
+    assert.equal(run4.clearedTargets, 1);
+
+    // Run 5 (t0 + 60d): even if organizer still in scanOrganizers, retired target is never fetched again
+    fetchCalls.length = 0;
+    const tDay60 = new Date(t0.getTime() + 60 * 24 * 60 * 60 * 1000);
+    await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: tDay60 },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.equal(fetchCalls.some(u => u.includes('brokencomet')), false);
+  });
+
+  it('Issue #114: exponentially backs off zero-valid-event targets without clearing contact.facebook, shifts maxFetches to active organizers, and resets on recovery', async () => {
+    const t0 = new Date('2026-11-01T09:00:00+08:00');
+    const cacheMap = new Map();
+    const cacheStore = {
+      async read(key) { return cacheMap.get(key) || null; },
+      async readMeta(key) {
+        const entry = cacheMap.get(key);
+        if (!entry) return null;
+        return { url: entry.url, fetchedAt: entry.fetchedAt, httpStatus: entry.httpStatus, notFound: entry.notFound };
+      },
+      async write(key, val) { cacheMap.set(key, val); },
+      async delete(key) { cacheMap.delete(key); },
+      async flush() {}
+    };
+
+    const expiredOnlyHtml = `
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SportsEvent',
+        name: 'Expired Activity Run',
+        url: 'https://www.facebook.com/events/555666777/',
+        startDate: '2026-01-01T08:00:00+08:00',
+        location: { '@type': 'Place', name: 'Langley Park', geo: { '@type': 'GeoCoordinates', latitude: -31.961, longitude: 115.869 } }
+      })}</script>
+    `;
+    const activeActivityHtml = `
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SportsEvent',
+        name: 'Perth Active Run',
+        url: 'https://www.facebook.com/events/888999000/',
+        startDate: '2026-12-20T08:00:00+08:00',
+        location: { '@type': 'Place', name: 'Langley Park', geo: { '@type': 'GeoCoordinates', latitude: -31.961, longitude: 115.869 } }
+      })}</script>
+    `;
+    const recoveredActivityHtml = `
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'SportsEvent',
+        name: 'Perth Recovered Run',
+        url: 'https://www.facebook.com/events/777888999/',
+        startDate: '2026-12-22T08:00:00+08:00',
+        location: { '@type': 'Place', name: 'Langley Park', geo: { '@type': 'GeoCoordinates', latitude: -31.961, longitude: 115.869 } }
+      })}</script>
+    `;
+
+    let dormantHasRecovered = false;
+    const clearedOrganizerIds = [];
+    const fetchCalls = [];
+    const adapter = {
+      async scanVenues() { return []; },
+      async scanOrganizers() {
+        return [
+          { id: 'org_dormant', name: 'Dormant Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/dormantclub' } },
+          { id: 'org_active', name: 'Active Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/activeclub' } }
+        ];
+      },
+      async batchUpsertActivities(items) { return { upserted: items.length }; },
+      async batchClearOrganizerFacebook(ids) {
+        clearedOrganizerIds.push(...ids);
+        return { total: ids.length, updated: ids.length, failed: 0, batches: 1, errors: [], dryRun: false };
+      }
+    };
+
+    const fetchFn = async (url) => {
+      fetchCalls.push(url);
+      if (url.includes('dormantclub')) {
+        return { ok: true, status: 200, text: async () => (dormantHasRecovered ? recoveredActivityHtml : expiredOnlyHtml) };
+      }
+      return { ok: true, status: 200, text: async () => activeActivityHtml };
+    };
+
+    const HOUR = 60 * 60 * 1000;
+    const DAY = 24 * HOUR;
+
+    // Run 1 (t0): dormant yields 0 valid (streak 1 -> 48h)
+    await runFacebookSync({ adapter, cacheStore, fetchFn, options: { dryRun: false, now: t0 }, logger: { log: () => {}, warn: () => {} } });
+
+    // Run 2 (t0 + 48h + 1s): dormant yields 0 valid (streak 2 -> 4d)
+    fetchCalls.length = 0;
+    const t2 = new Date(t0.getTime() + 48 * HOUR + 1000);
+    await runFacebookSync({ adapter, cacheStore, fetchFn, options: { dryRun: false, now: t2 }, logger: { log: () => {}, warn: () => {} } });
+    assert.ok(fetchCalls.some(u => u.includes('dormantclub')));
+
+    // Run 3 (t2 + 48h + 1s): dormant yields 0 valid (streak 3 -> 4d cooldown)
+    fetchCalls.length = 0;
+    const t3 = new Date(t2.getTime() + 48 * HOUR + 1000);
+    await runFacebookSync({ adapter, cacheStore, fetchFn, options: { dryRun: false, now: t3 }, logger: { log: () => {}, warn: () => {} } });
+    assert.ok(fetchCalls.some(u => u.includes('dormantclub')));
+
+    // Run 4 (t3 + 3d): within 4d cooldown -> dormant is skipped, maxFetches=1 budget goes to activeclub
+    fetchCalls.length = 0;
+    const t4 = new Date(t3.getTime() + 3 * DAY);
+    const run4 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: t4, maxFetches: 1 },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.deepEqual(fetchCalls, ['https://www.facebook.com/activeclub/events']);
+    assert.equal(run4.valid, 1);
+    assert.deepEqual(clearedOrganizerIds, []);
+
+    // Run 5 (t3 + 3d, refresh: true): --refresh bypasses cooldown and detects recovery
+    dormantHasRecovered = true;
+    fetchCalls.length = 0;
+    const run5 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: t4, refresh: true },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(fetchCalls.some(u => u.includes('dormantclub')));
+    assert.equal(run5.valid, 2);
+    assert.equal(cacheMap.has('drip_checkpoint|https://www.facebook.com/dormantclub'), false);
+    assert.deepEqual(clearedOrganizerIds, []);
+  });
 });

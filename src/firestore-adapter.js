@@ -5,7 +5,7 @@
  * and zero-network dry-run capabilities.
  */
 
-import { Timestamp } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { computeActivityExpireAt, extractCanonicalEntities, mergeActivityDocuments, mergeEntityDocuments, resolveListingType } from './sanitizer.js';
 
 const FIRESTORE_MAX_BATCH_SIZE = 500;
@@ -621,6 +621,53 @@ export function createFirestoreAdapter(options = {}) {
 
     batchUpdateOrganizerUrls(updates = []) {
       return batchUpdateUrls(updates, organizersCollectionName);
+    },
+
+    /**
+     * Clears `contact.facebook` on Organizer documents whose Facebook target
+     * has persistently errored past the retirement threshold.
+     *
+     * @param {Array<string>} organizerIds
+     * @returns {Promise<{ total: number, updated: number, failed: number, batches: number, errors: Array<Error>, dryRun: boolean }>}
+     */
+    async batchClearOrganizerFacebook(organizerIds = []) {
+      const uniqueIds = Array.from(new Set((organizerIds || []).filter(Boolean)));
+      const total = uniqueIds.length;
+      if (total === 0) {
+        return { total: 0, updated: 0, failed: 0, batches: 0, errors: [], dryRun };
+      }
+
+      const updateBatchSize = Math.min(Math.max(1, batchSize), FIRESTORE_MAX_BATCH_SIZE);
+      const chunks = chunkArray(uniqueIds, updateBatchSize);
+
+      if (dryRun || !db) {
+        return { total, updated: total, failed: 0, batches: chunks.length, errors: [], dryRun };
+      }
+
+      let updated = 0;
+      let failed = 0;
+      const errors = [];
+      const now = Timestamp.now();
+
+      for (const chunk of chunks) {
+        try {
+          const batch = db.batch();
+          for (const id of chunk) {
+            const docRef = db.collection(organizersCollectionName).doc(id);
+            batch.set(docRef, {
+              contact: { facebook: FieldValue.delete() },
+              updated_at: now
+            }, { merge: true });
+          }
+          await batch.commit();
+          updated += chunk.length;
+        } catch (err) {
+          failed += chunk.length;
+          errors.push(err);
+        }
+      }
+
+      return { total, updated, failed, batches: chunks.length, errors, dryRun };
     },
 
     batchUpdateVenueUrls(updates = []) {

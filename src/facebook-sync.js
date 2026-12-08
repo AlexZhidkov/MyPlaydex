@@ -173,6 +173,127 @@ function resolveOrganizerSubcategory(org) {
 const ORGANIZER_CACHE_TTL_MS = 48 * 60 * 60 * 1000;
 const EVENT_DETAIL_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const NON_ENTITY_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_TARGET_BACKOFF_MS = 30 * 24 * 60 * 60 * 1000;
+const ERROR_TARGET_DELETE_AFTER_MS = 16 * 24 * 60 * 60 * 1000;
+const TARGET_CHECKPOINT_PREFIX = 'drip_checkpoint|';
+
+function targetCheckpointKey(canonicalUrl) {
+  return `${TARGET_CHECKPOINT_PREFIX}${canonicalUrl}`;
+}
+
+function shouldSkipTargetForCooldown(checkpoint, nowMs) {
+  if (!checkpoint) return false;
+  if (checkpoint.retired === true) return true;
+  const cooldownUntilMs = checkpoint.cooldownUntil ? Date.parse(checkpoint.cooldownUntil) : NaN;
+  if (!Number.isFinite(cooldownUntilMs) || nowMs >= cooldownUntilMs) {
+    return false;
+  }
+  const consecutiveErrors = Number.isFinite(checkpoint.consecutiveErrors) ? checkpoint.consecutiveErrors : 0;
+  const consecutiveZeroValid = Number.isFinite(checkpoint.consecutiveZeroValid) ? checkpoint.consecutiveZeroValid : 0;
+  return consecutiveErrors >= 2 || consecutiveZeroValid >= 3;
+}
+
+function computeNextTargetCheckpoint(prev, { canonicalUrl, outcome, now, dryRun = false }) {
+  const nowMs = now.getTime();
+  const nowIso = now.toISOString();
+
+  if (outcome === 'healthy') {
+    return null;
+  }
+
+  if (outcome === 'error') {
+    const prevErrors = Number.isFinite(prev?.consecutiveErrors) ? prev.consecutiveErrors : 0;
+    const consecutiveErrors = prevErrors + 1;
+    const prevFirstErrorMs = prev?.firstErrorAt ? Date.parse(prev.firstErrorAt) : NaN;
+    const firstErrorMs = Number.isFinite(prevFirstErrorMs) ? prevFirstErrorMs : nowMs;
+    const retired = !dryRun && (nowMs - firstErrorMs) >= ERROR_TARGET_DELETE_AFTER_MS;
+    const cooldownMs = Math.min(MAX_TARGET_BACKOFF_MS, NON_ENTITY_CACHE_TTL_MS * (2 ** (consecutiveErrors - 1)));
+    return {
+      url: canonicalUrl,
+      lastCheckedAt: nowIso,
+      lastOutcome: 'error',
+      consecutiveErrors,
+      consecutiveZeroValid: 0,
+      firstErrorAt: new Date(firstErrorMs).toISOString(),
+      cooldownUntil: retired ? null : new Date(nowMs + cooldownMs).toISOString(),
+      retired
+    };
+  }
+
+  const prevZeroValid = Number.isFinite(prev?.consecutiveZeroValid) ? prev.consecutiveZeroValid : 0;
+  const consecutiveZeroValid = prevZeroValid + 1;
+  // First two zero-valid runs stay on the normal 48h schedule; 3rd+ escalate (4d -> 8d -> 16d -> 30d).
+  const backoffExponent = Math.max(0, consecutiveZeroValid - 2);
+  const cooldownMs = Math.min(MAX_TARGET_BACKOFF_MS, ORGANIZER_CACHE_TTL_MS * (2 ** backoffExponent));
+  return {
+    url: canonicalUrl,
+    lastCheckedAt: nowIso,
+    lastOutcome: 'zero_valid',
+    consecutiveErrors: 0,
+    consecutiveZeroValid,
+    firstErrorAt: null,
+    cooldownUntil: new Date(nowMs + cooldownMs).toISOString(),
+    retired: false
+  };
+}
+
+async function recordTargetDripOutcome({
+  cacheStore,
+  canonicalUrl,
+  organizerId,
+  outcome,
+  now,
+  dryRun = false,
+  logger,
+  clearedOrganizerIds
+}) {
+  if (!cacheStore || !canonicalUrl) return;
+  const key = targetCheckpointKey(canonicalUrl);
+  let prev = null;
+  try {
+    prev = await cacheStore.read(key);
+  } catch (err) {
+    logger?.warn?.(`[Facebook Sync] Checkpoint read failed for ${canonicalUrl}: ${err.message}`);
+  }
+
+  const nextCheckpoint = computeNextTargetCheckpoint(prev, { canonicalUrl, outcome, now, dryRun });
+  if (!nextCheckpoint) {
+    if (!prev) return;
+    if (typeof cacheStore.delete === 'function') {
+      try {
+        await cacheStore.delete(key);
+      } catch (err) {
+        logger?.warn?.(`[Facebook Sync] Checkpoint delete failed for ${canonicalUrl}: ${err.message}`);
+      }
+      return;
+    }
+    try {
+      await cacheStore.write(key, {
+        url: canonicalUrl,
+        lastCheckedAt: now.toISOString(),
+        lastOutcome: 'healthy',
+        consecutiveErrors: 0,
+        consecutiveZeroValid: 0,
+        firstErrorAt: null,
+        cooldownUntil: null,
+        retired: false
+      });
+    } catch (err) {
+      logger?.warn?.(`[Facebook Sync] Checkpoint write failed for ${canonicalUrl}: ${err.message}`);
+    }
+    return;
+  }
+
+  if (nextCheckpoint.retired && organizerId) {
+    clearedOrganizerIds.push(organizerId);
+  }
+
+  try {
+    await cacheStore.write(key, nextCheckpoint);
+  } catch (err) {
+    logger?.warn?.(`[Facebook Sync] Checkpoint write failed for ${canonicalUrl}: ${err.message}`);
+  }
+}
 
 function resolveFacebookCacheTtlMs(canonicalUrl, cached) {
   if (isNegativeCachedEntry(cached) || (typeof cached?.body === 'string' && isCometNonEntityRoute(cached.body))) {
@@ -295,7 +416,9 @@ async function fetchTargetPayload({ url, fetchFn, cacheStore, refresh, facebookC
           logger?.warn?.(`[Facebook Sync] Cache write failed for ${canonicalUrl}: ${cacheErr.message}`);
         }
       }
-      throw new Error(`Failed to fetch Facebook URL ${canonicalUrl}: HTTP ${response.status}`);
+      const httpErr = new Error(`Failed to fetch Facebook URL ${canonicalUrl}: HTTP ${response.status}`);
+      httpErr.httpStatus = response.status;
+      throw httpErr;
     }
     body = await response.text();
     if (isFacebookRateLimited(body)) {
@@ -516,7 +639,7 @@ function ingestExtractedEvent(ev, { venuesCatalog, organizersCatalog, parentOrga
     subcategory: eventSubcategory,
     coordinates: resolved.coordinates,
     geohash: resolved.geohash,
-    venue_name: resolved.venueOverride?.name || ev.venue_name || ev.title,
+    venue_name: resolved.venueOverride?.name || ev.venue_name || '',
     organizer: organizerInput,
     schedule
   });
@@ -578,6 +701,7 @@ export async function runFacebookSync({
     ? organizersCatalog.find(o => o.id === options.organizer) || { id: options.organizer, name: options.organizer }
     : null;
 
+  let cooldownSkipped = 0;
   let targetSpecs = [];
   if (options.input) {
     targetSpecs = [{
@@ -614,7 +738,13 @@ export async function runFacebookSync({
       const readMetaFn = typeof cacheStore.readMeta === 'function'
         ? (key) => cacheStore.readMeta(key)
         : (key) => cacheStore.read(key);
+      const eligibleSeededOrgs = [];
       for (const item of seededOrgs) {
+        const checkpoint = await cacheStore.read(targetCheckpointKey(item.resolvedFb));
+        if (shouldSkipTargetForCooldown(checkpoint, now.getTime())) {
+          cooldownSkipped += 1;
+          continue;
+        }
         const eventsTabUrl = deriveFacebookEventsTabUrl(item.resolvedFb) || item.resolvedFb;
         const [tabMeta, baseMeta] = await Promise.all([
           eventsTabUrl !== item.resolvedFb ? readMetaFn(eventsTabUrl) : null,
@@ -625,8 +755,10 @@ export async function runFacebookSync({
         const baseMs = baseMeta?.fetchedAt && !isRateLimitedMeta(baseMeta) ? Date.parse(baseMeta.fetchedAt) : NaN;
         const candidates = [tabMs, baseMs].filter(Number.isFinite);
         item.fetchedAtMs = candidates.length > 0 ? Math.max(...candidates) : -Infinity;
+        eligibleSeededOrgs.push(item);
       }
-      seededOrgs.sort((a, b) => a.fetchedAtMs - b.fetchedAtMs);
+      eligibleSeededOrgs.sort((a, b) => a.fetchedAtMs - b.fetchedAtMs);
+      seededOrgs = eligibleSeededOrgs;
     }
     if (limit !== undefined) {
       seededOrgs = seededOrgs.slice(0, limit);
@@ -635,7 +767,8 @@ export async function runFacebookSync({
       kind: 'url',
       url: resolvedFb,
       organizer: org,
-      label: `organizer ${org.id} (${resolvedFb})`
+      label: `organizer ${org.id} (${resolvedFb})`,
+      isDripSeed: true
     }));
   }
 
@@ -646,6 +779,8 @@ export async function runFacebookSync({
   let filteredOutOfArea = 0;
   let filteredExpired = 0;
   let filteredNonSport = 0;
+  const clearedOrganizerIds = [];
+  let clearedTargets = 0;
   const activities = [];
   const seenIds = new Set();
   const maxFetches = typeof options.maxFetches === 'number' && options.maxFetches > 0 ? options.maxFetches : undefined;
@@ -711,6 +846,7 @@ export async function runFacebookSync({
         break;
       }
 
+      const liveFetchesBeforeTarget = runState.liveFetches;
       let target;
       if (spec.kind === 'file') {
         const ext = path.extname(spec.filePath).toLowerCase().replace(/^\./, '');
@@ -733,6 +869,18 @@ export async function runFacebookSync({
         } catch (err) {
           if (err instanceof FetchBudgetExhaustedError || err instanceof CircuitBreakerTrippedError) {
             break;
+          }
+          if (spec.isDripSeed && NEGATIVE_HTTP_STATUSES.has(err?.httpStatus) && runState.liveFetches > liveFetchesBeforeTarget) {
+            await recordTargetDripOutcome({
+              cacheStore,
+              canonicalUrl: spec.url,
+              organizerId: spec.organizer?.id,
+              outcome: 'error',
+              now,
+              dryRun,
+              logger,
+              clearedOrganizerIds
+            });
           }
           failedTargets += 1;
           logger.warn?.(`[Facebook Sync] Skipping ${spec.label}: ${err.message}`);
@@ -784,6 +932,7 @@ export async function runFacebookSync({
       extractedCount += rawEvents.length + (hydrated.preFilteredOnline || 0) + (hydrated.preFilteredExpired || 0);
 
       const oneHopCandidates = [];
+      let targetValidCount = 0;
       for (const ev of rawEvents) {
         if (ev.eventId) seenEventIds.add(String(ev.eventId));
         if (limit !== undefined && activities.length >= limit) {
@@ -796,10 +945,29 @@ export async function runFacebookSync({
           isOneHop: false,
           now
         });
+        if (outcome.status === 'valid') {
+          targetValidCount += 1;
+        }
         await recordOutcome(outcome);
         if (outcome.status === 'valid' && ev.eventId && hydrated.relatedLinksByEventId.has(String(ev.eventId))) {
           oneHopCandidates.push(...hydrated.relatedLinksByEventId.get(String(ev.eventId)));
         }
+      }
+
+      if (spec.isDripSeed && runState.liveFetches > liveFetchesBeforeTarget) {
+        const dripOutcome = targetValidCount > 0
+          ? 'healthy'
+          : (isCometNonEntityRoute(target.body) ? 'error' : 'zero_valid');
+        await recordTargetDripOutcome({
+          cacheStore,
+          canonicalUrl: spec.url,
+          organizerId: spec.organizer?.id,
+          outcome: dripOutcome,
+          now,
+          dryRun,
+          logger,
+          clearedOrganizerIds
+        });
       }
 
       for (const related of oneHopCandidates) {
@@ -854,14 +1022,19 @@ export async function runFacebookSync({
       }
     }
   } finally {
+    if (!dryRun && clearedOrganizerIds.length > 0 && adapter?.batchClearOrganizerFacebook) {
+      const clearRes = await adapter.batchClearOrganizerFacebook(clearedOrganizerIds);
+      clearedTargets = clearRes?.updated ?? clearedOrganizerIds.length;
+    }
     await cacheStore?.flush?.();
     await flushUpsertBatch();
   }
 
-  logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
+  logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, cooldownSkipped=${cooldownSkipped}, clearedTargets=${clearedTargets}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
 
   return {
     targets: targetsCount,
+    cooldownSkipped,
     failedTargets,
     extracted: extractedCount,
     filteredOnline,
@@ -870,6 +1043,7 @@ export async function runFacebookSync({
     filteredNonSport,
     valid: activities.length,
     upserted,
+    clearedTargets,
     liveFetches: runState.liveFetches,
     cacheHits: runState.cacheHits,
     rateLimitedResponses: runState.rateLimitedResponses,
