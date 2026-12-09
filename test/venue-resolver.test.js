@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { detectOutOfRegionLocation, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 test('Step 1: resolves explicit coordinates within Greater Perth and rejects out-of-area coordinates', () => {
@@ -117,4 +117,41 @@ test('Step 4: falls back to supplied fallbackCentroid or Organizer centroid and 
     { fallbackCentroid: { lat: -33.8688, lng: 151.2093 } }
   );
   assert.equal(outOfAreaFallback.outOfArea, true);
+});
+
+test('detectOutOfRegionLocation flags regional WA postcodes, regional WA towns, and interstate structured fields without false-positives on title/description or Perth postcodes', () => {
+  // Regional WA postcode (6216-6799) in structured fields
+  const busseltonPostcode = detectOutOfRegionLocation({
+    address: '1 Queen Elizabeth Ave, Busselton WA 6280'
+  });
+  assert.equal(busseltonPostcode.outOfRegion, true);
+  assert.equal(busseltonPostcode.reason, 'regional_wa');
+  assert.match(busseltonPostcode.matchedLocation, /6280|Busselton/i);
+
+  // Regional WA town name in suburb or venue.address
+  const bunburyTown = detectOutOfRegionLocation({
+    venue: { address: 'Ocean Dr, Bunbury WA' }
+  });
+  assert.equal(bunburyTown.outOfRegion, true);
+  assert.equal(bunburyTown.reason, 'regional_wa');
+  assert.match(bunburyTown.matchedLocation, /Bunbury/i);
+
+  // Interstate structured field
+  const sydney = detectOutOfRegionLocation({
+    location_text: '123 George St, Sydney NSW 2000'
+  });
+  assert.equal(sydney.outOfRegion, true);
+  assert.equal(sydney.reason, 'non_wa');
+
+  // Greater Perth postcodes (6000-6215, 68xx/69xx) must NOT trigger
+  assert.equal(detectOutOfRegionLocation({ address: 'Mandurah WA 6210', suburb: 'Mandurah' }).outOfRegion, false);
+  assert.equal(detectOutOfRegionLocation({ address: 'Perth GPO WA 6800' }).outOfRegion, false);
+  assert.equal(detectOutOfRegionLocation({ address: 'Subiaco WA 6008' }).outOfRegion, false);
+
+  // Regional WA town/postcode only in title/description must NOT trigger
+  assert.equal(detectOutOfRegionLocation({
+    title: 'Perth vs Busselton Friendly Match (6280)',
+    description: 'Road trip prep for Albany and Bunbury carnival',
+    suburb: 'Scarborough'
+  }).outOfRegion, false);
 });

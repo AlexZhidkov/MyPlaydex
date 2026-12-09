@@ -1593,6 +1593,54 @@ test('Issue #66: batchUpsertVenues, batchUpsertOrganizers, and batchUpsertActivi
   assert.equal(savedAct.needs_review, false);
 });
 
+test('batchDeleteActivities deletes specified activity IDs in batches and respects dryRun', async () => {
+  const dryAdapter = createFirestoreAdapter({ dryRun: true });
+  const dryRes = await dryAdapter.batchDeleteActivities(['act_1', 'act_2', 'act_1']);
+  assert.equal(dryRes.total, 2);
+  assert.equal(dryRes.deleted, 2);
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.batches, 1);
+
+  const deletedRefs = [];
+  const committed = [];
+  const mockDb = {
+    collection(colName) {
+      return {
+        doc(id) {
+          return { colName, id };
+        }
+      };
+    },
+    batch() {
+      const ops = [];
+      return {
+        delete(ref) {
+          ops.push(ref);
+          deletedRefs.push(ref);
+        },
+        async commit() {
+          committed.push(ops.length);
+        }
+      };
+    }
+  };
+
+  const applyAdapter = createFirestoreAdapter({ db: mockDb, dryRun: false, batchSize: 4 });
+  const applyRes = await applyAdapter.batchDeleteActivities(['act_1', 'act_2', 'act_3', 'act_4', 'act_5']);
+  assert.equal(applyRes.total, 5);
+  assert.equal(applyRes.deleted, 5);
+  assert.equal(applyRes.failed, 0);
+  assert.equal(applyRes.batches, 2);
+  assert.deepEqual(committed, [4, 1]);
+  assert.deepEqual(deletedRefs.map(r => `${r.colName}/${r.id}`), [
+    'activities/act_1',
+    'activities/act_2',
+    'activities/act_3',
+    'activities/act_4',
+    'activities/act_5'
+  ]);
+});
+
 
 
 

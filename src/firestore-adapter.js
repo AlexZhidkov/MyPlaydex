@@ -696,6 +696,47 @@ export function createFirestoreAdapter(options = {}) {
 
     batchApplyActivityDeduplication(params = {}) {
       return batchApplyActivityDeduplication(params);
+    },
+
+    /**
+     * Deletes Activity documents by ID in <=500-op batches, respecting `dryRun`.
+     *
+     * @param {Array<string>} [activityIds=[]]
+     * @returns {Promise<{ total: number, deleted: number, failed: number, batches: number, errors: Array<Error>, dryRun: boolean }>}
+     */
+    async batchDeleteActivities(activityIds = []) {
+      const uniqueIds = Array.from(new Set((activityIds || []).filter(Boolean)));
+      const total = uniqueIds.length;
+      if (total === 0) {
+        return { total: 0, deleted: 0, failed: 0, batches: 0, errors: [], dryRun };
+      }
+
+      const deleteBatchSize = Math.min(Math.max(1, batchSize), FIRESTORE_MAX_BATCH_SIZE);
+      const chunks = chunkArray(uniqueIds, deleteBatchSize);
+
+      if (dryRun || !db) {
+        return { total, deleted: total, failed: 0, batches: chunks.length, errors: [], dryRun };
+      }
+
+      let deleted = 0;
+      let failed = 0;
+      const errors = [];
+
+      for (const chunk of chunks) {
+        try {
+          const batch = db.batch();
+          for (const id of chunk) {
+            batch.delete(db.collection(collectionName).doc(id));
+          }
+          await batch.commit();
+          deleted += chunk.length;
+        } catch (err) {
+          failed += chunk.length;
+          errors.push(err);
+        }
+      }
+
+      return { total, deleted, failed, batches: chunks.length, errors, dryRun };
     }
   };
 }

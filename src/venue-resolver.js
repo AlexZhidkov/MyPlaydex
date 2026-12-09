@@ -15,6 +15,72 @@ export const MAX_PERTH_RADIUS_KM = 85;
 const NON_WA_LOCATION_REGEX = /\b(NSW|VIC|QLD|SA|TAS|ACT|NT|New South Wales|Victoria(?!\s+(?:Park|Quay|Square|St(?:reet)?|Rd|Road|Ave(?:nue)?|Pde|Parade|Pl(?:ace)?|Dr(?:ive)?|Ct|Court|Way|Ln|Lane|Tce|Terrace|Cres(?:cent)?|Gardens|Bridge|Library|Leisurelife)\b)|Queensland|South Australia|Tasmania|Northern Territory|Sydney|Melbourne|Brisbane|Adelaide|Hobart|Canberra|Darwin)\b/i;
 const WA_LOCATION_REGEX = /\b(WA|Western Australia|Perth)\b/i;
 
+const REGIONAL_WA_POSTCODE_MIN = 6216;
+const REGIONAL_WA_POSTCODE_MAX = 6799;
+
+const REGIONAL_WA_TOWN_REGEX = /\b(Busselton|Bunbury|Albany|Geraldton|Kalgoorlie(?:-Boulder)?|Boulder|Broome|Margaret\s+River|Dunsborough|Esperance|Karratha|Port\s+Hedland|South\s+Hedland|Collie|Northam|Narrogin|Manjimup|Harvey|Donnybrook|Bridgetown|Augusta|Denmark|Newman|Tom\s+Price|Carnarvon|Exmouth|Derby|Kununurra|Merredin|York|Toodyay|Moora|Jurien\s+Bay|Kalbarri|Pemberton|Walpole|Capel|Australind|Eaton|Dalyellup|Vasse|Cowaramup|Yallingup|Onslow|Paraburdoo|Wickham|Roebourne|Fitzroy\s+Crossing|Halls\s+Creek|Katanning|Wagin|Pingelly|Kambalda|Coolgardie|Norseman|Leonora|Laverton|Meekatharra|Dongara|Port\s+Denison|Northampton|Gingin|Lancelin|Cervantes|Beverley|Brookton|Kellerberrin|Quairading|Wyalkatchem|Wongan\s+Hills|Dalwallinu|Coorow|Three\s+Springs|Carnamah|Morawa|Mullewa|Cue|Mount\s+Magnet|Wiluna|Ravensthorpe|Hopetoun|Mount\s+Barker|Kojonup|Boyup\s+Brook|Nannup)\b/i;
+
+/**
+ * Checks whether structured location/address fields (`location_text`, `address`,
+ * `venue.address`, `suburb`) explicitly refer to a regional WA postcode (6216–6799),
+ * a major regional WA town, or an interstate (non-WA) location.
+ * Intentionally excludes `title` and `description` to avoid false positives.
+ *
+ * @param {object} [fields={}]
+ * @returns {{ outOfRegion: boolean, reason: 'regional_wa' | 'non_wa' | null, matchedLocation: string | null }}
+ */
+export function detectOutOfRegionLocation(fields = {}) {
+  if (!fields || typeof fields !== 'object') {
+    return { outOfRegion: false, reason: null, matchedLocation: null };
+  }
+
+  const structuredText = [
+    fields.location_text,
+    fields.address,
+    fields.venue_address,
+    fields.venue?.address,
+    fields.suburb
+  ]
+    .filter(v => typeof v === 'string' && v.trim())
+    .join(' ');
+
+  if (!structuredText) {
+    return { outOfRegion: false, reason: null, matchedLocation: null };
+  }
+
+  if (isNonWaText(structuredText)) {
+    const nonWaMatch = structuredText.match(NON_WA_LOCATION_REGEX);
+    return {
+      outOfRegion: true,
+      reason: 'non_wa',
+      matchedLocation: nonWaMatch ? nonWaMatch[0] : structuredText
+    };
+  }
+
+  const postcodeMatches = structuredText.match(/\b6\d{3}\b/g) || [];
+  for (const codeStr of postcodeMatches) {
+    const code = Number.parseInt(codeStr, 10);
+    if (code >= REGIONAL_WA_POSTCODE_MIN && code <= REGIONAL_WA_POSTCODE_MAX) {
+      return {
+        outOfRegion: true,
+        reason: 'regional_wa',
+        matchedLocation: codeStr
+      };
+    }
+  }
+
+  const townMatch = structuredText.match(REGIONAL_WA_TOWN_REGEX);
+  if (townMatch) {
+    return {
+      outOfRegion: true,
+      reason: 'regional_wa',
+      matchedLocation: townMatch[0]
+    };
+  }
+
+  return { outOfRegion: false, reason: null, matchedLocation: null };
+}
+
 /**
  * Checks whether location text explicitly refers to an interstate (non-WA) location.
  *
@@ -129,8 +195,7 @@ export function resolveActivityVenueAndCoordinates(raw = {}, options = {}) {
       : { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
   }
 
-  const locationText = raw.location_text || raw.address || raw.venue?.address || '';
-  if (isNonWaText(locationText)) {
+  if (detectOutOfRegionLocation(raw).outOfRegion) {
     return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
   }
 
