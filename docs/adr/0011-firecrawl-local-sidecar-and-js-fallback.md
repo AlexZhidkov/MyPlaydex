@@ -16,7 +16,7 @@ To extract links and schedules from JavaScript-rendered `Organizer` SPAs (such a
   - Enabled strictly via `FIRECRAWL_LOCAL_URL` (e.g. `http://127.0.0.1:3002`) or CLI flags; when unset, all crawlers and enrichers behave identically to raw `fetch`.
   - Exposes injectable `fetchFn` and `sleepFn` so all fallback behavior is 100% unit-testable without a running daemon or browser.
 - **`HPt640` Resource Guardrails**:
-  - `firecrawl-local serve` runs as a `systemd --user` service bound to `127.0.0.1:3002` with `Nice=15` and `MemoryMax=1.5G` (with IPv4 preference enabled in `/etc/gai.conf` to avoid IPv6 blackhole timeouts in its internal SOCKS5 proxy).
+  - `firecrawl-local serve` runs as a `systemd --user` service bound to `127.0.0.1:3002` with `Nice=15`, `MemoryHigh=2560M`, and `MemoryMax=3072M` (3G, avoiding ~1 GB swap spikes while staying safely within `HPt640`'s 6.7 GiB RAM), and is recycled daily during an off-peak window via `firecrawl-local-restart.timer` (`02:30 AWST`, `Persistent=false`) rather than a mid-day `RuntimeMaxSec=1d` timeout (with IPv4 preference enabled in `/etc/gai.conf` to avoid IPv6 blackhole timeouts in its internal SOCKS5 proxy).
   - `src/firecrawl-client.js` enforces serial execution (`concurrency = 1`), jittered request pacing, and gzip-backed checkpoint caching via `src/file-cache.js` (protecting the thin client's 2-core CPU and eMMC storage).
 - **Phased Rollout**:
   - **Phase 1**: Fallback in `src/organizer-enricher.js` — raw `fetch` remains the fast primary path; `firecrawl-local` is called only when raw `fetch` yields no discoverable Facebook URL (or fails with a transient client-render wall), returning rendered HTML/links for `extractFacebookUrlFromHtml`.
