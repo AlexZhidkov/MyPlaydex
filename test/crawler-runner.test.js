@@ -1863,4 +1863,14 @@ test('--crawler=local-councils runs only localOnly council crawlers and --crawle
   assert.deepEqual(localCouncilsIncluded, ['fremantle', 'visit_perth', 'cockburn']);
 });
 
+test('Issue #115: crawler-harness.yml uses Node 24 actions (checkout@v7, setup-node@v7) and npm ci', () => {
+  const workflowYaml = readFileSync(resolve(process.cwd(), '.github/workflows/crawler-harness.yml'), 'utf8');
+  assert.match(workflowYaml, /uses:\s*actions\/checkout@v7\b/);
+  assert.match(workflowYaml, /uses:\s*actions\/setup-node@v7\b/);
+  assert.doesNotMatch(workflowYaml, /actions\/checkout@v4\b/);
+  assert.doesNotMatch(workflowYaml, /actions\/setup-node@v4\b/);
+  assert.match(workflowYaml, /^\s*npm ci\s*$/m);
+  assert.doesNotMatch(workflowYaml, /^\s*npm install\b/m);
+});
+
 
