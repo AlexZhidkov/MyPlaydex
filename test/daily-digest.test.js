@@ -235,4 +235,36 @@ describe('GET /daily-digest', () => {
     assert.match(html, /<h2>Open Gym<\/h2>/);
     assert.doesNotMatch(html, /<strong>Venue:<\/strong>/);
   });
+
+  it('falls back to real address or suburb when venue.name is missing or duplicates title', async () => {
+    const { baseUrl } = await startTestServer([
+      {
+        id: 'act-addr-fallback',
+        title: 'Story Time',
+        venue: { id: null, name: 'Story Time', address: '25 Stirling St, Perth WA 6000' },
+        created_at: '2026-12-06T07:00:00Z',
+        schedule: { start_date: '2026-12-07' }
+      },
+      {
+        id: 'act-suburb-fallback',
+        title: 'Rhyme Time',
+        venue: { id: null, name: '' },
+        suburb: 'Subiaco',
+        created_at: '2026-12-06T06:00:00Z',
+        schedule: { start_date: '2026-12-07' }
+      },
+      {
+        id: 'act-canonical-match',
+        title: 'Kings Park',
+        venue: { id: 'venue_kings_park', name: 'Kings Park' },
+        created_at: '2026-12-06T05:00:00Z',
+        schedule: { start_date: '2026-12-07' }
+      }
+    ]);
+    const res = await fetch(`${baseUrl}/daily-digest`);
+    const html = await res.text();
+    assert.match(html, /<h2>Story Time<\/h2>[\s\S]*?<p><strong>Venue:<\/strong> 25 Stirling St, Perth WA 6000<\/p>/);
+    assert.match(html, /<h2>Rhyme Time<\/h2>[\s\S]*?<p><strong>Venue:<\/strong> Subiaco<\/p>/);
+    assert.match(html, /<h2>Kings Park<\/h2>[\s\S]*?<p><strong>Venue:<\/strong> Kings Park<\/p>/);
+  });
 });

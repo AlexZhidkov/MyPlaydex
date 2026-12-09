@@ -107,19 +107,38 @@ function formatSummaryLine({ items, totalCount, truncated }) {
   return `${totalCount} new ${noun} added in the last 24 hours.`;
 }
 
+function resolveDigestVenueLabel(activity, title) {
+  const titleLower = title.toLowerCase();
+  const hasCanonicalVenue = Boolean(trimNonEmpty(activity.venue?.id)) || Boolean(trimNonEmpty(activity.venue?.google_place_id));
+  const candidates = [
+    activity.venue?.name,
+    activity.venue?.address,
+    activity.address,
+    activity.venue?.suburb,
+    activity.suburb
+  ];
+
+  for (const rawCandidate of candidates) {
+    const candidate = trimNonEmpty(rawCandidate);
+    if (!candidate) {
+      continue;
+    }
+    if (hasCanonicalVenue || candidate.toLowerCase() !== titleLower) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
 function renderActivityItem(activity) {
   const title = trimNonEmpty(activity.title) || 'Untitled Activity';
-  const rawVenueName = trimNonEmpty(activity.venue?.name);
-  const hasCanonicalVenue = Boolean(trimNonEmpty(activity.venue?.id)) || Boolean(trimNonEmpty(activity.venue?.google_place_id));
-  const venueName = rawVenueName && (hasCanonicalVenue || rawVenueName.toLowerCase() !== title.toLowerCase())
-    ? rawVenueName
-    : '';
+  const venueLabel = resolveDigestVenueLabel(activity, title);
   const organizerName = trimNonEmpty(activity.organizer?.name);
   const description = trimNonEmpty(activity.description);
 
   const parts = [`<h2>${escapeHtml(title)}</h2>`];
-  if (venueName) {
-    parts.push(`<p><strong>Venue:</strong> ${escapeHtml(venueName)}</p>`);
+  if (venueLabel) {
+    parts.push(`<p><strong>Venue:</strong> ${escapeHtml(venueLabel)}</p>`);
   }
   if (organizerName) {
     parts.push(`<p><strong>Organizer:</strong> ${escapeHtml(organizerName)}</p>`);
