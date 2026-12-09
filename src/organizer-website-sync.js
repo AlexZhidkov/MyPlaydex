@@ -1552,7 +1552,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     return runOrganizerWebsiteSync({
       adapter: options.adapter || null,
       firecrawlClient: null,
-      options: parsedArgs,
+      options: {
+        ...parsedArgs,
+        ...(options.now !== undefined ? { now: options.now } : {})
+      },
       logger
     });
   }
