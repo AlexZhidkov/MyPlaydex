@@ -162,6 +162,8 @@ test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merg
     id: 'eventbrite_c1',
     source: 'eventbrite',
     source_id: 'c1',
+    source_url: 'https://www.eventbrite.com.au/e/perth-social-run-club-c1',
+    raw_source_url: 'https://www.eventbrite.com.au/e/perth-social-run-club-c1',
     title: 'Perth Social Run Club',
     organizer: { id: 'org_run_club', name: 'Perth Run Club' },
     venue: {
@@ -176,6 +178,8 @@ test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merg
     id: 'meetup_c2',
     source: 'meetup',
     source_id: 'c2',
+    source_url: 'https://www.meetup.com/other-run-group/events/c2/',
+    raw_source_url: 'https://www.meetup.com/other-run-group/events/c2/',
     title: 'Perth Social Run Club',
     organizer: { id: 'org_other_run', name: 'Other Run Group' },
     venue: {
@@ -190,6 +194,8 @@ test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merg
     id: 'stirling_u1',
     source: 'stirling',
     source_id: 'u1',
+    source_url: 'https://www.stirling.wa.gov.au/events/morning-yoga-u1',
+    raw_source_url: 'https://www.stirling.wa.gov.au/events/morning-yoga-u1',
     title: 'Morning Yoga in the Park',
     needs_review: true,
     review_reason: 'unmatched_venue',
@@ -206,13 +212,15 @@ test('Slice 3: suburb-centroid and unmatched_venue fallback pins never auto-merg
     id: 'facebook_u2',
     source: 'facebook',
     source_id: 'u2',
+    source_url: 'https://www.facebook.com/events/2002/',
+    raw_source_url: 'https://www.facebook.com/events/2002/',
     title: 'Morning Yoga in the Park',
     needs_review: true,
     review_reason: 'unmatched_venue',
     organizer: { id: 'org_yoga_wa', name: 'Yoga WA' },
     venue: {
       id: null,
-      name: 'Stirling',
+      name: 'Stirling Park',
       coordinates: { lat: -31.8819, lng: 115.8108 },
       geohash: 'qd66k1234'
     }
@@ -1051,6 +1059,449 @@ test('Issue #77: automated merges and re-crawls preserve and union not_duplicate
     'meetup_other_2'
   ]);
 });
+
+test('Screenshot regression: Online unmatched_venue duplicates with missing start_time, different organizers, and tracking-param Facebook URLs auto-merge and clear stale possible_duplicate flags', () => {
+  const existingCandidate = makeActivity({
+    id: 'organizer_website_0065910316aa92ce',
+    source: 'organizer_website',
+    source_id: '0065910316aa92ce',
+    source_url: 'https://www.facebook.com/events/?acontext=%7B%22event_action_history%22%3A[%7B%22mechanism%22%3A%22left_rail%22%2C%22surface%22%3A%22bookmark%22%7D]%2C%22ref_notif_type%22%3Anull%7D',
+    raw_source_url: 'https://www.facebook.com/events/?acontext=%7B%22event_action_history%22%3A[%7B%22mechanism%22%3A%22left_rail%22%2C%22surface%22%3A%22bookmark%22%7D]%2C%22ref_notif_type%22%3Anull%7D',
+    title: 'Talk for Writing 2 Day Introductory Workshop',
+    organizer: { id: 'org_auscycling', name: 'AusCycling Road & Esports' },
+    venue: {
+      id: null,
+      name: 'Online',
+      coordinates: { lat: -31.9505, lng: 115.8605 },
+      geohash: 'qd66hx000'
+    },
+    schedule: {
+      recurrence: 'none',
+      start_date: '2026-12-14',
+      start_time: null,
+      end_date: '2026-12-14',
+      end_time: null,
+      day_of_week: 1
+    },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    created_at: '2026-11-20T00:00:00.000Z'
+  });
+
+  const incomingFlagged = makeActivity({
+    id: 'organizer_website_2d0cbd1d66b3a02c',
+    source: 'organizer_website',
+    source_id: '2d0cbd1d66b3a02c',
+    source_url: 'https://www.facebook.com/events/?acontext=%7B%22event_action_history%22%3A[%7B%22extra_data%22%3A%22%22%2C%22mechanism%22%3A%22left_rail%22%2C%22surface%22%3A%22bookmark%22%7D%2C%7B%22extra_data%22%3A%22%22%2C%22mechanism%22%3A%22left_rail%22%2C%22surface%22%3A%22bookmark%22%7D]%2C%22ref_notif_type%22%3Anull%7D',
+    raw_source_url: 'https://www.facebook.com/events/?acontext=%7B%22event_action_history%22%3A[%7B%22extra_data%22%3A%22%22%2C%22mechanism%22%3A%22left_rail%22%2C%22surface%22%3A%22bookmark%22%7D%2C%7B%22extra_data%22%3A%22%22%2C%22mechanism%22%3A%22left_rail%22%2C%22surface%22%3A%22bookmark%22%7D]%2C%22ref_notif_type%22%3Anull%7D',
+    title: 'Talk for Writing 2 Day Introductory Workshop',
+    organizer: { id: 'org_waverley_68', name: '68 Waverley Community Spaces and Groups' },
+    venue: {
+      id: null,
+      name: 'Online',
+      coordinates: { lat: -31.9505, lng: 115.8605 },
+      geohash: 'qd66hx000'
+    },
+    schedule: {
+      recurrence: 'none',
+      start_date: '2026-12-14',
+      start_time: null,
+      end_date: '2026-12-14',
+      end_time: null,
+      day_of_week: 1
+    },
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'organizer_website_0065910316aa92ce',
+    created_at: '2026-11-21T00:00:00.000Z'
+  });
+
+  // 1. Ingestion-time deduplication auto-merges into existing survivor
+  const ingestRes = deduplicateActivities([incomingFlagged], [existingCandidate]);
+  assert.equal(ingestRes.stats.merged, 1);
+  assert.equal(ingestRes.stats.flaggedBorderline, 0);
+  assert.equal(ingestRes.activitiesToUpsert.length, 1);
+  assert.equal(ingestRes.activitiesToUpsert[0].id, 'organizer_website_0065910316aa92ce');
+  assert.deepEqual(ingestRes.activitiesToUpsert[0].source_keys, [
+    'organizer_website_0065910316aa92ce',
+    'organizer_website_2d0cbd1d66b3a02c'
+  ]);
+  assert.equal(ingestRes.activitiesToUpsert[0].duplicate_candidate_id, null);
+  assert.equal(ingestRes.activitiesToUpsert[0].review_reason, 'unmatched_venue');
+
+  // 2. CLI planActivityDeduplication merges when survivor or redundant had stale possible_duplicate flag
+  const plan = planActivityDeduplication([
+    {
+      ...existingCandidate,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'organizer_website_2d0cbd1d66b3a02c'
+    },
+    incomingFlagged
+  ]);
+  assert.equal(plan.clusters.length, 1);
+  assert.deepEqual(plan.activityIdsToDelete, ['organizer_website_2d0cbd1d66b3a02c']);
+  assert.equal(plan.borderlinePairs.length, 0);
+  assert.equal(plan.activitiesToUpdate.length, 1);
+  const updatedSurvivor = plan.activitiesToUpdate[0];
+  assert.equal(updatedSurvivor.id, 'organizer_website_0065910316aa92ce');
+  assert.equal(updatedSurvivor.duplicate_candidate_id, null);
+  assert.equal(updatedSurvivor.needs_review, true);
+  assert.equal(updatedSurvivor.review_reason, 'unmatched_venue');
+  assert.deepEqual(updatedSurvivor.source_keys, [
+    'organizer_website_0065910316aa92ce',
+    'organizer_website_2d0cbd1d66b3a02c'
+  ]);
+});
+
+test('Shared normalized URL with tracking params merges exact-title compatible-time duplicates, but keeps different titles or >60m apart distinct', () => {
+  const base = makeActivity({
+    id: 'organizer_website_u1',
+    source: 'organizer_website',
+    source_id: 'u1',
+    source_url: 'https://www.example.org.au/events/workshop/?utm_source=newsletter&fbclid=abc123',
+    raw_source_url: 'https://www.example.org.au/events/workshop/?utm_source=newsletter&fbclid=abc123',
+    title: 'Community Pottery Workshop',
+    organizer: { id: 'org_a', name: 'Org A' },
+    venue: { id: null, name: 'Fremantle Hall', coordinates: { lat: -32.0569, lng: 115.7439 }, geohash: 'qd63q0000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'none', start_date: '2026-12-15', start_time: '10:00', end_date: '2026-12-15', end_time: '12:00', day_of_week: 2 }
+  });
+
+  const sameEventDifferentTracking = makeActivity({
+    id: 'organizer_website_u2',
+    source: 'organizer_website',
+    source_id: 'u2',
+    source_url: 'https://example.org.au/events/workshop?utm_medium=social&acontext=%7B%22ref%22%3A1%7D',
+    raw_source_url: 'https://example.org.au/events/workshop?utm_medium=social&acontext=%7B%22ref%22%3A1%7D',
+    title: 'Community Pottery Workshop',
+    organizer: { id: 'org_b', name: 'Org B' },
+    venue: { id: null, name: 'Fremantle Community Centre', coordinates: { lat: -32.0569, lng: 115.7439 }, geohash: 'qd63q0000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'none', start_date: '2026-12-15', start_time: '10:15', end_date: '2026-12-15', end_time: '12:15', day_of_week: 2 }
+  });
+
+  const mergedRes = deduplicateActivities([sameEventDifferentTracking], [base]);
+  assert.equal(mergedRes.stats.merged, 1);
+  assert.equal(mergedRes.activitiesToUpsert[0].id, 'organizer_website_u1');
+
+  const differentTitleSameCalendar = makeActivity({
+    ...sameEventDifferentTracking,
+    id: 'organizer_website_u3',
+    source_id: 'u3',
+    title: 'Advanced Wheel Throwing'
+  });
+  const diffTitleRes = deduplicateActivities([differentTitleSameCalendar], [base]);
+  assert.equal(diffTitleRes.stats.merged, 0);
+  assert.equal(diffTitleRes.stats.distinct, 1);
+
+  const laterSessionSameCalendar = makeActivity({
+    ...sameEventDifferentTracking,
+    id: 'organizer_website_u4',
+    source_id: 'u4',
+    schedule: { recurrence: 'none', start_date: '2026-12-15', start_time: '14:00', end_date: '2026-12-15', end_time: '16:00', day_of_week: 2 }
+  });
+  const laterRes = deduplicateActivities([laterSessionSameCalendar], [base]);
+  assert.equal(laterRes.stats.merged, 0);
+  assert.equal(laterRes.stats.distinct, 1);
+});
+
+test('Both missing start_time at canonical venue auto-merges exact title, while one missing start_time remains borderline', () => {
+  const existingMissingTime = makeActivity({
+    id: 'council_nt1',
+    source: 'council',
+    source_id: 'nt1',
+    source_url: 'https://council.wa.gov.au/events/nt1',
+    raw_source_url: 'https://council.wa.gov.au/events/nt1',
+    title: 'Summer Twilight Market',
+    schedule: { recurrence: 'none', start_date: '2026-12-20', start_time: null, end_date: '2026-12-20', end_time: null, day_of_week: 0 }
+  });
+
+  const incomingMissingTime = makeActivity({
+    id: 'facebook_nt2',
+    source: 'facebook',
+    source_id: 'nt2',
+    source_url: 'https://www.facebook.com/events/99999/',
+    raw_source_url: 'https://www.facebook.com/events/99999/',
+    title: 'Summer Twilight Market',
+    organizer: { id: 'org_other', name: 'Other Org' },
+    schedule: { recurrence: 'none', start_date: '2026-12-20', start_time: null, end_date: '2026-12-20', end_time: null, day_of_week: 0 }
+  });
+
+  const bothMissingRes = deduplicateActivities([incomingMissingTime], [existingMissingTime]);
+  assert.equal(bothMissingRes.stats.merged, 1);
+  assert.equal(bothMissingRes.activitiesToUpsert[0].id, 'council_nt1');
+
+  const incomingWithTime = makeActivity({
+    ...incomingMissingTime,
+    id: 'facebook_nt3',
+    source_id: 'nt3',
+    schedule: { recurrence: 'none', start_date: '2026-12-20', start_time: '17:00', end_date: '2026-12-20', end_time: '20:00', day_of_week: 0 }
+  });
+  const oneMissingRes = deduplicateActivities([incomingWithTime], [existingMissingTime]);
+  assert.equal(oneMissingRes.stats.merged, 0);
+  assert.equal(oneMissingRes.stats.flaggedBorderline, 1);
+});
+
+test('Virtual/Online venue with exact title, same date, compatible time auto-merges even with different URLs and organizers', () => {
+  const onlineA = makeActivity({
+    id: 'eventbrite_on1',
+    source: 'eventbrite',
+    source_id: 'on1',
+    source_url: 'https://www.eventbrite.com.au/e/grant-writing-webinar-1',
+    raw_source_url: 'https://www.eventbrite.com.au/e/grant-writing-webinar-1',
+    title: 'Grant Writing Fundamentals',
+    organizer: { id: 'org_1', name: 'Org 1' },
+    venue: { id: null, name: 'Online', coordinates: { lat: -31.9505, lng: 115.8605 }, geohash: 'qd66hx000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'none', start_date: '2026-12-18', start_time: '12:00', end_date: '2026-12-18', end_time: '13:00', day_of_week: 5 }
+  });
+
+  const onlineB = makeActivity({
+    id: 'humanitix_on2',
+    source: 'humanitix',
+    source_id: 'on2',
+    source_url: 'https://events.humanitix.com/grant-writing-fundamentals',
+    raw_source_url: 'https://events.humanitix.com/grant-writing-fundamentals',
+    title: 'Grant Writing Fundamentals',
+    organizer: { id: 'org_2', name: 'Org 2' },
+    venue: { id: null, name: 'Online', coordinates: { lat: -31.9505, lng: 115.8605 }, geohash: 'qd66hx000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'none', start_date: '2026-12-18', start_time: '12:00', end_date: '2026-12-18', end_time: '13:00', day_of_week: 5 }
+  });
+
+  const res = deduplicateActivities([onlineB], [onlineA]);
+  assert.equal(res.stats.merged, 1);
+  assert.equal(res.activitiesToUpsert[0].id, 'eventbrite_on1');
+});
+
+test('Physical unmatched_venue with same venue name, exact title, different URLs and organizers flags as possible_duplicate without auto-merging', () => {
+  const physA = makeActivity({
+    id: 'organizer_website_p1',
+    source: 'organizer_website',
+    source_id: 'p1',
+    source_url: 'https://org1.org.au/events/pilates',
+    raw_source_url: 'https://org1.org.au/events/pilates',
+    title: 'Mat Pilates Community Class',
+    organizer: { id: 'org_1', name: 'Org 1' },
+    venue: { id: null, name: 'Subiaco Community Centre', coordinates: { lat: -31.948, lng: 115.826 }, geohash: 'qd66h0000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'none', start_date: '2026-12-19', start_time: '09:00', end_date: '2026-12-19', end_time: '10:00', day_of_week: 6 }
+  });
+
+  const physB = makeActivity({
+    id: 'facebook_p2',
+    source: 'facebook',
+    source_id: 'p2',
+    source_url: 'https://www.facebook.com/events/555555/',
+    raw_source_url: 'https://www.facebook.com/events/555555/',
+    title: 'Mat Pilates Community Class',
+    organizer: { id: 'org_2', name: 'Org 2' },
+    venue: { id: null, name: 'Subiaco Community Centre', coordinates: { lat: -31.948, lng: 115.826 }, geohash: 'qd66h0000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'none', start_date: '2026-12-19', start_time: '09:00', end_date: '2026-12-19', end_time: '10:00', day_of_week: 6 }
+  });
+
+  const res = deduplicateActivities([physB], [physA]);
+  assert.equal(res.stats.merged, 0);
+  assert.equal(res.stats.flaggedBorderline, 1);
+  assert.equal(res.activitiesToUpsert[0].review_reason, 'possible_duplicate');
+  assert.equal(res.activitiesToUpsert[0].duplicate_candidate_id, 'organizer_website_p1');
+});
+
+test('Multi-branch Activities in different Perth suburbs (e.g. Joondalup vs Claremont) stay distinct even with unmatched_venue, exact title, and same organizer', () => {
+  const claremontUnmatched = makeActivity({
+    id: 'organizer_website_1d11be7b8f120607',
+    source: 'organizer_website',
+    source_id: '1d11be7b8f120607',
+    source_url: 'https://www.atimartialarts.com.au/timetables/claremont',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/claremont',
+    title: 'Adults Taekwondo',
+    organizer: { id: 'org_ati_shared', name: 'ATI Martial Arts Scarborough' },
+    venue: {
+      id: null,
+      name: 'ATI Martial Arts Claremont',
+      coordinates: { lat: -31.9842, lng: 115.778 },
+      geohash: 'qd6650000'
+    },
+    schedule: { recurrence: 'weekly', start_date: null, start_time: null, end_date: null, end_time: null, day_of_week: 3 },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    created_at: '2026-11-20T00:00:00.000Z'
+  });
+
+  const joondalupMatched = makeActivity({
+    id: 'organizer_website_9f7e65cfd90dd470',
+    source: 'organizer_website',
+    source_id: '9f7e65cfd90dd470',
+    source_url: 'https://www.atimartialarts.com.au/timetables/joondalup',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/joondalup',
+    title: 'Adults Taekwondo',
+    organizer: { id: 'org_ati_shared', name: 'ATI Martial Arts Cloverdale & North Perth' },
+    venue: {
+      id: 'venue_ati_joondalup',
+      name: 'ATI Joondalup Floor 1',
+      google_place_id: 'ChIJ_joondalup',
+      coordinates: { lat: -31.7339, lng: 115.7657 },
+      geohash: 'qd67w0000'
+    },
+    schedule: { recurrence: 'weekly', start_date: null, start_time: '18:45', end_date: null, end_time: '19:45', day_of_week: 3 },
+    needs_review: false,
+    review_reason: null,
+    created_at: '2026-11-21T00:00:00.000Z'
+  });
+
+  // 1. Ingestion-time deduplication keeps them distinct (not merged, not flagged)
+  const ingestRes = deduplicateActivities([joondalupMatched], [claremontUnmatched]);
+  assert.equal(ingestRes.stats.merged, 0);
+  assert.equal(ingestRes.stats.flaggedBorderline, 0);
+  assert.equal(ingestRes.stats.distinct, 1);
+  assert.equal(ingestRes.activitiesToUpsert[0].review_reason, null);
+  assert.equal(ingestRes.activitiesToUpsert[0].duplicate_candidate_id, undefined);
+
+  // 2. CLI planActivityDeduplication clears a pre-existing stale possible_duplicate flag
+  const staleFlaggedJoondalup = {
+    ...joondalupMatched,
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: claremontUnmatched.id
+  };
+  const plan = planActivityDeduplication([claremontUnmatched, staleFlaggedJoondalup]);
+  assert.equal(plan.clusters.length, 0);
+  assert.equal(plan.borderlinePairs.length, 0);
+  assert.equal(plan.stats.staleFlagsCleared, 1);
+  assert.equal(plan.activitiesToUpdate.length, 1);
+  assert.equal(plan.activitiesToUpdate[0].id, staleFlaggedJoondalup.id);
+  assert.equal(plan.activitiesToUpdate[0].needs_review, false);
+  assert.equal(plan.activitiesToUpdate[0].review_reason, null);
+  assert.equal(plan.activitiesToUpdate[0].duplicate_candidate_id, null);
+});
+
+test('Conflicting branch URL paths or canonical coordinates vs explicit suburb keep Activities distinct, while same suburb or generic Perth still flag borderline', () => {
+  const urlBranchA = makeActivity({
+    id: 'organizer_website_url_j',
+    source: 'organizer_website',
+    source_id: 'url_j',
+    source_url: 'https://www.atimartialarts.com.au/timetables/joondalup',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/joondalup',
+    title: 'Adults Taekwondo',
+    organizer: { id: 'org_ati', name: 'ATI Martial Arts' },
+    venue: { id: null, name: 'ATI Martial Arts', coordinates: { lat: -31.9505, lng: 115.8605 }, geohash: 'qd66hx000' },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'weekly', start_date: null, start_time: '18:45', end_date: null, end_time: null, day_of_week: 3 }
+  });
+
+  const urlBranchB = makeActivity({
+    ...urlBranchA,
+    id: 'organizer_website_url_c',
+    source_id: 'url_c',
+    source_url: 'https://www.atimartialarts.com.au/timetables/claremont',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/claremont'
+  });
+
+  const urlRes = deduplicateActivities([urlBranchB], [urlBranchA]);
+  assert.equal(urlRes.stats.merged, 0);
+  assert.equal(urlRes.stats.flaggedBorderline, 0);
+  assert.equal(urlRes.stats.distinct, 1);
+
+  // Canonical venue with no suburb in name (HBF Arena in Joondalup) vs unmatched Claremont venue
+  const canonicalJoondalup = makeActivity({
+    id: 'organizer_website_hbf',
+    source: 'organizer_website',
+    source_id: 'hbf',
+    source_url: 'https://example.org/classes/1',
+    raw_source_url: 'https://example.org/classes/1',
+    title: 'Adults Taekwondo',
+    organizer: { id: 'org_ati', name: 'ATI Martial Arts' },
+    venue: {
+      id: 'venue_hbf_arena',
+      name: 'HBF Arena',
+      google_place_id: 'ChIJ_hbf_arena',
+      coordinates: { lat: -31.7339, lng: 115.7657 },
+      geohash: 'qd67w0000'
+    },
+    schedule: { recurrence: 'weekly', start_date: null, start_time: '18:45', end_date: null, end_time: null, day_of_week: 3 }
+  });
+  const unmatchedClaremont = makeActivity({
+    ...urlBranchB,
+    id: 'organizer_website_claremont_2',
+    source_id: 'claremont_2',
+    venue: { id: null, name: 'ATI Martial Arts Claremont', coordinates: { lat: -31.9505, lng: 115.8605 }, geohash: 'qd66hx000' }
+  });
+
+  const coordVsSuburbRes = deduplicateActivities([unmatchedClaremont], [canonicalJoondalup]);
+  assert.equal(coordVsSuburbRes.stats.merged, 0);
+  assert.equal(coordVsSuburbRes.stats.flaggedBorderline, 0);
+  assert.equal(coordVsSuburbRes.stats.distinct, 1);
+
+  // Same suburb (Joondalup) with organizer name mentioning another suburb (Cloverdale & North Perth) still flags borderline
+  const joondalupUnmatched = makeActivity({
+    ...unmatchedClaremont,
+    id: 'organizer_website_joondalup_u',
+    source_id: 'joondalup_u',
+    source_url: 'https://www.atimartialarts.com.au/timetables/joondalup-2',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/joondalup-2',
+    organizer: { id: 'org_ati', name: 'ATI Martial Arts Cloverdale & North Perth' },
+    venue: { id: null, name: 'ATI Martial Arts Joondalup', coordinates: { lat: -31.7339, lng: 115.7657 }, geohash: 'qd67w0000' }
+  });
+  const sameSuburbRes = deduplicateActivities([joondalupUnmatched], [canonicalJoondalup]);
+  assert.equal(sameSuburbRes.stats.flaggedBorderline, 1);
+
+  // Generic "Perth" venue name does not falsely conflict with a specific suburb
+  const perthGeneric = makeActivity({
+    ...unmatchedClaremont,
+    id: 'organizer_website_perth_gen',
+    source_id: 'perth_gen',
+    source_url: 'https://www.atimartialarts.com.au/timetable',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetable',
+    venue: { id: null, name: 'ATI Martial Arts Perth', coordinates: { lat: -31.9505, lng: 115.8605 }, geohash: 'qd66hx000' }
+  });
+  const genericPerthRes = deduplicateActivities([perthGeneric], [unmatchedClaremont]);
+  assert.equal(genericPerthRes.stats.flaggedBorderline, 1);
+});
+
+test('planActivityDeduplication preserves remaining review reasons when clearing a stale possible_duplicate flag', () => {
+  const claremont = makeActivity({
+    id: 'organizer_website_stale_c',
+    source: 'organizer_website',
+    source_id: 'stale_c',
+    source_url: 'https://www.atimartialarts.com.au/timetables/claremont',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/claremont',
+    title: 'Adults Taekwondo',
+    venue: { id: 'venue_claremont', name: 'ATI Claremont', google_place_id: 'ChIJ_c', coordinates: { lat: -31.9842, lng: 115.778 }, geohash: 'qd6650000' },
+    schedule: { recurrence: 'weekly', start_date: null, start_time: '18:45', end_date: null, end_time: null, day_of_week: 3 },
+    needs_review: false,
+    review_reason: null
+  });
+
+  const joondalupMissingTime = makeActivity({
+    id: 'organizer_website_stale_j',
+    source: 'organizer_website',
+    source_id: 'stale_j',
+    source_url: 'https://www.atimartialarts.com.au/timetables/joondalup',
+    raw_source_url: 'https://www.atimartialarts.com.au/timetables/joondalup',
+    title: 'Adults Taekwondo',
+    venue: { id: 'venue_joondalup', name: 'ATI Joondalup', google_place_id: 'ChIJ_j', coordinates: { lat: -31.7339, lng: 115.7657 }, geohash: 'qd67w0000' },
+    schedule: { recurrence: 'weekly', start_date: null, start_time: null, end_date: null, end_time: null, day_of_week: 3 },
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: claremont.id
+  });
+
+  const plan = planActivityDeduplication([claremont, joondalupMissingTime]);
+  assert.equal(plan.stats.staleFlagsCleared, 1);
+  assert.equal(plan.activitiesToUpdate.length, 1);
+  assert.equal(plan.activitiesToUpdate[0].duplicate_candidate_id, null);
+  assert.equal(plan.activitiesToUpdate[0].needs_review, true);
+  assert.equal(plan.activitiesToUpdate[0].review_reason, 'missing_start_time');
+});
+
 
 
 

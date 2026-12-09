@@ -15,6 +15,39 @@ const VENUE_UNCERTAIN_EXACT_KM = 5.0;
 const VENUE_UNCERTAIN_PARTIAL_KM = 2.5;
 const VENUE_UNCERTAIN_CLOSE_KM = 0.15;
 
+const TRAILING_PAREN_SUB_SPACE_RE = /\s*\(\s*(?:(?:main|upper|lower|ground|first|second|third|upstairs|downstairs|mezzanine)\s+)?(?:floor|level|room|studio|court|mat|ring|lane|hall|foyer|deck|turf|poolside|area|zone)(?:\s+#?[a-z0-9]{1,4})?\s*\)\s*$/i;
+const TRAILING_DELIMITED_SUB_SPACE_RE = /\s*(?:[-–—/|,]|\bat\b)\s*(?:(?:(?:main|upper|lower|ground|first|second|third)\s+)?(?:floor|level|room|studio|court|mat|ring|lane|hall|foyer|deck|turf|poolside|area|zone)(?:\s+#?[a-z0-9]{1,4})?|upstairs|downstairs|mezzanine|ground\s+floor|first\s+floor|second\s+floor)\s*$/i;
+const TRAILING_NUMBERED_SUB_SPACE_RE = /\s+(?:floor|level|room|studio|court|mat|ring|lane|hall)\s+(?:#?\d+[a-z]?|[a-z]\d+|[a-d])\s*$/i;
+const LEADING_SUB_SPACE_RE = /^(?:(?:room|studio|floor|level|court|mat|ring|lane|hall)\s+#?[a-z0-9]{1,4}(?:\s+(?:and|&)\s+[^,-]+?)?)(?:\s*[-–—,/|]\s*|\s+at\s+)/i;
+
+/**
+ * Strips leading or trailing sub-space qualifiers (e.g. "- Floor 1", "Floor 1",
+ * "Room B1, ...", "(Studio 2)") from a Venue name while preserving genuine
+ * facility names like "Kalamunda Community Hall".
+ *
+ * @param {string} [name='']
+ * @returns {string}
+ */
+export function stripVenueSubSpace(name = '') {
+  const original = String(name || '').trim();
+  if (!original) return '';
+
+  let cleaned = original;
+  for (let i = 0; i < 3; i++) {
+    const prev = cleaned;
+    cleaned = cleaned
+      .replace(TRAILING_PAREN_SUB_SPACE_RE, '')
+      .replace(TRAILING_DELIMITED_SUB_SPACE_RE, '')
+      .replace(TRAILING_NUMBERED_SUB_SPACE_RE, '')
+      .replace(LEADING_SUB_SPACE_RE, '')
+      .replace(/[\s\-–—,/|]+$/g, '')
+      .trim();
+    if (cleaned === prev) break;
+  }
+
+  return slugify(cleaned) ? cleaned : original;
+}
+
 export function tokenizeNormalized(name = '') {
   const slug = slugify(name);
   if (!slug) return [];
@@ -63,7 +96,7 @@ function hasValidCoords(coords) {
  * @returns {{ status: 'matched' | 'uncertain' | 'unmatched', candidate: object | null }}
  */
 export function matchVenueCandidate(rawVenue = {}, venuesCatalog = []) {
-  const rawName = String(rawVenue?.name || '').trim();
+  const rawName = stripVenueSubSpace(rawVenue?.name || '');
   const rawSlug = slugify(rawName);
   const rawTokens = tokenizeNormalized(rawName);
   const rawCoords = rawVenue?.coordinates;
@@ -129,8 +162,9 @@ export function matchVenueCandidate(rawVenue = {}, venuesCatalog = []) {
  * @returns {{ status: 'matched' | 'uncertain' | 'unmatched', candidate: object | null }}
  */
 export function matchVenueByNameOnly(venueName, venuesCatalog = []) {
-  const targetSlug = slugify(venueName);
-  const targetTokens = tokenizeNormalized(venueName);
+  const normalizedName = stripVenueSubSpace(venueName);
+  const targetSlug = slugify(normalizedName);
+  const targetTokens = tokenizeNormalized(normalizedName);
   if (!targetSlug || targetTokens.length === 0 || !Array.isArray(venuesCatalog) || venuesCatalog.length === 0) {
     return { status: 'unmatched', candidate: null };
   }
@@ -141,6 +175,25 @@ export function matchVenueByNameOnly(venueName, venuesCatalog = []) {
   }
   if (exactMatches.length > 1) {
     return { status: 'uncertain', candidate: exactMatches[0] };
+  }
+
+  // Disambiguate multi-branch venues sharing a brand name (e.g. "ATI Martial Arts"
+  // in Joondalup vs Claremont) when targetTokens are fully covered by name + address.
+  const addressQualifiedMatches = [];
+  for (const candidate of venuesCatalog) {
+    if (!candidate || !candidate.name || !candidate.address) continue;
+    const candNameTokens = tokenizeNormalized(candidate.name);
+    const nameSim = computeTokenSimilarity(targetTokens, candNameTokens);
+    if (nameSim.sharedCount < 1) continue;
+    const combinedTokens = tokenizeNormalized(`${candidate.name} ${candidate.address}`);
+    const combinedSet = new Set(combinedTokens);
+    const allTargetInCombined = targetTokens.length >= 2 && targetTokens.every(t => combinedSet.has(t));
+    if (allTargetInCombined && (nameSim.allSmallerContained || nameSim.sharedCount >= 2)) {
+      addressQualifiedMatches.push({ candidate, score: nameSim.sharedCount * 10 + nameSim.jaccard * 5 });
+    }
+  }
+  if (addressQualifiedMatches.length === 1) {
+    return { status: 'matched', candidate: addressQualifiedMatches[0].candidate };
   }
 
   let best = null;

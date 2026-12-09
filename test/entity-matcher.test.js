@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   matchVenueCandidate,
+  matchVenueByNameOnly,
   matchOrganizerCandidate,
-  reconcileListingWithCatalog
+  reconcileListingWithCatalog,
+  stripVenueSubSpace
 } from '../src/entity-matcher.js';
 
 const VENUES_CATALOG = [
@@ -209,4 +211,66 @@ test('Entity Matcher: reconcileListingWithCatalog sets canonical links, needs_re
 
   assert.equal(newOrg.needs_review, true);
   assert.equal(newOrg.review_reason, 'crawler_created');
+});
+
+test('Entity Matcher (ADR 0020): stripVenueSubSpace strips room/floor/studio qualifiers while preserving real facility names', () => {
+  assert.equal(stripVenueSubSpace('ATI Martial Arts Joondalup - Floor 1'), 'ATI Martial Arts Joondalup');
+  assert.equal(stripVenueSubSpace('ATI Joondalup Floor 1'), 'ATI Joondalup');
+  assert.equal(stripVenueSubSpace('ATI Martial Arts Joondalup (Floor 2)'), 'ATI Martial Arts Joondalup');
+  assert.equal(stripVenueSubSpace('Room B1, Kalamunda Christian School'), 'Kalamunda Christian School');
+  assert.equal(stripVenueSubSpace('Room 1 and playground at Kalamunda Christian School'), 'Kalamunda Christian School');
+  assert.equal(stripVenueSubSpace('HBF Arena - Court 3'), 'HBF Arena');
+  assert.equal(stripVenueSubSpace('Scarborough Sportsmans Club - Main Hall'), 'Scarborough Sportsmans Club');
+
+  // Must preserve legitimate facility names
+  assert.equal(stripVenueSubSpace('Kalamunda Community Hall'), 'Kalamunda Community Hall');
+  assert.equal(stripVenueSubSpace('Stirling Leisure Centres - Terry Tyzack Aquatic Centre'), 'Stirling Leisure Centres - Terry Tyzack Aquatic Centre');
+  assert.equal(stripVenueSubSpace('Floor 1'), 'Floor 1');
+
+  const catalogWithAti = [
+    ...VENUES_CATALOG,
+    {
+      id: 'venue_ati_martial_arts_joondalup_qd67h2',
+      name: 'ATI Martial Arts Joondalup',
+      coordinates: { lat: -31.7429, lng: 115.7617 },
+      geohash: 'qd67h2abc',
+      google_place_id: 'ChIJAtiJoondalup'
+    }
+  ];
+
+  const byName = matchVenueByNameOnly('ATI Martial Arts Joondalup - Floor 1', catalogWithAti);
+  assert.equal(byName.status, 'matched');
+  assert.equal(byName.candidate.id, 'venue_ati_martial_arts_joondalup_qd67h2');
+
+  const withCoords = matchVenueCandidate(
+    { name: 'ATI Martial Arts Joondalup - Floor 1', coordinates: { lat: -31.7430, lng: 115.7618 } },
+    catalogWithAti
+  );
+  assert.equal(withCoords.status, 'matched');
+  assert.equal(withCoords.candidate.id, 'venue_ati_martial_arts_joondalup_qd67h2');
+
+  // Disambiguates multi-branch venues sharing the same brand name using candidate.address
+  const multiBranchCatalog = [
+    {
+      id: 'venue_ati_martial_arts_qd676j',
+      name: 'ATI Martial Arts',
+      address: '2/10 Mercer Ln, Joondalup WA 6027, Australia',
+      coordinates: { lat: -31.7429, lng: 115.7617 },
+      geohash: 'qd676jabc'
+    },
+    {
+      id: 'venue_ati_martial_arts_qd664e',
+      name: 'ATI Martial Arts',
+      address: '5/20 Graylands Rd, Claremont WA 6010, Australia',
+      coordinates: { lat: -31.9756, lng: 115.7828 },
+      geohash: 'qd664eabc'
+    }
+  ];
+  const joondalupBranch = matchVenueByNameOnly('ATI Martial Arts Joondalup - Floor 1', multiBranchCatalog);
+  assert.equal(joondalupBranch.status, 'matched');
+  assert.equal(joondalupBranch.candidate.id, 'venue_ati_martial_arts_qd676j');
+
+  const claremontBranch = matchVenueByNameOnly('ATI Martial Arts Claremont', multiBranchCatalog);
+  assert.equal(claremontBranch.status, 'matched');
+  assert.equal(claremontBranch.candidate.id, 'venue_ati_martial_arts_qd664e');
 });

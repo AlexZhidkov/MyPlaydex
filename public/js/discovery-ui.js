@@ -147,28 +147,40 @@ export function sanitizeHttpUrl(rawUrl) {
  * @returns {string} Outbound Google Maps URL
  */
 export function createOutboundDirectionsUrl(venue = {}) {
-  const name = venue.name || "Sports Venue";
-  const placeId =
-    typeof venue.google_place_id === "string"
-      ? venue.google_place_id.trim()
-      : "";
+  const name = trimmedString(venue.name);
+  const address = trimmedString(venue.address);
+  const placeId = trimmedString(venue.google_place_id);
   if (placeId) {
-    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(name)}&query_place_id=${encodeURIComponent(placeId)}`;
+    return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(name || address || "Sports Venue")}&query_place_id=${encodeURIComponent(placeId)}`;
   }
 
-  const coords =
+  const rawCoords =
     venue.coordinates ||
     (venue.lat !== undefined && venue.lng !== undefined ? venue : null);
+  const coords =
+    rawCoords &&
+    typeof rawCoords.lat === "number" &&
+    Number.isFinite(rawCoords.lat) &&
+    typeof rawCoords.lng === "number" &&
+    Number.isFinite(rawCoords.lng)
+      ? rawCoords
+      : null;
 
-  let query = name;
-  if (
-    coords &&
-    typeof coords.lat === "number" &&
-    typeof coords.lng === "number"
-  ) {
-    query = `${name} ${coords.lat},${coords.lng}`;
-  } else if (venue.address) {
-    query = `${name}, ${venue.address}`;
+  let query = "";
+  if (name) {
+    if (coords) {
+      query = `${name} ${coords.lat},${coords.lng}`;
+    } else if (address) {
+      query = `${name}, ${address}`;
+    } else {
+      query = name;
+    }
+  } else if (coords) {
+    query = `${coords.lat},${coords.lng}`;
+  } else if (address) {
+    query = address;
+  } else {
+    return "";
   }
 
   return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
@@ -520,6 +532,34 @@ function normalizeDisplayCostLabel(raw = "") {
   return /^see listing details$/i.test(trimmed) ? "" : trimmed;
 }
 
+function resolveActivityVenueDisplay(activity = {}) {
+  const venue = activity.venue || {};
+  const titleNorm = trimmedString(activity.title).toLowerCase();
+  const hasCanonicalVenue =
+    Boolean(trimmedString(venue.id)) || Boolean(trimmedString(venue.google_place_id));
+
+  const rawName = trimmedString(venue.name);
+  const rawAddress = trimmedString(venue.address);
+  const effectiveName =
+    rawName && (hasCanonicalVenue || rawName.toLowerCase() !== titleNorm)
+      ? rawName
+      : "";
+  const effectiveAddress =
+    rawAddress && (hasCanonicalVenue || rawAddress.toLowerCase() !== titleNorm)
+      ? rawAddress
+      : "";
+
+  const directionsUrl = createOutboundDirectionsUrl({
+    ...venue,
+    name: effectiveName,
+    address: effectiveAddress,
+  });
+  const label =
+    effectiveName || effectiveAddress || (directionsUrl ? "View on map" : "");
+
+  return { directionsUrl, label };
+}
+
 /**
  * Renders a 4-Tier Activity card HTML string.
  *
@@ -542,9 +582,8 @@ export function renderActivityCard(activity = {}, referenceDate = new Date(), op
 
   const scheduleText = formatScheduleText(activity.schedule, referenceDate);
   const description = trimmedString(activity.description);
-  const venue = activity.venue || {};
   const organizer = activity.organizer || activity.club || {};
-  const directionsUrl = createOutboundDirectionsUrl(venue);
+  const { directionsUrl, label: venueLabel } = resolveActivityVenueDisplay(activity);
   const safeSourceUrl = sanitizeHttpUrl(activity.source_url);
   const isVerified = activity.verified !== false && Boolean(safeSourceUrl);
   const unverifiedBadge = !isVerified
@@ -577,7 +616,7 @@ export function renderActivityCard(activity = {}, referenceDate = new Date(), op
 
       <!-- Tier 3: Venue (Outbound Google Maps), Organizer -->
       <div class="card-tier card-tier-3">
-        ${renderMapsRow(directionsUrl, venue.name || "Venue location")}
+        ${venueLabel ? renderMapsRow(directionsUrl, venueLabel) : ""}
         ${organizer.name ? `<div class="card-organizer-row">${ICON_USERS} <span class="organizer-name">${escapeHtml(organizer.name)}</span></div>` : ""}
       </div>
       ${isVerified ? renderSecondarySourcesRow(activity.sources, safeSourceUrl) : ""}

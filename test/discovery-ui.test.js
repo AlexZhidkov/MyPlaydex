@@ -1189,4 +1189,60 @@ test('From-date filter UI: renderActiveDateFilterChip formats DD/MM/YYYY and ren
   assert.ok(chipHtml.includes('data-action="clear-from-date"'), 'Must include clear-from-date action');
 });
 
+test('createOutboundDirectionsUrl handles missing venue name with coordinates and empty venues', () => {
+  assert.equal(
+    createOutboundDirectionsUrl({ name: '', coordinates: { lat: -31.8546163, lng: 115.8934389 } }),
+    'https://www.google.com/maps/search/?api=1&query=-31.8546163%2C115.8934389'
+  );
+  assert.equal(createOutboundDirectionsUrl({ name: '' }), '');
+  assert.equal(
+    createOutboundDirectionsUrl({
+      name: '',
+      google_place_id: 'ChIJ_abc_123',
+      coordinates: { lat: -31.8546163, lng: 115.8934389 }
+    }),
+    'https://www.google.com/maps/search/?api=1&query=Sports%20Venue&query_place_id=ChIJ_abc_123'
+  );
+});
+
+test('renderActivityCard suppresses duplicate title-as-venue when venue is unlinked and falls back to coordinate map link', () => {
+  const unlinkedHtml = renderActivityCard({
+    id: 'act_boxing_dup',
+    title: 'BOX n BURN',
+    source_url: 'https://competitiveboxing.com.au/timetable',
+    verified: true,
+    schedule: { recurrence: 'weekly', day_of_week: 1 },
+    venue: {
+      id: null,
+      name: 'BOX n BURN',
+      coordinates: { lat: -31.8546163, lng: 115.8934389 }
+    },
+    organizer: {
+      id: 'org_comp_boxing',
+      name: 'COMPETITIVE BOXING AND FITNESS PTY LTD'
+    }
+  });
+
+  assert.ok(unlinkedHtml.includes('View on map'), 'Must render neutral map label instead of duplicating title');
+  assert.ok(
+    unlinkedHtml.includes('href="https://www.google.com/maps/search/?api=1&amp;query=-31.8546163%2C115.8934389"'),
+    'Must open Google Maps at exact coordinates instead of searching for class title'
+  );
+  assert.equal((unlinkedHtml.match(/BOX n BURN/g) || []).length, 1, 'Activity title must appear only once on the card');
+
+  const canonicalHtml = renderActivityCard({
+    id: 'act_canonical_match',
+    title: 'Kings Park',
+    source_url: 'https://example.com/kings-park',
+    verified: true,
+    schedule: { recurrence: 'weekly', day_of_week: 1 },
+    venue: {
+      id: 'venue_kings_park',
+      name: 'Kings Park',
+      coordinates: { lat: -31.9615, lng: 115.8435 }
+    }
+  });
+  assert.equal((canonicalHtml.match(/Kings Park/g) || []).length, 2, 'Canonical venue matching title still renders in venue row');
+});
+
 

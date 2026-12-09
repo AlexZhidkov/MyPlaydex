@@ -145,6 +145,250 @@ function normalizeSourceComparisonUrl(rawUrl) {
   }
 }
 
+const TRACKING_QUERY_PARAMS = new Set([
+  'fbclid',
+  'gclid',
+  'dclid',
+  'msclkid',
+  'mc_cid',
+  'mc_eid',
+  'igshid',
+  'acontext',
+  'ref',
+  'ref_notif_type',
+  'mibextid',
+  'action_history',
+  '__tn__'
+]);
+
+const VIRTUAL_VENUE_NAME_REGEX = /^(?:online|online[\s-]+event|virtual|virtual[\s-]+event|zoom|webinar|livestream)$/i;
+
+function normalizeUrlForDuplicateComparison(rawUrl) {
+  if (typeof rawUrl !== 'string') return '';
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    parsed.hash = '';
+    const host = parsed.host.toLowerCase().replace(/^www\./, '');
+    const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const lowerKey = key.toLowerCase();
+      if (
+        TRACKING_QUERY_PARAMS.has(lowerKey) ||
+        lowerKey.startsWith('utm_') ||
+        lowerKey.startsWith('__cft__')
+      ) {
+        parsed.searchParams.delete(key);
+      }
+    }
+    parsed.searchParams.sort();
+    return `${parsed.protocol}//${host}${pathname}${parsed.search}`;
+  } catch {
+    return '';
+  }
+}
+
+function collectNormalizedSourceUrls(activity = {}) {
+  const urls = new Set();
+  const candidates = [activity.source_url, activity.raw_source_url];
+  for (const ref of extractSourceReferences(activity)) {
+    candidates.push(ref.source_url, ref.raw_source_url);
+  }
+  for (const raw of candidates) {
+    const normalized = normalizeUrlForDuplicateComparison(raw);
+    if (normalized) {
+      urls.add(normalized);
+    }
+  }
+  return urls;
+}
+
+function hasSharedNormalizedSourceUrl(a, b) {
+  const urlsA = collectNormalizedSourceUrls(a);
+  if (urlsA.size === 0) return false;
+  const urlsB = collectNormalizedSourceUrls(b);
+  for (const url of urlsA) {
+    if (urlsB.has(url)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function normalizeVenueNameForDedup(name) {
+  return typeof name === 'string' ? slugify(name) : '';
+}
+
+function isVirtualOrOnlineVenueName(name) {
+  return typeof name === 'string' && VIRTUAL_VENUE_NAME_REGEX.test(name.trim());
+}
+
+const CONFLICTING_SUBURB_MIN_DISTANCE_KM = 2.0;
+const CONFLICTING_COORD_TO_SUBURB_MIN_DISTANCE_KM = 3.0;
+
+const SPECIFIC_PERTH_SUBURB_MATCHERS = (() => {
+  const seen = new Set();
+  const entries = [];
+  for (const suburb of PERTH_SUBURBS) {
+    const lowerName = String(suburb?.name || '').trim().toLowerCase();
+    // Exclude generic "Perth" (metro city name frequently mixed with specific suburbs)
+    if (!lowerName || lowerName === 'perth' || seen.has(lowerName)) continue;
+    seen.add(lowerName);
+    const escaped = lowerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    entries.push({
+      suburb,
+      key: lowerName,
+      regex: new RegExp(`\\b${escaped}\\b`, 'gi')
+    });
+  }
+  return entries.sort((a, b) => b.key.length - a.key.length);
+})();
+
+function extractSuburbsFromText(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  let working = text.toLowerCase();
+  const found = [];
+  const foundKeys = new Set();
+
+  for (const matcher of SPECIFIC_PERTH_SUBURB_MATCHERS) {
+    matcher.regex.lastIndex = 0;
+    if (!matcher.regex.test(working)) continue;
+    if (!foundKeys.has(matcher.key)) {
+      foundKeys.add(matcher.key);
+      found.push(matcher.suburb);
+    }
+    matcher.regex.lastIndex = 0;
+    working = working.replace(matcher.regex, match => ' '.repeat(match.length));
+  }
+
+  return found;
+}
+
+function extractUrlPathText(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return decodeURIComponent(parsed.pathname).replace(/[/\-_]+/g, ' ');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Extracts explicit Greater Perth suburbs (excluding generic "Perth") from an Activity's
+ * venue metadata (`venue.suburb`, then `venue.name` + `venue.address`), falling back to
+ * source URL path segments (e.g. `/timetables/joondalup`) when venue fields name no suburb.
+ * Never reads `organizer.name`, which may reflect a different branch or headquarters.
+ *
+ * @param {object} [activity={}]
+ * @returns {Array<{ name: string, postcode: string, lat: number, lng: number }>}
+ */
+function extractExplicitVenueSuburbs(activity = {}) {
+  const fromSuburbField = extractSuburbsFromText(activity.venue?.suburb);
+  if (fromSuburbField.length > 0) {
+    return fromSuburbField;
+  }
+
+  const venueText = [activity.venue?.name, activity.venue?.address]
+    .filter(v => typeof v === 'string' && v.trim())
+    .join(' ');
+  const fromVenueText = extractSuburbsFromText(venueText);
+  if (fromVenueText.length > 0) {
+    return fromVenueText;
+  }
+
+  const urlCandidates = [activity.source_url, activity.raw_source_url];
+  for (const ref of extractSourceReferences(activity)) {
+    urlCandidates.push(ref.source_url, ref.raw_source_url);
+  }
+  const urlPathText = urlCandidates.map(extractUrlPathText).filter(Boolean).join(' ');
+  return extractSuburbsFromText(urlPathText);
+}
+
+function hasConflictingActivityLocations(a, b, fallbackA, fallbackB) {
+  const suburbsA = extractExplicitVenueSuburbs(a);
+  const suburbsB = extractExplicitVenueSuburbs(b);
+
+  if (suburbsA.length > 0 && suburbsB.length > 0) {
+    let minDistKm = Infinity;
+    for (const subA of suburbsA) {
+      for (const subB of suburbsB) {
+        if (subA.name.toLowerCase() === subB.name.toLowerCase()) {
+          return false;
+        }
+        const distKm = calculateDistanceKm(subA, subB);
+        if (distKm < minDistKm) {
+          minDistKm = distKm;
+        }
+      }
+    }
+    if (minDistKm > CONFLICTING_SUBURB_MIN_DISTANCE_KM) {
+      return true;
+    }
+  }
+
+  if (!fallbackA && hasValidCoordinates(a.venue?.coordinates) && suburbsB.length > 0) {
+    const minDistKm = Math.min(...suburbsB.map(subB => calculateDistanceKm(a.venue.coordinates, subB)));
+    if (minDistKm > CONFLICTING_COORD_TO_SUBURB_MIN_DISTANCE_KM) {
+      return true;
+    }
+  }
+
+  if (!fallbackB && hasValidCoordinates(b.venue?.coordinates) && suburbsA.length > 0) {
+    const minDistKm = Math.min(...suburbsA.map(subA => calculateDistanceKm(b.venue.coordinates, subA)));
+    if (minDistKm > CONFLICTING_COORD_TO_SUBURB_MIN_DISTANCE_KM) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function resolveRemainingReviewReason(doc) {
+  if (doc?.review_reason && doc.review_reason !== 'possible_duplicate') {
+    return doc.review_reason;
+  }
+  if (doc?.venue?.resolution_status === 'unmatched') return 'unmatched_venue';
+  if (doc?.venue?.resolution_status === 'fallback_centroid') return 'fallback_venue';
+  if (doc?.organizer?.resolution_status === 'unmatched') return 'unmatched_organizer';
+  if (doc?.organizer?.resolution_status === 'uncertain') return 'uncertain_organizer_match';
+  if (isFallbackVenueOrCentroid({ ...doc, review_reason: null })) return 'unmatched_venue';
+  if (!doc?.schedule?.start_time) return 'missing_start_time';
+  return null;
+}
+
+/**
+ * Clears `possible_duplicate` metadata on an Activity, only clearing `needs_review`
+ * when no other review reason applies.
+ *
+ * @param {object} doc
+ * @returns {object}
+ */
+export function clearPossibleDuplicateFlag(doc) {
+  const next = {
+    ...doc,
+    duplicate_candidate_id: null,
+    duplicate_review: null
+  };
+
+  if (doc?.needs_review === false) {
+    next.needs_review = false;
+    next.review_reason = null;
+    return next;
+  }
+
+  const remainingReason = resolveRemainingReviewReason(doc);
+  if (remainingReason) {
+    next.needs_review = true;
+    next.review_reason = remainingReason;
+  } else {
+    next.needs_review = false;
+    next.review_reason = null;
+  }
+  return next;
+}
+
 /**
  * Reconciles existing `recurrence: 'weekly'` Activity records against cleanly
  * re-scraped `organizer_website` and PDF `Source Reference` URLs.
@@ -370,6 +614,10 @@ function evaluateCandidateMatch(incoming, candidate) {
       (incoming.venue?.google_place_id && candidate.venue?.google_place_id && incoming.venue.google_place_id === candidate.venue.google_place_id))
   );
 
+  if (!sameCanonicalVenue && hasConflictingActivityLocations(incoming, candidate, fallbackA, fallbackB)) {
+    return { action: 'keep', reason: 'different_location', score: 0 };
+  }
+
   let nonFallbackDistanceMeters = Infinity;
   if (!fallbackA && !fallbackB && hasValidCoordinates(incoming.venue?.coordinates) && hasValidCoordinates(candidate.venue?.coordinates)) {
     nonFallbackDistanceMeters = calculateDistanceKm(
@@ -390,7 +638,16 @@ function evaluateCandidateMatch(incoming, candidate) {
   const weakTitle = jaccard >= 0.25;
   const sameOrg = isCanonicalOrganizerMatch(incoming, candidate);
 
-  if (timeDiff !== null && timeDiff <= 30 && within250m && (strongTitle || (sameOrg && moderateTitle))) {
+  const bothMissingStartTime = minA === null && minB === null;
+  const timesWithin30 = timeDiff !== null && timeDiff <= 30;
+  const timesCompatibleForExactMerge = timesWithin30 || bothMissingStartTime;
+  const venueNameA = normalizeVenueNameForDedup(incoming.venue?.name);
+  const venueNameB = normalizeVenueNameForDedup(candidate.venue?.name);
+  const sameNormalizedVenueName = venueNameA !== '' && venueNameA === venueNameB;
+  const bothVirtualVenue = sameNormalizedVenueName && isVirtualOrOnlineVenueName(incoming.venue?.name);
+  const sharedNormalizedUrl = exactNormalizedTitle && hasSharedNormalizedSourceUrl(incoming, candidate);
+
+  if (timesWithin30 && within250m && (strongTitle || (sameOrg && moderateTitle))) {
     return {
       action: 'merge',
       reason: 'high_confidence',
@@ -398,10 +655,21 @@ function evaluateCandidateMatch(incoming, candidate) {
     };
   }
 
+  if (
+    (bothMissingStartTime && within250m && exactNormalizedTitle) ||
+    (timesCompatibleForExactMerge && exactNormalizedTitle && (sharedNormalizedUrl || bothVirtualVenue))
+  ) {
+    return {
+      action: 'merge',
+      reason: 'high_confidence',
+      score: (within250m ? 500 : 480) + jaccard * 100
+    };
+  }
+
   const isWeeklyVsDated = isWeeklyA !== isWeeklyB;
   if (
     (within500m && (weakTitle || sameOrg || isWeeklyVsDated)) ||
-    ((fallbackA || fallbackB) && exactNormalizedTitle && sameOrg)
+    ((fallbackA || fallbackB) && exactNormalizedTitle && (sameOrg || sameNormalizedVenueName))
   ) {
     return {
       action: 'flag_borderline',
@@ -549,19 +817,67 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
   const chosenDemographics = mergeDemographics(existingDoc.demographics, incomingDoc.demographics, priorityCtx);
   const chosenTitle = choosePreferredField(existingDoc.title, incomingDoc.title, prevPriority, nextPriority, isSingleSameSource) || existingDoc.title || incomingDoc.title;
 
-  let needsReview = existingDoc.needs_review === false
-    ? false
-    : (useIncomingVenue ? Boolean(incomingDoc.needs_review) : Boolean(existingDoc.needs_review));
-  let reviewReason = existingDoc.needs_review === false
-    ? null
-    : (useIncomingVenue ? (incomingDoc.review_reason || null) : (existingDoc.review_reason || null));
-  let duplicateCandidateId = existingDoc.duplicate_candidate_id;
+  const existingPointsToIncoming = Boolean(
+    existingDoc.duplicate_candidate_id &&
+    (existingDoc.duplicate_candidate_id === incomingDoc.id || hasSourceKey(incomingDoc, existingDoc.duplicate_candidate_id))
+  );
+  const incomingPointsToExisting = Boolean(
+    incomingDoc.duplicate_candidate_id &&
+    (incomingDoc.duplicate_candidate_id === existingDoc.id || hasSourceKey(existingDoc, incomingDoc.duplicate_candidate_id))
+  );
 
-  if (existingDoc.needs_review !== false && existingDoc.review_reason === 'possible_duplicate') {
-    needsReview = true;
-    reviewReason = 'possible_duplicate';
-    duplicateCandidateId = existingDoc.duplicate_candidate_id;
+  const deriveRemainingReviewReason = (baseReason) => {
+    if (baseReason && baseReason !== 'possible_duplicate') {
+      return baseReason;
+    }
+    if (isFallbackVenueOrCentroid({ ...existingDoc, venue: chosenVenue, review_reason: null })) {
+      return 'unmatched_venue';
+    }
+    if (!mergedSchedule.start_time) {
+      return 'missing_start_time';
+    }
+    return null;
+  };
+
+  let needsReview;
+  let reviewReason;
+  let duplicateCandidateId = existingDoc.duplicate_candidate_id || null;
+
+  if (existingDoc.needs_review === false) {
+    needsReview = false;
+    reviewReason = null;
+    duplicateCandidateId = null;
+  } else if (existingDoc.review_reason === 'possible_duplicate') {
+    if (existingPointsToIncoming) {
+      duplicateCandidateId = null;
+      const incomingBaseReason = incomingPointsToExisting ? null : incomingDoc.review_reason;
+      reviewReason = deriveRemainingReviewReason(useIncomingVenue ? incomingBaseReason : null);
+      needsReview = Boolean(reviewReason);
+    } else {
+      needsReview = true;
+      reviewReason = 'possible_duplicate';
+      duplicateCandidateId = existingDoc.duplicate_candidate_id || null;
+    }
+  } else if (useIncomingVenue) {
+    if (incomingDoc.review_reason === 'possible_duplicate' && incomingPointsToExisting) {
+      reviewReason = deriveRemainingReviewReason(existingDoc.review_reason);
+      needsReview = Boolean(reviewReason);
+      duplicateCandidateId = null;
+    } else {
+      needsReview = Boolean(incomingDoc.needs_review);
+      reviewReason = incomingDoc.review_reason || null;
+    }
+  } else {
+    needsReview = Boolean(existingDoc.needs_review);
+    reviewReason = existingDoc.review_reason || null;
   }
+
+  const hadDuplicateMetadata = Boolean(
+    existingDoc.duplicate_candidate_id ||
+    incomingDoc.duplicate_candidate_id ||
+    existingDoc.duplicate_review ||
+    incomingDoc.duplicate_review
+  );
 
   const nextForMerge = {
     ...incomingDoc,
@@ -583,7 +899,11 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
     demographics: chosenDemographics,
     needs_review: needsReview,
     review_reason: reviewReason,
-    ...(duplicateCandidateId ? { duplicate_candidate_id: duplicateCandidateId } : {})
+    ...(duplicateCandidateId
+      ? { duplicate_candidate_id: duplicateCandidateId }
+      : hadDuplicateMetadata
+        ? { duplicate_candidate_id: null, duplicate_review: null }
+        : {})
   };
 
   return mergeActivityDocuments(existingDoc, nextForMerge);
@@ -870,6 +1190,27 @@ export function planActivityDeduplication(existingActivities = []) {
   }
 
   const catalogById = new Map(catalog.map(doc => [doc.id, doc]));
+  const activeBorderlineFlaggedIds = new Set(borderlinePairs.map(pair => pair.activityId));
+  let staleFlagsCleared = 0;
+
+  for (let i = 0; i < catalog.length; i++) {
+    const doc = catalog[i];
+    if (doc.review_reason !== 'possible_duplicate' && !doc.duplicate_candidate_id) {
+      continue;
+    }
+    if (activeBorderlineFlaggedIds.has(doc.id)) {
+      continue;
+    }
+    const target = doc.duplicate_candidate_id ? catalogById.get(doc.duplicate_candidate_id) : null;
+    if (!target || evaluateCandidateMatch(doc, target).action === 'keep') {
+      const cleared = clearPossibleDuplicateFlag(doc);
+      catalog[i] = cleared;
+      catalogById.set(cleared.id, cleared);
+      dirtyIds.add(cleared.id);
+      staleFlagsCleared += 1;
+    }
+  }
+
   const clusters = Array.from(clustersBySurvivorId.entries()).map(([survivorId, entry]) => {
     const finalDoc = catalogById.get(survivorId) || {};
     return {
@@ -899,6 +1240,7 @@ export function planActivityDeduplication(existingActivities = []) {
       deletedDocuments: deletedIds.length,
       borderlineFlagged: borderlinePairs.filter(p => !p.alreadyFlagged).length,
       borderlinePairs: borderlinePairs.length,
+      staleFlagsCleared,
       unchanged: catalog.length - dirtyIds.size
     }
   };

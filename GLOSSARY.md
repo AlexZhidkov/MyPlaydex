@@ -13,7 +13,7 @@ The club, association, promoter, business, or group that hosts and organizes act
 _Avoid_: Club, Organization, Host, Vendor, Provider
 
 **Venue**:
-The physical location (park, court, leisure centre, hall, theatre, stadium) where an activity takes place, with geo-coordinates.
+The physical location (park, court, leisure centre, hall, studio, dojo, theatre, stadium) where an activity takes place, with geo-coordinates.
 _Avoid_: Place, Facility, Ground
 
 **Region**:
@@ -29,7 +29,7 @@ A published Listing whose external referral link is missing or unreachable, surf
 _Avoid_: Broken Listing, Dead Listing, Draft
 
 **Unreviewed Listing**:
-A published Activity or Organizer Listing created by an automated crawler, linked with an uncertain or missing Venue or Organizer match, or flagged as a borderline duplicate Activity candidate awaiting human curation.
+A published Activity, Organizer, or Venue Listing created by an automated crawler, linked with an uncertain or missing Venue or Organizer match, or flagged as a borderline duplicate Activity candidate awaiting human curation.
 _Avoid_: Draft, Unverified Listing, Pending Approval, Flagged Record
 
 **Expired Activity**:

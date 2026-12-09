@@ -59,6 +59,8 @@ import {
 } from './organizer-website-skip-list.js';
 export { DEFAULT_SKIPPED_ORGANIZER_DOMAINS, isSkippedOrganizerDomain };
 import { loadDotEnv } from './places-sync.js';
+import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
+import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import {
   DEFAULT_PDF_SCRAPE_TIMEOUT_MS,
   DEFAULT_PDF_TIMETABLE_SEEDS,
@@ -564,6 +566,97 @@ async function readDripTargetBackoffState({
   return { skip: false, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
 }
 
+const MULTI_TENANT_PLATFORM_HOSTS = new Set([
+  'facebook.com',
+  'm.facebook.com',
+  'instagram.com',
+  'eventbrite.com',
+  'eventbrite.com.au',
+  'humanitix.com',
+  'events.humanitix.com',
+  'meetup.com',
+  'revolutionise.com.au',
+  'wixsite.com',
+  'sites.google.com',
+  'playhq.com',
+  'sportstg.com',
+  'myclub.org.au'
+]);
+
+const LEGAL_ENTITY_NAME_REGEX = /\b(?:pty\.?\s*ltd\.?|ltd\.?|inc\.?|incorporated|t\/as|t\/a|trading\s+as|holdings|enterprise|consulting)\b/i;
+const ABN_PERSON_NAME_REGEX = /^[A-Z\s'-]+,\s*[A-Z\s'-]+$/;
+const PERTH_SUBURB_NAMES_DESC = [...new Set(PERTH_SUBURBS.map(s => s.name.toLowerCase()))]
+  .sort((a, b) => b.length - a.length);
+
+function isMultiTenantPlatformHost(host = '') {
+  if (!host) return false;
+  for (const platform of MULTI_TENANT_PLATFORM_HOSTS) {
+    if (host === platform || host.endsWith(`.${platform}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasSuburbInOrganizerName(name = '') {
+  const lower = String(name || '').toLowerCase();
+  if (!lower) return false;
+  return PERTH_SUBURB_NAMES_DESC.some(suburb => {
+    const escaped = suburb.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(lower);
+  });
+}
+
+function isLegalOrAbnOrganizerName(name = '') {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return true;
+  return LEGAL_ENTITY_NAME_REGEX.test(trimmed) || ABN_PERSON_NAME_REGEX.test(trimmed);
+}
+
+/**
+ * Selects the canonical parent Organizer target when multiple Organizers share
+ * the same normalized host (ADR 0020):
+ * 1. Approved (`needs_review !== true`) before `crawler_created`
+ * 2. Non-legal-entity / non-ABN names
+ * 3. Non-suburb-suffixed names
+ * 4. Shortest name
+ * 5. Highest active Activity count
+ *
+ * @param {Array<object>} candidates
+ * @returns {object | null}
+ */
+export function selectCanonicalOrganizerForSharedHost(candidates = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+
+  const sorted = [...candidates].sort((a, b) => {
+    const orgA = a.organizer || {};
+    const orgB = b.organizer || {};
+    const approvedA = orgA.needs_review !== true ? 0 : 1;
+    const approvedB = orgB.needs_review !== true ? 0 : 1;
+    if (approvedA !== approvedB) return approvedA - approvedB;
+
+    const legalA = isLegalOrAbnOrganizerName(orgA.name) ? 1 : 0;
+    const legalB = isLegalOrAbnOrganizerName(orgB.name) ? 1 : 0;
+    if (legalA !== legalB) return legalA - legalB;
+
+    const suburbA = hasSuburbInOrganizerName(orgA.name) ? 1 : 0;
+    const suburbB = hasSuburbInOrganizerName(orgB.name) ? 1 : 0;
+    if (suburbA !== suburbB) return suburbA - suburbB;
+
+    const lenA = String(orgA.name || '').trim().length;
+    const lenB = String(orgB.name || '').trim().length;
+    if (lenA !== lenB) return lenA - lenB;
+
+    const actDiff = (b.activeActivityCount || 0) - (a.activeActivityCount || 0);
+    if (actDiff !== 0) return actDiff;
+
+    return String(orgA.id || '').localeCompare(String(orgB.id || ''));
+  });
+
+  return sorted[0];
+}
+
 /**
  * Selects and prioritizes eligible Organizer website targets for the drip run,
  * putting unattempted Tier-1 PDF timetable seeds first, followed by Tier-1 Organizers
@@ -616,6 +709,7 @@ export async function selectDripOrganizerTargets({
   const seenHosts = new Set();
   const seenUrls = new Set();
   const knownOrganizerHosts = collectKnownOrganizerHosts(organizersCatalog);
+  const groupedOrganizerTargets = new Map();
 
   for (const org of organizersCatalog) {
     if (!org || typeof org !== 'object') continue;
@@ -625,10 +719,40 @@ export async function selectDripOrganizerTargets({
     if (!websiteUrl) continue;
     if (!force && !organizerId && isSkippedOrganizerDomain(websiteUrl, skipDomains)) continue;
 
+    const host = normalizeDomainHost(websiteUrl);
+    if (host) seenHosts.add(host);
+    seenUrls.add(websiteUrl);
+
+    const orgActivities = org.id ? (activitiesByOrgId.get(org.id) || []) : [];
+    const activeActivityCount = orgActivities.filter(a => isActivityActive(a, nowMs)).length;
+    const hasExternal = hasExternalPlatformSource(org, orgActivities);
+    const tier = (activeActivityCount === 0 && !hasExternal) ? 1 : 2;
+
+    const dedupeKey = (!organizerId && host && !isMultiTenantPlatformHost(host))
+      ? `host:${host}`
+      : `url:${websiteUrl}|org:${org.id || org.name || ''}`;
+    if (!groupedOrganizerTargets.has(dedupeKey)) {
+      groupedOrganizerTargets.set(dedupeKey, []);
+    }
+    groupedOrganizerTargets.get(dedupeKey).push({
+      organizer: org,
+      websiteUrl,
+      tier,
+      isHarvestedDomain: false,
+      activeActivityCount,
+      hasExternalSource: hasExternal
+    });
+  }
+
+  for (const group of groupedOrganizerTargets.values()) {
+    const winner = selectCanonicalOrganizerForSharedHost(group);
+    if (!winner) continue;
+
+    // Check backoff against the winning URL (and any sibling URL on the same host)
     const backoff = await readDripTargetBackoffState({
       cacheStore,
       transientDnsCooldown: resolvedTransientDnsCooldown,
-      websiteUrl,
+      websiteUrl: winner.websiteUrl,
       nowMs,
       force,
       refresh,
@@ -640,22 +764,8 @@ export async function selectDripOrganizerTargets({
     });
     if (backoff.skip) continue;
 
-    const host = normalizeDomainHost(websiteUrl);
-    if (host) seenHosts.add(host);
-    seenUrls.add(websiteUrl);
-
-    const orgActivities = org.id ? (activitiesByOrgId.get(org.id) || []) : [];
-    const activeActivityCount = orgActivities.filter(a => isActivityActive(a, nowMs)).length;
-    const hasExternal = hasExternalPlatformSource(org, orgActivities);
-    const tier = (activeActivityCount === 0 && !hasExternal) ? 1 : 2;
-
     eligible.push({
-      organizer: org,
-      websiteUrl,
-      tier,
-      isHarvestedDomain: false,
-      activeActivityCount,
-      hasExternalSource: hasExternal,
+      ...winner,
       lastCrawledAtMs: backoff.lastCrawledAtMs,
       lastAttemptAtMs: backoff.lastAttemptAtMs,
       lastYieldCount: backoff.lastYieldCount
@@ -856,7 +966,7 @@ export function extractOrganizerWebsiteActivities(html = '', { scrapedUrl, organ
   return results;
 }
 
-function resolveOrganizerHomeVenue(organizer) {
+function resolveOrganizerHomeVenue(organizer, venuesCatalog = []) {
   if (!organizer || typeof organizer !== 'object') return null;
   const venue = organizer.venue && typeof organizer.venue === 'object' ? organizer.venue : null;
   const id = (typeof venue?.id === 'string' && venue.id.trim())
@@ -866,26 +976,78 @@ function resolveOrganizerHomeVenue(organizer) {
     || (typeof organizer.venue_name === 'string' && organizer.venue_name.trim())
     || '';
   const coords = venue?.coordinates || organizer.coordinates || null;
-  if (!id || !name || !coords || typeof coords.lat !== 'number' || typeof coords.lng !== 'number') {
-    return null;
+  if (id && name && coords && typeof coords.lat === 'number' && typeof coords.lng === 'number') {
+    return {
+      id,
+      name,
+      coordinates: coords,
+      ...(venue?.geohash ? { geohash: venue.geohash } : {}),
+      ...(venue?.google_place_id ? { google_place_id: venue.google_place_id } : {})
+    };
   }
-  return {
-    id,
-    name,
-    coordinates: coords,
-    ...(venue?.geohash ? { geohash: venue.geohash } : {})
-  };
+
+  const orgPlaceId = typeof organizer.google_place_id === 'string' ? organizer.google_place_id.trim() : '';
+  if (orgPlaceId && Array.isArray(venuesCatalog) && venuesCatalog.length > 0) {
+    const placeMatch = venuesCatalog.find(
+      (v) => v?.google_place_id === orgPlaceId
+        && v.coordinates
+        && typeof v.coordinates.lat === 'number'
+        && typeof v.coordinates.lng === 'number'
+    );
+    if (placeMatch) {
+      return {
+        id: placeMatch.id,
+        name: placeMatch.name,
+        coordinates: placeMatch.coordinates,
+        ...(placeMatch.geohash ? { geohash: placeMatch.geohash } : {}),
+        google_place_id: placeMatch.google_place_id
+      };
+    }
+  }
+
+  const orgName = typeof organizer.name === 'string' ? organizer.name.trim() : '';
+  if (orgName && Array.isArray(venuesCatalog) && venuesCatalog.length > 0) {
+    const nameMatch = matchVenueByNameOnly(orgName, venuesCatalog);
+    if (
+      nameMatch.status === 'matched'
+      && nameMatch.candidate?.coordinates
+      && typeof nameMatch.candidate.coordinates.lat === 'number'
+      && typeof nameMatch.candidate.coordinates.lng === 'number'
+    ) {
+      return {
+        id: nameMatch.candidate.id,
+        name: nameMatch.candidate.name,
+        coordinates: nameMatch.candidate.coordinates,
+        ...(nameMatch.candidate.geohash ? { geohash: nameMatch.candidate.geohash } : {}),
+        ...(nameMatch.candidate.google_place_id ? { google_place_id: nameMatch.candidate.google_place_id } : {})
+      };
+    }
+  }
+
+  if (orgPlaceId && orgName && coords && typeof coords.lat === 'number' && typeof coords.lng === 'number') {
+    return {
+      id: null,
+      name: orgName,
+      coordinates: coords,
+      ...(organizer.geohash ? { geohash: organizer.geohash } : {}),
+      google_place_id: orgPlaceId
+    };
+  }
+
+  return null;
 }
 
 const SUB_SPACE_VENUE_REGEX = /\b(studio|room|pool|lane|court|hall|gym|arena|turf|deck|level|floor|poolside|foyer)\b/i;
 
-function ingestWebsiteActivity(rawActivity, {
+async function ingestWebsiteActivity(rawActivity, {
   venuesCatalog,
   organizersCatalog,
-  target
+  target,
+  placesVenueLookup = null,
+  createdVenuesById = null
 }) {
   const organizer = target?.organizer;
-  const homeVenue = resolveOrganizerHomeVenue(organizer);
+  const homeVenue = resolveOrganizerHomeVenue(organizer, venuesCatalog);
   const fallbackVenueName = (typeof target?.venueName === 'string' && target.venueName.trim())
     || homeVenue?.name
     || null;
@@ -903,10 +1065,10 @@ function ingestWebsiteActivity(rawActivity, {
   );
 
   const shouldUseHomeVenue = Boolean(
-    homeVenue && shouldUseFallbackVenue && fallbackVenueName === homeVenue.name
+    homeVenue && homeVenue.id && shouldUseFallbackVenue && fallbackVenueName === homeVenue.name
   );
 
-  const effectiveVenuesCatalog = shouldUseHomeVenue && !venuesCatalog.some(v => v.id === homeVenue.id)
+  let effectiveVenuesCatalog = shouldUseHomeVenue && !venuesCatalog.some(v => v.id === homeVenue.id)
     ? [...venuesCatalog, homeVenue]
     : venuesCatalog;
   const effectiveRawActivity = {
@@ -915,7 +1077,7 @@ function ingestWebsiteActivity(rawActivity, {
     ...(!rawActivity.suburb && target?.suburb ? { suburb: target.suburb } : {})
   };
 
-  const resolved = resolveActivityVenueAndCoordinates(effectiveRawActivity, {
+  let resolved = resolveActivityVenueAndCoordinates(effectiveRawActivity, {
     venuesCatalog: effectiveVenuesCatalog,
     organizersCatalog,
     parentOrganizer: organizer
@@ -924,11 +1086,69 @@ function ingestWebsiteActivity(rawActivity, {
     return null;
   }
 
+  if (
+    resolved.fallbackReviewReason === 'unmatched_venue'
+    && homeVenue
+    && !homeVenue.id
+    && homeVenue.google_place_id
+    && shouldUseFallbackVenue
+    && fallbackVenueName === homeVenue.name
+  ) {
+    resolved = {
+      ...resolved,
+      coordinates: homeVenue.coordinates,
+      geohash: homeVenue.geohash || resolved.geohash,
+      venueOverride: {
+        id: null,
+        name: homeVenue.name,
+        coordinates: homeVenue.coordinates,
+        geohash: homeVenue.geohash || resolved.geohash,
+        google_place_id: homeVenue.google_place_id
+      },
+      fallbackReviewReason: null
+    };
+  }
+
+  if (resolved.fallbackReviewReason === 'unmatched_venue' && placesVenueLookup?.lookupVenue) {
+    const lookupResult = await placesVenueLookup.lookupVenue({
+      venueName: effectiveRawActivity.venue_name || '',
+      address: effectiveRawActivity.venue_address || effectiveRawActivity.address || '',
+      suburb: effectiveRawActivity.suburb || '',
+      title: effectiveRawActivity.title || '',
+      venuesCatalog: effectiveVenuesCatalog
+    });
+    if (lookupResult?.venue) {
+      const foundVenue = lookupResult.venue;
+      if (!venuesCatalog.some(v => v.id === foundVenue.id)) {
+        venuesCatalog.push(foundVenue);
+      }
+      if (effectiveVenuesCatalog !== venuesCatalog && !effectiveVenuesCatalog.some(v => v.id === foundVenue.id)) {
+        effectiveVenuesCatalog = [...effectiveVenuesCatalog, foundVenue];
+      }
+      if (lookupResult.isNew && createdVenuesById) {
+        createdVenuesById.set(foundVenue.id, foundVenue);
+      }
+      resolved = {
+        outOfArea: false,
+        coordinates: foundVenue.coordinates,
+        geohash: foundVenue.geohash,
+        venueOverride: {
+          id: foundVenue.id,
+          name: foundVenue.name,
+          coordinates: foundVenue.coordinates,
+          geohash: foundVenue.geohash,
+          google_place_id: foundVenue.google_place_id || null
+        },
+        fallbackReviewReason: null
+      };
+    }
+  }
+
   const sanitized = sanitizeActivity({
     ...effectiveRawActivity,
     coordinates: resolved.coordinates,
     geohash: resolved.geohash,
-    venue_name: resolved.venueOverride?.name || effectiveRawActivity.venue_name || effectiveRawActivity.title,
+    venue_name: resolved.venueOverride?.name || effectiveRawActivity.venue_name || '',
     organizer: organizer ? { id: organizer.id, name: organizer.name } : effectiveRawActivity.organizer
   });
 
@@ -1026,6 +1246,7 @@ export async function runOrganizerWebsiteSync({
   adapter,
   firecrawlClient = null,
   geminiClient = null,
+  placesVenueLookup = null,
   cacheStore = null,
   dnsLookup = defaultDnsLookup,
   fetchFn = globalThis.fetch,
@@ -1155,6 +1376,7 @@ export async function runOrganizerWebsiteSync({
   let llmCircuitBreakerReason = null;
   let extractedCount = 0;
   const validActivities = [];
+  const createdVenuesById = new Map();
   const cleanUrlSourceKeys = new Map();
   const dnsCheckpoints = createDnsCheckpointBuffer({
     cacheStore,
@@ -1365,10 +1587,12 @@ export async function runOrganizerWebsiteSync({
 
           const urlSourceKeys = new Set();
           for (const rawActivity of rawActivities) {
-            const ingested = ingestWebsiteActivity(rawActivity, {
+            const ingested = await ingestWebsiteActivity(rawActivity, {
               venuesCatalog,
               organizersCatalog,
-              target
+              target,
+              placesVenueLookup,
+              createdVenuesById
             });
             if (ingested) {
               validActivities.push(ingested);
@@ -1441,6 +1665,7 @@ export async function runOrganizerWebsiteSync({
   } finally {
     await cacheStore?.flush?.();
     await firecrawlClient?.flushCache?.();
+    await placesVenueLookup?.flushCache?.();
   }
 
   const dedupedActivities = validActivities.length > 0
@@ -1455,12 +1680,18 @@ export async function runOrganizerWebsiteSync({
   const prunedToApply = staleReconciliation.prunedActivities.filter(a => a?.id && !dedupedIds.has(a.id));
   const deleteIds = staleReconciliation.deleteIds.filter(id => id && !dedupedIds.has(id));
   const allUpdates = [...dedupedActivities, ...prunedToApply];
+  const createdVenues = [...createdVenuesById.values()];
 
   let upsertedCount = 0;
+  let upsertedVenuesCount = 0;
   let deletedCount = 0;
   let prunedCount = 0;
 
   if (!dryRun) {
+    if (createdVenues.length > 0 && adapter?.batchUpsertVenues) {
+      const venueWriteRes = await adapter.batchUpsertVenues(createdVenues);
+      upsertedVenuesCount = venueWriteRes?.upserted ?? createdVenues.length;
+    }
     if (deleteIds.length > 0 && adapter?.batchApplyActivityDeduplication) {
       const writeRes = await adapter.batchApplyActivityDeduplication({
         updates: allUpdates,
@@ -1482,11 +1713,12 @@ export async function runOrganizerWebsiteSync({
   }
 
   const { dnsDeadDomains, dnsTransientCooldowns } = dnsCheckpoints.getStats();
+  const placesLookupStats = placesVenueLookup?.getStats?.() || null;
   const staleLogSummary = dryRun
     ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedToApply.length}`
     : `Deleted: ${deletedCount}, Pruned: ${prunedCount}`;
   logger?.log?.(
-    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
+    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, CreatedVenues: ${createdVenues.length} (upserted=${upsertedVenuesCount}), ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
   );
 
   return {
@@ -1515,6 +1747,9 @@ export async function runOrganizerWebsiteSync({
     extractedCount,
     validCount: validActivities.length,
     upsertedCount,
+    createdVenuesCount: createdVenues.length,
+    upsertedVenuesCount,
+    placesLookupStats,
     deletedCount,
     prunedCount,
     wouldDeleteIds: dryRun ? deleteIds : [],
@@ -1585,12 +1820,20 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         logger
       });
 
+  const placesVenueLookup = options.placesVenueLookup !== undefined
+    ? options.placesVenueLookup
+    : createPlacesVenueLookupFromEnv(env, {
+        fetchFn: options.fetchFn,
+        logger
+      });
+
   const rawFetchFn = options.rawFetchFn !== undefined ? options.rawFetchFn : options.fetchFn;
 
   return runOrganizerWebsiteSync({
     adapter,
     firecrawlClient,
     geminiClient,
+    placesVenueLookup,
     cacheStore,
     ...(options.dnsLookup !== undefined ? { dnsLookup: options.dnsLookup } : {}),
     ...(rawFetchFn !== undefined ? { fetchFn: rawFetchFn } : {}),

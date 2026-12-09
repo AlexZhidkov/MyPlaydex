@@ -23,6 +23,7 @@ import {
   normalizeWebsiteUrl,
   parseCliArgs,
   runOrganizerWebsiteSync,
+  selectCanonicalOrganizerForSharedHost,
   selectDripOrganizerTargets
 } from '../src/organizer-website-sync.js';
 
@@ -30,8 +31,10 @@ const okDnsLookup = async () => ({ address: '93.184.216.34', family: 4 });
 
 function createMemoryAdapter({ organizers = [], venues = [], activities = [] } = {}) {
   const upsertedBatches = [];
+  const upsertedVenueBatches = [];
   return {
     upsertedBatches,
+    upsertedVenueBatches,
     async scanOrganizers() {
       return organizers;
     },
@@ -40,6 +43,10 @@ function createMemoryAdapter({ organizers = [], venues = [], activities = [] } =
     },
     async scanActivities() {
       return activities;
+    },
+    async batchUpsertVenues(batch) {
+      upsertedVenueBatches.push(batch);
+      return { upserted: batch.length };
     },
     async batchUpsertActivities(items) {
       upsertedBatches.push(items);
@@ -2349,5 +2356,235 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       now: new Date(t0Ms + 9 * hourMs)
     });
     assert.deepEqual(stillEligibleAfterOutage.map(t => t.organizer.id), ['org_outage']);
+  });
+
+  it('Seam 20 (ADR 0020): deduplicates shared-host multi-branch Organizers to canonical parent while preserving multi-tenant platforms', async () => {
+    const now = new Date('2026-12-03T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_ati_scarborough', name: 'ATI Martial Arts Scarborough', website: 'https://www.atimartialarts.com.au/timetables/malaga', needs_review: true },
+      { id: 'org_ati_clj', name: 'CLJ TAE KWON DO (JOONDALUP) PTY LTD', website: 'http://www.atimartialarts.com.au', needs_review: true },
+      { id: 'org_ati_parent', name: 'ATI Martial Arts', website: 'https://www.atimartialarts.com.au/', needs_review: false },
+      { id: 'org_ati_hamersley', name: 'ATI Martial Arts Hamersley', website: 'https://www.atimartialarts.com.au/timetables/malaga', needs_review: true },
+      // Multi-tenant platform clubs on revolutionise.com.au must stay separate
+      { id: 'org_club_a', name: 'Breakaways Softball Club', website: 'https://www.revolutionise.com.au/breakaways/', needs_review: false },
+      { id: 'org_club_b', name: 'Canning Districts Hockey Club', website: 'https://www.revolutionise.com.au/canning/', needs_review: false }
+    ];
+
+    const selected = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      activitiesCatalog: [],
+      now,
+      maxDomains: 10
+    });
+
+    const atiTargets = selected.filter(t => t.websiteUrl.includes('atimartialarts.com.au'));
+    assert.equal(atiTargets.length, 1);
+    assert.equal(atiTargets[0].organizer.id, 'org_ati_parent');
+
+    const revTargets = selected.filter(t => t.websiteUrl.includes('revolutionise.com.au'));
+    assert.equal(revTargets.length, 2);
+
+    // Even when all shared-host orgs are crawler_created, non-legal non-suburb shortest name wins
+    const winner = selectCanonicalOrganizerForSharedHost([
+      { organizer: { id: 'org_1', name: 'CLJ TAE KWON DO PTY LTD', needs_review: true }, activeActivityCount: 0 },
+      { organizer: { id: 'org_2', name: 'ATI Martial Arts Scarborough', needs_review: true }, activeActivityCount: 0 },
+      { organizer: { id: 'org_3', name: 'ATI Martial Arts', needs_review: true }, activeActivityCount: 0 }
+    ]);
+    assert.equal(winner.organizer.id, 'org_3');
+  });
+
+  it('Seam 21 (ADR 0020): resolves unmatched website venues via on-demand Places lookup, creates crawler_created Venue, and links Activities cleanly', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-places-lookup-'));
+    const now = new Date('2026-12-03T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_ati_martial_arts', name: 'ATI Martial Arts', website: 'https://www.atimartialarts.com.au/', needs_review: false }
+    ];
+
+    const adapter = createMemoryAdapter({ organizers, venues: [], activities: [] });
+    let lookupCalls = 0;
+    const placesVenueLookup = {
+      async lookupVenue({ venueName }) {
+        lookupCalls += 1;
+        if (venueName.includes('Joondalup')) {
+          return {
+            status: 'created',
+            isNew: true,
+            venue: {
+              id: 'venue_ati_martial_arts_joondalup_qd67h2',
+              name: 'ATI Martial Arts Joondalup',
+              coordinates: { lat: -31.7429, lng: 115.7617 },
+              geohash: 'qd67h2abc',
+              google_place_id: 'ChIJAtiJoondalup',
+              needs_review: true,
+              review_reason: 'crawler_created'
+            }
+          };
+        }
+        return { status: 'miss', isNew: false, venue: null };
+      },
+      getStats() { return { apiCalls: lookupCalls }; },
+      async flushCache() {}
+    };
+
+    const summary = await runOrganizerWebsiteSync({
+      adapter,
+      firecrawlClient: {
+        async map() { return { links: ['https://www.atimartialarts.com.au/timetables/joondalup'] }; },
+        async scrape(url) { return { url, html: '<html><body>Timetable</body></html>', markdown: '# Joondalup Timetable' }; },
+        async flushCache() {}
+      },
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          return {
+            activities: [
+              {
+                title: 'Little Dragons (3-4 Years Old)',
+                category: 'sports',
+                subcategory: 'martial arts',
+                weekday: 'Monday',
+                start_date: null,
+                end_date: null,
+                start_time: '16:00',
+                end_time: '16:45',
+                venue_name: 'ATI Martial Arts Joondalup - Floor 1',
+                is_noise: false,
+                confidence: 'high'
+              },
+              {
+                title: 'Junior Taekwondo Intermediate',
+                category: 'sports',
+                subcategory: 'martial arts',
+                weekday: 'Tuesday',
+                start_date: null,
+                end_date: null,
+                start_time: '17:00',
+                end_time: '18:00',
+                venue_name: 'ATI Martial Arts Joondalup - Floor 1',
+                is_noise: false,
+                confidence: 'high'
+              }
+            ]
+          };
+        }
+      },
+      placesVenueLookup,
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'cache.json')),
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 5, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    // Lookup called only once — second activity matches the newly added venue in-memory via stripVenueSubSpace!
+    assert.equal(lookupCalls, 1);
+    assert.equal(summary.createdVenuesCount, 1);
+    assert.equal(summary.upsertedVenuesCount, 1);
+    assert.equal(adapter.upsertedVenueBatches.length, 1);
+    assert.equal(adapter.upsertedVenueBatches[0][0].id, 'venue_ati_martial_arts_joondalup_qd67h2');
+    assert.equal(adapter.upsertedVenueBatches[0][0].needs_review, true);
+    assert.equal(adapter.upsertedVenueBatches[0][0].review_reason, 'crawler_created');
+
+    assert.equal(adapter.upsertedBatches.length, 1);
+    assert.equal(adapter.upsertedBatches[0].length, 2);
+    for (const act of adapter.upsertedBatches[0]) {
+      assert.equal(act.venue.id, 'venue_ati_martial_arts_joondalup_qd67h2');
+      assert.equal(act.venue.name, 'ATI Martial Arts Joondalup');
+      assert.equal(act.venue.google_place_id, 'ChIJAtiJoondalup');
+      assert.equal(act.needs_review, false);
+      assert.equal(act.review_reason, null);
+    }
+  });
+
+  it('does not copy title into venue.name when unmatched, and resolves organizer canonical venue by google_place_id or name', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-org-venue-fallback-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const now = new Date('2026-12-07T00:00:00Z');
+
+    const adapter = createMemoryAdapter({
+      organizers: [
+        {
+          id: 'org_unmatched_gym',
+          name: 'COMPETITIVE BOXING AND FITNESS PTY LTD',
+          website: 'https://competitiveboxing.example.com/timetable',
+          coordinates: { lat: -31.8546163, lng: 115.8934389 }
+        },
+        {
+          id: 'org_matched_by_place',
+          name: 'Canning South Perth Football Club',
+          website: 'https://cspfc.example.com/sessions',
+          google_place_id: 'ChIJ_cspfc_place_1',
+          coordinates: { lat: -32.0100936, lng: 115.9130783 }
+        }
+      ],
+      venues: [
+        {
+          id: 'venue_wyong_reserve',
+          name: 'Wyong Reserve',
+          google_place_id: 'ChIJ_cspfc_place_1',
+          coordinates: { lat: -32.0100936, lng: 115.9130783 }
+        }
+      ]
+    });
+
+    const firecrawlClient = {
+      async health() { return { ok: true }; },
+      async map(url) { return { links: [url] }; },
+      async scrape(url) { return { url, markdown: `Timetable for ${url}`, html: '<html><body>Timetable</body></html>' }; },
+      async flushCache() {}
+    };
+
+    const geminiClient = {
+      async extractActivitiesFromMarkdown({ sourceUrl }) {
+        if (sourceUrl.includes('competitiveboxing')) {
+          return {
+            activities: [
+              {
+                title: 'BOX n BURN',
+                category: 'sports',
+                weekday: 'Monday',
+                start_time: '18:00',
+                venue_name: null,
+                is_noise: false,
+                confidence: 'high'
+              }
+            ]
+          };
+        }
+        return {
+          activities: [
+            {
+              title: 'Junior Training',
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '17:00',
+              venue_name: null,
+              is_noise: false,
+              confidence: 'high'
+            }
+          ]
+        };
+      }
+    };
+
+    await runOrganizerWebsiteSync({
+      adapter,
+      firecrawlClient,
+      geminiClient,
+      cacheStore,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 5, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    const upserted = adapter.upsertedBatches.flat();
+    const boxing = upserted.find((a) => a.title === 'BOX n BURN');
+    assert.ok(boxing);
+    assert.equal(boxing.venue.name, '');
+    assert.equal(boxing.venue.id, null);
+
+    const training = upserted.find((a) => a.title === 'Junior Training');
+    assert.ok(training);
+    assert.equal(training.venue.id, 'venue_wyong_reserve');
+    assert.equal(training.venue.name, 'Wyong Reserve');
+    assert.equal(training.venue.google_place_id, 'ChIJ_cspfc_place_1');
   });
 });

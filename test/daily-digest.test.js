@@ -218,4 +218,21 @@ describe('GET /daily-digest', () => {
     await fetch(`${baseUrl}/daily-digest`);
     assert.equal(getLoadCalls(), 1);
   });
+
+  it('omits Venue line when unlinked venue.name duplicates activity title', async () => {
+    const { baseUrl } = await startTestServer([
+      {
+        id: 'act-dup-title',
+        title: 'Open Gym',
+        venue: { id: null, name: 'Open Gym' },
+        organizer: { name: 'COMPETITIVE BOXING AND FITNESS PTY LTD' },
+        created_at: '2026-12-06T07:00:00Z',
+        schedule: { start_date: '2026-12-07' }
+      }
+    ]);
+    const res = await fetch(`${baseUrl}/daily-digest`);
+    const html = await res.text();
+    assert.match(html, /<h2>Open Gym<\/h2>/);
+    assert.doesNotMatch(html, /<strong>Venue:<\/strong>/);
+  });
 });

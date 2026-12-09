@@ -109,7 +109,11 @@ function formatSummaryLine({ items, totalCount, truncated }) {
 
 function renderActivityItem(activity) {
   const title = trimNonEmpty(activity.title) || 'Untitled Activity';
-  const venueName = trimNonEmpty(activity.venue?.name);
+  const rawVenueName = trimNonEmpty(activity.venue?.name);
+  const hasCanonicalVenue = Boolean(trimNonEmpty(activity.venue?.id)) || Boolean(trimNonEmpty(activity.venue?.google_place_id));
+  const venueName = rawVenueName && (hasCanonicalVenue || rawVenueName.toLowerCase() !== title.toLowerCase())
+    ? rawVenueName
+    : '';
   const organizerName = trimNonEmpty(activity.organizer?.name);
   const description = trimNonEmpty(activity.description);
 

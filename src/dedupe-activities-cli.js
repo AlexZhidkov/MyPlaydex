@@ -68,6 +68,9 @@ export function formatDeduplicationReport(summary = {}) {
     `${summary.dryRun ? 'Redundant Docs to Delete:       ' : 'Redundant Docs Deleted:         '} ${stats.deletedDocuments ?? 0}`,
     `Borderline Unreviewed Pairs:     ${stats.borderlinePairs ?? borderlinePairs.length}`,
     `Borderline Newly Flagged:        ${stats.borderlineFlagged ?? 0}`,
+    ...((stats.staleFlagsCleared ?? 0) > 0
+      ? [`Stale Duplicate Flags Cleared:   ${stats.staleFlagsCleared}`]
+      : []),
     `Unchanged Activities:            ${stats.unchanged ?? 0}`,
     `Firestore Writes / Deletes:      ${commit.updated ?? 0} / ${commit.deleted ?? 0} (${commit.batches ?? 0} batches)`
   ];

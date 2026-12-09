@@ -82,7 +82,13 @@ export const ORGANIZER_QUERY_GROUP = {
 
 const VENUE_PRIMARY_TYPES = new Set(VENUE_QUERY_GROUPS.flatMap(g => g.includedTypes));
 
-const SPORTS_TYPES = new Set(VENUE_QUERY_GROUPS[0].includedTypes.filter(t => t !== 'bowling_alley' && t !== 'ice_skating_rink'));
+const SPORTS_TYPES = new Set([
+  ...VENUE_QUERY_GROUPS[0].includedTypes.filter(t => t !== 'bowling_alley' && t !== 'ice_skating_rink'),
+  'gym',
+  'martial_arts_school',
+  'yoga_studio',
+  'dance_school'
+]);
 const OUTDOORS_TYPES = new Set(['park', 'national_park', 'hiking_area', 'campground', 'marina', 'beach']);
 const CULTURE_TYPES = new Set(['cultural_center', 'performing_arts_theater', 'library', 'museum', 'art_gallery']);
 const COMMUNITY_TYPES = new Set(['community_center', 'event_venue', 'university', 'school']);
@@ -119,7 +125,7 @@ function classifyPlaceEntity(place, sourceGroupName) {
  * @param {string} [defaultCategory='sports']
  * @returns {'sports' | 'recreation' | 'culture' | 'community' | 'outdoors'}
  */
-function resolveVenueCategory(place, defaultCategory = 'sports') {
+export function resolveVenueCategory(place, defaultCategory = 'sports') {
   const primaryType = place.primaryType || '';
   const types = Array.isArray(place.types) ? place.types : [];
   const orderedTypes = primaryType ? [primaryType, ...types.filter(t => t !== primaryType)] : types;

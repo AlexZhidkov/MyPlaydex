@@ -7,6 +7,7 @@
 
 import { mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
 import {
+  clearPossibleDuplicateFlag,
   compareActivitySurvivorOrder,
   extractSourceReferences,
   isSuppressedDuplicatePair,
@@ -21,49 +22,6 @@ function hasExistingDuplicateReview(doc, candidate, activityId, candidateId) {
     doc?.duplicate_review?.candidate_id === candidateId ||
     candidate?.duplicate_review?.candidate_id === activityId
   );
-}
-
-function resolveRemainingReviewReason(doc) {
-  if (doc?.review_reason && doc.review_reason !== 'possible_duplicate') {
-    return doc.review_reason;
-  }
-  if (doc?.venue?.resolution_status === 'unmatched') return 'unmatched_venue';
-  if (doc?.venue?.resolution_status === 'fallback_centroid') return 'fallback_venue';
-  if (doc?.organizer?.resolution_status === 'unmatched') return 'unmatched_organizer';
-  if (doc?.organizer?.resolution_status === 'uncertain') return 'uncertain_organizer_match';
-  if (!doc?.schedule?.start_time) return 'missing_start_time';
-  return null;
-}
-
-/**
- * Clears `possible_duplicate` metadata on an Activity, only clearing `needs_review`
- * when no other review reason applies.
- *
- * @param {object} doc
- * @returns {object}
- */
-function clearPossibleDuplicateFlag(doc) {
-  const next = {
-    ...doc,
-    duplicate_candidate_id: null,
-    duplicate_review: null
-  };
-
-  if (doc?.needs_review === false) {
-    next.needs_review = false;
-    next.review_reason = null;
-    return next;
-  }
-
-  const remainingReason = resolveRemainingReviewReason(doc);
-  if (remainingReason) {
-    next.needs_review = true;
-    next.review_reason = remainingReason;
-  } else {
-    next.needs_review = false;
-    next.review_reason = null;
-  }
-  return next;
 }
 
 function chunkPairs(items, size) {

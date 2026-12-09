@@ -995,7 +995,8 @@ export function extractCanonicalEntities(activity, raw = {}) {
   const updatedAt = activity.updated_at || new Date().toISOString();
   const venueCoords = activity.venue?.coordinates || raw.coordinates || raw.venue?.coordinates || { lat: 0, lng: 0 };
   const venueGeohash = activity.venue?.geohash || raw.venue?.geohash || encodeGeohash(venueCoords.lat, venueCoords.lng, 9);
-  const venueAddress = raw.address || raw.venue?.address || activity.venue?.address || activity.venue?.name || '';
+  const explicitVenueAddress = raw.address || raw.venue?.address || activity.venue?.address || '';
+  const venueAddress = explicitVenueAddress || (activity.venue?.id ? (activity.venue?.name || '') : '');
 
   const category = normalizeCategory(activity.category || raw.category);
   const rawSubInput = extractRawSubcategoryInput(raw);
@@ -1073,7 +1074,7 @@ export function extractCanonicalEntities(activity, raw = {}) {
     description: typeof (raw.organizer?.description ?? raw.description ?? activity.description) === 'string'
       ? String(raw.organizer?.description ?? raw.description ?? activity.description).trim()
       : '',
-    address: raw.organizer?.address || venueAddress || '',
+    address: raw.organizer?.address || explicitVenueAddress || '',
     coordinates: {
       lat: venueCoords.lat,
       lng: venueCoords.lng
@@ -1260,11 +1261,13 @@ export function sanitizeActivity(raw = {}, options = {}) {
   const subcategory = resolveActivitySubcategory(extractRawSubcategoryInput(raw), category);
 
   // Venue extraction
-  const venueName = raw.venue_name || raw.venue?.name || title;
+  const rawVenueName = typeof raw.venue_name === 'string' ? raw.venue_name.trim() : '';
+  const embeddedVenueName = typeof raw.venue?.name === 'string' ? raw.venue.name.trim() : '';
+  const venueName = rawVenueName || embeddedVenueName || '';
   const geohash = raw.geohash || raw.venue?.geohash || encodeGeohash(coords.lat, coords.lng, 9);
   const geohash6 = geohash.slice(0, 6);
   const venueSlug = slugify(venueName) || 'venue';
-  const venueId = raw.venue?.id || `venue_${venueSlug}_${geohash6}`;
+  const venueId = raw.venue?.id || (venueName ? `venue_${venueSlug}_${geohash6}` : null);
 
   // Organizer extraction
   const organizerName = raw.organizer?.name || raw.organizer_name || raw.club_name || raw.club?.name || raw.club || title;

@@ -927,3 +927,26 @@ test('Issue #66: mergeEntityDocuments preserves curated_fields on Organizers and
   assert.deepEqual(mergedOrg.subcategories, ['tennis', 'pickleball']);
   assert.deepEqual(mergedOrg.curated_fields, ['name', 'website', 'contact']);
 });
+
+test('sanitizeActivity does not copy title into venue.name when venue_name is missing', () => {
+  const activity = sanitizeActivity({
+    source: 'organizer_website',
+    source_id: 'class-1',
+    title: 'BOXING (ALL LEVELS)',
+    coordinates: { lat: -31.8546163, lng: 115.8934389 },
+    external_url: 'https://competitiveboxing.com.au/timetable',
+    organizer: { id: 'org_competitive_boxing', name: 'COMPETITIVE BOXING AND FITNESS PTY LTD' }
+  });
+
+  assert.equal(activity.venue.name, '');
+  assert.equal(activity.venue.id, null);
+
+  const entities = extractCanonicalEntities(activity, {
+    source: 'organizer_website',
+    source_id: 'class-1',
+    title: 'BOXING (ALL LEVELS)',
+    coordinates: { lat: -31.8546163, lng: 115.8934389 },
+    external_url: 'https://competitiveboxing.com.au/timetable'
+  });
+  assert.equal(entities.organizer.address, '');
+});
