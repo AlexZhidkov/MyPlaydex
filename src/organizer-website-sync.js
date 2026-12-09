@@ -1074,7 +1074,7 @@ async function ingestWebsiteActivity(rawActivity, {
   const effectiveRawActivity = {
     ...rawActivity,
     ...(shouldUseFallbackVenue ? { venue_name: fallbackVenueName } : {}),
-    ...(!rawActivity.suburb && target?.suburb ? { suburb: target.suburb } : {})
+    ...(!rawActivity.suburb && shouldUseFallbackVenue && target?.suburb ? { suburb: target.suburb } : {})
   };
 
   let resolved = resolveActivityVenueAndCoordinates(effectiveRawActivity, {
@@ -1117,6 +1117,9 @@ async function ingestWebsiteActivity(rawActivity, {
       title: effectiveRawActivity.title || '',
       venuesCatalog: effectiveVenuesCatalog
     });
+    if (lookupResult?.status === 'out_of_region') {
+      return null;
+    }
     if (lookupResult?.venue) {
       const foundVenue = lookupResult.venue;
       if (!venuesCatalog.some(v => v.id === foundVenue.id)) {

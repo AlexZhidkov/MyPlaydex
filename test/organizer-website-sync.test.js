@@ -2587,4 +2587,174 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(training.venue.name, 'Wyong Reserve');
     assert.equal(training.venue.google_place_id, 'ChIJ_cspfc_place_1');
   });
+
+  it('Issue #118: drops out_of_region Activities and avoids inheriting Organizer suburb onto Activities that name their own Venue', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-org-out-of-region-'));
+    const now = new Date('2026-12-09T00:00:00Z');
+
+    // Part A: Organizer target drops out_of_region Activities instead of keeping Organizer fallback coordinates
+    const orgAdapter = createMemoryAdapter({
+      organizers: [
+        {
+          id: 'org_perth_swim',
+          name: 'Perth Swim Academy',
+          website: 'https://perthswim.example.com/timetable',
+          coordinates: { lat: -31.9505, lng: 115.8605 }
+        }
+      ],
+      venues: [
+        {
+          id: 'venue_perth_pool',
+          name: 'Perth Swim Academy',
+          coordinates: { lat: -31.9505, lng: 115.8605 }
+        }
+      ]
+    });
+
+    const lookupCalls = [];
+    const placesVenueLookup = {
+      async lookupVenue(params) {
+        lookupCalls.push(params);
+        if (params.venueName === 'Geographe Leisure Centre') {
+          return { status: 'out_of_region', cached: false, venue: null, isNew: false };
+        }
+        return { status: 'miss', cached: false, venue: null, isNew: false };
+      },
+      getStats() { return { apiCalls: lookupCalls.length }; },
+      async flushCache() {}
+    };
+
+    const firecrawlClient = {
+      async health() { return { ok: true }; },
+      async map(url) { return { links: [url] }; },
+      async scrape(url) { return { url, markdown: 'Timetable', html: '<html><body>Timetable</body></html>' }; },
+      async flushCache() {}
+    };
+
+    const orgGeminiClient = {
+      async extractActivitiesFromMarkdown() {
+        return {
+          activities: [
+            {
+              title: 'Busselton Regional Squad',
+              category: 'sports',
+              weekday: 'Monday',
+              start_time: '17:00',
+              venue_name: 'Geographe Leisure Centre',
+              is_noise: false,
+              confidence: 'high'
+            },
+            {
+              title: 'Unmatched Named Studio Session',
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '18:00',
+              venue_name: 'Mystery Named Studio',
+              is_noise: false,
+              confidence: 'high'
+            },
+            {
+              title: 'Home Venue Squad',
+              category: 'sports',
+              weekday: 'Wednesday',
+              start_time: '19:00',
+              venue_name: null,
+              is_noise: false,
+              confidence: 'high'
+            }
+          ]
+        };
+      }
+    };
+
+    const orgSummary = await runOrganizerWebsiteSync({
+      adapter: orgAdapter,
+      firecrawlClient,
+      geminiClient: orgGeminiClient,
+      placesVenueLookup,
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'org-cache.json')),
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 5, now, pdfTimetableSeeds: [] },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    const orgUpserted = orgAdapter.upsertedBatches.flat();
+    assert.equal(orgSummary.upsertedCount, 2);
+    assert.equal(orgUpserted.find(a => a.title === 'Busselton Regional Squad'), undefined);
+    assert.ok(orgUpserted.find(a => a.title === 'Unmatched Named Studio Session'));
+    assert.equal(orgUpserted.find(a => a.title === 'Home Venue Squad')?.venue?.id, 'venue_perth_pool');
+    assert.equal(lookupCalls.find(c => c.venueName === 'Geographe Leisure Centre')?.suburb, '');
+
+    // Part B: PDF seed target with suburb inherits suburb on home-venue fallback, not on named venue
+    const pdfAdapter = createMemoryAdapter({
+      organizers: [],
+      venues: [
+        { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+      ]
+    });
+    const pdfLookupCalls = [];
+    const pdfPlacesLookup = {
+      async lookupVenue(params) {
+        pdfLookupCalls.push(params);
+        return { status: 'miss', cached: false, venue: null, isNew: false };
+      },
+      getStats() { return { apiCalls: pdfLookupCalls.length }; },
+      async flushCache() {}
+    };
+
+    await runOrganizerWebsiteSync({
+      adapter: pdfAdapter,
+      firecrawlClient,
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          return {
+            activities: [
+              {
+                title: 'Kings Park Run',
+                category: 'sports',
+                weekday: 'Saturday',
+                start_time: '08:00',
+                venue_name: 'Kings Park',
+                is_noise: false,
+                confidence: 'high'
+              },
+              {
+                title: 'Fallback Pool Session',
+                category: 'sports',
+                weekday: 'Sunday',
+                start_time: '09:00',
+                venue_name: null,
+                is_noise: false,
+                confidence: 'high'
+              }
+            ]
+          };
+        }
+      },
+      placesVenueLookup: pdfPlacesLookup,
+      cacheStore: createFileCacheStore(path.join(tmpDir, 'pdf-cache.json')),
+      dnsLookup: okDnsLookup,
+      options: {
+        dryRun: false,
+        maxDomains: 1,
+        now,
+        pdfTimetableSeeds: [
+          {
+            url: 'https://perthswim.example.com/perth-aquatic.pdf',
+            organizerId: 'org_perth_swim',
+            organizerName: 'Perth Swim Academy',
+            venueName: 'Unmatched Home Pool',
+            suburb: 'Perth'
+          }
+        ]
+      },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    const homeCall = pdfLookupCalls.find(c => c.venueName === 'Unmatched Home Pool');
+    assert.ok(homeCall);
+    assert.equal(homeCall.suburb, 'Perth');
+    const pdfUpserted = pdfAdapter.upsertedBatches.flat();
+    assert.equal(pdfUpserted.find(a => a.title === 'Kings Park Run')?.venue?.id, 'venue_kings_park');
+  });
 });

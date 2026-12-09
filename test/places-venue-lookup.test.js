@@ -173,4 +173,140 @@ describe('On-Demand Google Places Venue Lookup (ADR 0020)', () => {
     await lookup.flushCache();
     assert.equal(cache.flushCount, 1);
   });
+
+  it('returns out_of_region for strong-match out-of-Region Venues, caches it, prefers in-Region matches, and does not reject weak/closed/non-facility matches', async () => {
+    const cache = createMemoryCache();
+    const calls = [];
+    const currentNow = Date.parse('2026-12-03T10:00:00Z');
+    const jsonPlaces = (places) => ({ ok: true, async json() { return { places }; } });
+
+    const busseltonPlace = {
+      id: 'ChIJGeographeBusselton',
+      displayName: { text: 'Geographe Leisure Centre' },
+      formattedAddress: '1 Queen Elizabeth Ave, Busselton WA 6280, Australia',
+      location: { latitude: -33.655, longitude: 115.345 },
+      primaryType: 'sports_complex',
+      types: ['sports_complex'],
+      businessStatus: 'OPERATIONAL'
+    };
+    const perthDuplicateNamePlace = {
+      id: 'ChIJPilatesPerth',
+      displayName: { text: 'Coastal Studio' },
+      formattedAddress: '10 Scarborough Beach Rd, Scarborough WA 6019, Australia',
+      location: { latitude: -31.894, longitude: 115.76 },
+      primaryType: 'fitness_center',
+      types: ['fitness_center'],
+      businessStatus: 'OPERATIONAL'
+    };
+    const sydneyDuplicateNamePlace = {
+      id: 'ChIJPilatesSydney',
+      displayName: { text: 'Coastal Studio' },
+      formattedAddress: '10 Bondi Rd, Bondi NSW 2026, Australia',
+      location: { latitude: -33.891, longitude: 151.274 },
+      primaryType: 'fitness_center',
+      types: ['fitness_center'],
+      businessStatus: 'OPERATIONAL'
+    };
+
+    const fetchFn = async (_url, init) => {
+      const q = JSON.parse(init.body).textQuery;
+      calls.push(q);
+      if (q.includes('Geographe Leisure Centre')) {
+        return jsonPlaces([busseltonPlace]);
+      }
+      if (q.includes('Coastal Studio')) {
+        return jsonPlaces([sydneyDuplicateNamePlace, perthDuplicateNamePlace]);
+      }
+      if (q.includes('Bunbury Tennis Club')) {
+        return jsonPlaces([{
+          id: 'ChIJBunburyTennis',
+          displayName: { text: 'Bunbury Tennis Club Inc' },
+          formattedAddress: '10 Forrest Ave, Bunbury WA 6230, Australia',
+          location: { latitude: -33.327, longitude: 115.641 },
+          primaryType: 'sports_club',
+          types: ['sports_club'],
+          businessStatus: 'OPERATIONAL'
+        }]);
+      }
+      if (q.includes('Mystery Dojo')) {
+        return jsonPlaces([{
+          id: 'ChIJWeakSydney',
+          displayName: { text: 'Sydney Community Hall' },
+          formattedAddress: '1 George St, Sydney NSW 2000',
+          location: { latitude: -33.8688, longitude: 151.2093 },
+          primaryType: 'community_center',
+          types: ['community_center'],
+          businessStatus: 'OPERATIONAL'
+        }]);
+      }
+      if (q.includes('Busselton Closed Gym')) {
+        return jsonPlaces([{
+          id: 'ChIJClosedBusselton',
+          displayName: { text: 'Busselton Closed Gym' },
+          formattedAddress: '5 Queen St, Busselton WA 6280',
+          location: { latitude: -33.65, longitude: 115.34 },
+          primaryType: 'gym',
+          types: ['gym'],
+          businessStatus: 'CLOSED_PERMANENTLY'
+        }]);
+      }
+      if (q.includes('Busselton Locality')) {
+        return jsonPlaces([{
+          id: 'ChIJBusseltonLocality',
+          displayName: { text: 'Busselton Locality' },
+          formattedAddress: 'Busselton WA 6280',
+          location: { latitude: -33.65, longitude: 115.34 },
+          primaryType: 'locality',
+          types: ['locality'],
+          businessStatus: 'OPERATIONAL'
+        }]);
+      }
+      return jsonPlaces([]);
+    };
+
+    const lookup = createPlacesVenueLookup({
+      apiKey: 'test-places-key',
+      fetchFn,
+      cacheStore: cache,
+      maxLookupsPerRun: 10,
+      now: () => currentNow,
+      logger: { warn() {} }
+    });
+
+    // 1. Strong out-of-region exactSlug match returns out_of_region and caches outOfRegion: true
+    const oor1 = await lookup.lookupVenue({ venueName: 'Geographe Leisure Centre', venuesCatalog: [] });
+    assert.equal(oor1.status, 'out_of_region');
+    assert.equal(oor1.cached, false);
+    assert.equal(oor1.venue, null);
+    assert.equal(calls.length, 1);
+
+    const cachedEntry = cache.store.get('places_text:geographe_leisure_centre');
+    assert.equal(cachedEntry.outOfRegion, true);
+
+    // 2. Subsequent lookup hits cache and returns out_of_region without another API call
+    const oor2 = await lookup.lookupVenue({ venueName: 'Geographe Leisure Centre', venuesCatalog: [] });
+    assert.equal(oor2.status, 'out_of_region');
+    assert.equal(oor2.cached, true);
+    assert.equal(oor2.venue, null);
+    assert.equal(calls.length, 1);
+
+    // 3. Strong out-of-region allSmallerContained match also returns out_of_region
+    const oorContained = await lookup.lookupVenue({ venueName: 'Bunbury Tennis Club', venuesCatalog: [] });
+    assert.equal(oorContained.status, 'out_of_region');
+    assert.equal(calls.length, 2);
+
+    // 4. Any plausible in-Region match wins over an out-of-Region candidate (even if out-of-Region appears first)
+    const inRegion = await lookup.lookupVenue({ venueName: 'Coastal Studio', venuesCatalog: [] });
+    assert.equal(inRegion.status, 'created');
+    assert.equal(inRegion.venue.google_place_id, 'ChIJPilatesPerth');
+    assert.equal(calls.length, 3);
+
+    // 5. Weak/generic, closed, and non-facility out-of-region places return miss (not out_of_region)
+    const weak = await lookup.lookupVenue({ venueName: 'Mystery Dojo', venuesCatalog: [] });
+    assert.equal(weak.status, 'miss');
+    const closed = await lookup.lookupVenue({ venueName: 'Busselton Closed Gym', venuesCatalog: [] });
+    assert.equal(closed.status, 'miss');
+    const locality = await lookup.lookupVenue({ venueName: 'Busselton Locality', venuesCatalog: [] });
+    assert.equal(locality.status, 'miss');
+  });
 });

@@ -69,65 +69,69 @@ export function isEligibleVenueLookupCandidate(venueName = '', context = {}) {
 }
 
 /**
- * Validates that a returned Google Place is an operational Greater Perth facility
- * that plausibly matches the queried venue name.
+ * Validates that a returned Google Place is an operational Greater Perth Venue
+ * that plausibly matches the queried venue name, and flags strong out-of-Region
+ * Venue matches so callers can drop confirmed non-Perth Venues.
  *
  * @param {string} queryName
  * @param {object} place
  * @param {{ suburb?: string }} [context={}]
- * @returns {{ plausible: boolean, score: number }}
+ * @returns {{ plausible: boolean, score: number, outOfRegion: boolean }}
  */
 export function evaluatePlaceMatch(queryName, place, context = {}) {
   if (!place || typeof place !== 'object') {
-    return { plausible: false, score: 0 };
+    return { plausible: false, score: 0, outOfRegion: false };
   }
   if (place.businessStatus === 'CLOSED_PERMANENTLY') {
-    return { plausible: false, score: 0 };
+    return { plausible: false, score: 0, outOfRegion: false };
   }
   const placeName = String(place.displayName?.text || '').trim();
   const lat = place.location?.latitude;
   const lng = place.location?.longitude;
   if (!placeName || typeof lat !== 'number' || typeof lng !== 'number') {
-    return { plausible: false, score: 0 };
-  }
-  if (!isWithinPerthRadius({ lat, lng })) {
-    return { plausible: false, score: 0 };
+    return { plausible: false, score: 0, outOfRegion: false };
   }
   if (place.primaryType && NON_FACILITY_PRIMARY_TYPES.has(place.primaryType)) {
-    return { plausible: false, score: 0 };
+    return { plausible: false, score: 0, outOfRegion: false };
   }
 
   const cleanedQuery = stripVenueSubSpace(queryName);
   const querySlug = slugify(cleanedQuery);
   const placeSlug = slugify(placeName);
   if (!querySlug || !placeSlug) {
-    return { plausible: false, score: 0 };
+    return { plausible: false, score: 0, outOfRegion: false };
   }
 
   const queryTokens = tokenizeNormalized(cleanedQuery);
   const placeTokens = tokenizeNormalized(placeName);
   const { jaccard, sharedCount, allSmallerContained } = computeTokenSimilarity(queryTokens, placeTokens);
+  const exactSlug = querySlug === placeSlug;
+
+  if (!isWithinPerthRadius({ lat, lng })) {
+    const outOfRegion = exactSlug || allSmallerContained || jaccard >= 0.6;
+    return { plausible: false, score: 0, outOfRegion };
+  }
+
   const combinedPlaceTokens = tokenizeNormalized(`${placeName} ${place.formattedAddress || ''}`);
   const combinedSim = computeTokenSimilarity(queryTokens, combinedPlaceTokens);
-  const exactSlug = querySlug === placeSlug;
   const addressLower = String(place.formattedAddress || '').toLowerCase();
   const suburbLower = String(context.suburb || '').trim().toLowerCase();
   const suburbMatchesAddress = Boolean(suburbLower && addressLower.includes(suburbLower));
 
   if (exactSlug) {
-    return { plausible: true, score: 100 + (suburbMatchesAddress ? 5 : 0) };
+    return { plausible: true, score: 100 + (suburbMatchesAddress ? 5 : 0), outOfRegion: false };
   }
   if (allSmallerContained) {
-    return { plausible: true, score: 85 + jaccard * 10 + (suburbMatchesAddress ? 5 : 0) };
+    return { plausible: true, score: 85 + jaccard * 10 + (suburbMatchesAddress ? 5 : 0), outOfRegion: false };
   }
   if (sharedCount >= 1 && combinedSim.allSmallerContained) {
-    return { plausible: true, score: 75 + combinedSim.jaccard * 10 + (suburbMatchesAddress ? 5 : 0) };
+    return { plausible: true, score: 75 + combinedSim.jaccard * 10 + (suburbMatchesAddress ? 5 : 0), outOfRegion: false };
   }
   if (jaccard >= 0.4 || sharedCount >= 2) {
-    return { plausible: true, score: 60 + jaccard * 20 + sharedCount * 2 + (suburbMatchesAddress ? 5 : 0) };
+    return { plausible: true, score: 60 + jaccard * 20 + sharedCount * 2 + (suburbMatchesAddress ? 5 : 0), outOfRegion: false };
   }
 
-  return { plausible: false, score: 0 };
+  return { plausible: false, score: 0, outOfRegion: false };
 }
 
 /**
@@ -257,6 +261,9 @@ export function createPlacesVenueLookup({
       const cached = await cacheStore.get(cacheKey);
       if (cached && typeof cached.checkedAt === 'number' && (nowMs - cached.checkedAt) < effectiveTtl) {
         stats.cacheHits += 1;
+        if (cached.outOfRegion) {
+          return { status: 'out_of_region', cached: true, venue: null, isNew: false };
+        }
         if (!cached.place) {
           return { status: 'miss', cached: true, venue: null, isNew: false };
         }
@@ -321,18 +328,23 @@ export function createPlacesVenueLookup({
     }
 
     let best = null;
+    let outOfRegionMatch = null;
     for (const place of places) {
       const evaluation = evaluatePlaceMatch(cleanedName, place, { suburb });
       if (evaluation.plausible && (!best || evaluation.score > best.score)) {
         best = { place, score: evaluation.score };
+      } else if (!best && evaluation.outOfRegion && !outOfRegionMatch) {
+        outOfRegionMatch = place;
       }
     }
 
     const matchedPlace = best?.place || null;
+    const isOutOfRegion = !matchedPlace && Boolean(outOfRegionMatch);
     if (cacheStore && typeof cacheStore.set === 'function') {
       await cacheStore.set(cacheKey, {
         checkedAt: nowMs,
         query: textQuery,
+        ...(isOutOfRegion ? { outOfRegion: true } : {}),
         place: matchedPlace
           ? {
               id: matchedPlace.id,
@@ -348,6 +360,9 @@ export function createPlacesVenueLookup({
     }
 
     if (!matchedPlace) {
+      if (isOutOfRegion) {
+        return { status: 'out_of_region', cached: false, venue: null, isNew: false };
+      }
       return { status: 'miss', cached: false, venue: null, isNew: false };
     }
 
