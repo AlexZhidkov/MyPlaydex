@@ -21,10 +21,12 @@ export const STIRLING_CONFIG = {
   searchParam: [
     { key: 'classname', values: ['AWPT.Event'], or: 'true', operator: 'eq' },
     { key: 'searchindexes', values: ['events'], or: 'true', operator: 'eq' },
-    { key: 'nodealiaspath', values: ['/'], or: 'true', operator: 'eq' },
-    { key: 'FilterIsExpired', values: ['false'], or: 'true', operator: 'eq' }
+    // Matches the hidden ExcludedContentItemIDs input on Stirling's live events-calendar page
+    { key: 'ExcludedContentItemIDs', values: ['21349'], or: 'true', operator: 'eq' }
   ],
-  searchFilter: [],
+  searchFilter: [
+    { key: 'Sort', or: false, operator: '', datainput: 'dropdownlist', values: ['EventPossibleStart ASC'] }
+  ],
   defaultOrganizer: {
     id: 'org_city_of_stirling',
     name: 'City of Stirling',

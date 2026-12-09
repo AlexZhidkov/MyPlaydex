@@ -218,6 +218,12 @@ test('Seam 3: Stirling Crawler posts to /ksearch/eventresult with lowercase even
   const searchParam = JSON.parse(requests[0].init.headers.SearchParam);
   const indexParam = searchParam.find(p => p.key === 'searchindexes');
   assert.deepEqual(indexParam, { key: 'searchindexes', values: ['events'], or: 'true', operator: 'eq' });
+  const excludedParam = searchParam.find(p => p.key === 'ExcludedContentItemIDs');
+  assert.deepEqual(excludedParam, { key: 'ExcludedContentItemIDs', values: ['21349'], or: 'true', operator: 'eq' });
+  const searchFilter = JSON.parse(requests[0].init.headers.SearchFilter);
+  assert.deepEqual(searchFilter, [
+    { key: 'Sort', or: false, operator: '', datainput: 'dropdownlist', values: ['EventPossibleStart ASC'] }
+  ]);
 });
 
 test('Seam 3: Stirling Crawler parses modern /ksearch/eventresult payload end-to-end with venue suburb, cost, and schedule', async () => {
