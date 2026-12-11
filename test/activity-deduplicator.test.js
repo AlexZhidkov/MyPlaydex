@@ -300,7 +300,6 @@ test('Slice 4: weekly Activity absorbs high-confidence dated occurrence while di
     source: 'facebook',
     source_id: 'dated_2',
     title: 'Junior Coaching Clinic',
-    organizer: { id: 'org_different', name: 'Junior Hoops' },
     schedule: {
       recurrence: 'none',
       start_date: '2026-12-01',
@@ -1497,6 +1496,91 @@ test('planActivityDeduplication preserves remaining review reasons when clearing
   const plan = planActivityDeduplication([claremont, joondalupMissingTime]);
   assert.equal(plan.stats.staleFlagsCleared, 1);
   assert.equal(plan.activitiesToUpdate.length, 1);
+  assert.equal(plan.activitiesToUpdate[0].duplicate_candidate_id, null);
+  assert.equal(plan.activitiesToUpdate[0].needs_review, true);
+  assert.equal(plan.activitiesToUpdate[0].review_reason, 'missing_start_time');
+});
+
+test('Unrelated weekly-vs-dated pairs within 500m stay distinct without title or organizer overlap, while weak-title overlaps still flag', () => {
+  const weeklyMensCircle = makeActivity({
+    id: 'humanitix_6a27a6956cdfe65b8a18de9b',
+    source: 'humanitix',
+    source_id: '6a27a6956cdfe65b8a18de9b',
+    title: "Brothers WA - Scarborough Men's Circle",
+    organizer: { id: 'org_brothers_wa', name: "Brothers WA - Scarborough Men's Circle" },
+    venue: {
+      id: 'venue_scarborough_amphitheatre_qd66d1',
+      name: 'Scarborough Amphitheatre',
+      google_place_id: 'ChIJIwNibNWoMioRYYmfuDYBW_w',
+      coordinates: { lat: -31.8944254, lng: 115.755615 },
+      geohash: 'qd66d1f9t'
+    },
+    schedule: {
+      recurrence: 'weekly',
+      start_date: '2026-12-05',
+      start_time: '06:30',
+      end_date: null,
+      end_time: '08:30',
+      day_of_week: 6
+    },
+    needs_review: false,
+    review_reason: null
+  });
+
+  const nonWeeklyUnrelated = makeActivity({
+    id: 'swan_24262',
+    source: 'swan',
+    source_id: '24262',
+    title: 'Christmas in Elfenbrook 2026',
+    organizer: { id: 'org_swan_city_titans_incorporated', name: 'Swan City Titans Incorporated' },
+    venue: {
+      id: 'venue_main_street_piazza_qd66d1',
+      name: 'Main Street Piazza',
+      google_place_id: null,
+      coordinates: { lat: -31.8942, lng: 115.7571 },
+      geohash: 'qd66d1gdz'
+    },
+    schedule: {
+      recurrence: 'none',
+      start_date: null,
+      start_time: null,
+      end_date: null,
+      end_time: null,
+      day_of_week: 6
+    }
+  });
+
+  // 1. Unrelated titles and different organizers within ~140m stay distinct
+  const distinctRes = deduplicateActivities([nonWeeklyUnrelated], [weeklyMensCircle]);
+  assert.equal(distinctRes.stats.flaggedBorderline, 0);
+  assert.equal(distinctRes.stats.distinct, 1);
+  assert.notEqual(distinctRes.activitiesToUpsert[0].review_reason, 'possible_duplicate');
+  assert.equal(distinctRes.activitiesToUpsert[0].duplicate_candidate_id ?? null, null);
+
+  // 2. Weak title overlap (Jaccard >= 0.25) with different organizer within 500m still flags borderline
+  const weakTitleOverlap = makeActivity({
+    ...nonWeeklyUnrelated,
+    id: 'swan_weak_overlap',
+    source_id: 'weak_overlap',
+    title: "Scarborough Men's Circle Gathering"
+  });
+  const borderlineRes = deduplicateActivities([weakTitleOverlap], [weeklyMensCircle]);
+  assert.equal(borderlineRes.stats.flaggedBorderline, 1);
+  assert.equal(borderlineRes.activitiesToUpsert[0].needs_review, true);
+  assert.equal(borderlineRes.activitiesToUpsert[0].review_reason, 'possible_duplicate');
+  assert.equal(borderlineRes.activitiesToUpsert[0].duplicate_candidate_id, weeklyMensCircle.id);
+
+  // 3. planActivityDeduplication clears stale possible_duplicate flag and preserves missing_start_time
+  const staleFlagged = {
+    ...nonWeeklyUnrelated,
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: weeklyMensCircle.id
+  };
+  const plan = planActivityDeduplication([weeklyMensCircle, staleFlagged]);
+  assert.equal(plan.stats.staleFlagsCleared, 1);
+  assert.equal(plan.activitiesToUpdate.length, 1);
+  assert.equal(plan.activitiesToUpdate[0].id, 'swan_24262');
   assert.equal(plan.activitiesToUpdate[0].duplicate_candidate_id, null);
   assert.equal(plan.activitiesToUpdate[0].needs_review, true);
   assert.equal(plan.activitiesToUpdate[0].review_reason, 'missing_start_time');

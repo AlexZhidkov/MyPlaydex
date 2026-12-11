@@ -19,6 +19,7 @@
     "sync:cockburn": "node src/crawler-runner.js --crawler=cockburn",
     "sync:fremantle": "node src/crawler-runner.js --crawler=fremantle",
     "sync:local-councils": "node src/crawler-runner.js --crawler=local-councils",
+    "sync:dlgsc": "node src/crawler-runner.js --crawler=dlgsc",
     "enrich:organizers": "node src/organizer-enricher.js",
     "sync:organizer-websites": "node src/organizer-website-sync.js",
     "sync:venues": "node src/venue-website-sync.js",

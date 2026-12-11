@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createDlgscCrawler, DLGSC_ENDPOINT } from '../src/crawlers/dlgsc-crawler.js';
+import { getDefaultCrawlers } from '../src/crawler-runner.js';
 import { sanitizeOrganizer, sanitizeListing } from '../src/sanitizer.js';
 import { createFirestoreAdapter } from '../src/firestore-adapter.js';
 
@@ -448,4 +449,17 @@ test('Seam 5: DLGSC Crawler falls back to per-club recovery when a single record
   );
   assert.equal(listings[0].contact.facebook, 'https://www.facebook.com/HealthyClubOne');
   assert.equal(listings[1].name, 'Healthy "Club" Three');
+});
+
+test('Seam 5: DLGSC Crawler is marked localOnly and excluded from default scheduled crawlers unless opted in', () => {
+  const crawler = createDlgscCrawler();
+  assert.equal(crawler.localOnly, true);
+
+  const defaults = getDefaultCrawlers();
+  assert.equal(defaults.find(c => c.name === 'dlgsc'), undefined, 'dlgsc should be excluded from default scheduled crawlers');
+
+  const optedIn = getDefaultCrawlers({ includeDlgsc: true });
+  const dlgsc = optedIn.find(c => c.name === 'dlgsc');
+  assert.ok(dlgsc, 'dlgsc should be registered when includeDlgsc is true');
+  assert.equal(dlgsc.localOnly, true);
 });

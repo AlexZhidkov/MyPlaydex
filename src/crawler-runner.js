@@ -377,6 +377,7 @@ const DEFAULT_CRAWLER_FACTORIES = [
  * @param {boolean} [options.includeVisitPerth=false]
  * @param {boolean} [options.includeCockburn=false]
  * @param {boolean} [options.includeFremantle=false]
+ * @param {boolean} [options.includeDlgsc=false]
  * @returns {Array<object>}
  */
 export function getDefaultCrawlers(options = {}) {
@@ -385,6 +386,7 @@ export function getDefaultCrawlers(options = {}) {
     visit_perth: Boolean(options.includeVisitPerth),
     cockburn: Boolean(options.includeCockburn),
     fremantle: Boolean(options.includeFremantle),
+    dlgsc: Boolean(options.includeDlgsc),
     eventbrite: Boolean(options.includeEventbrite),
     humanitix: Boolean(options.includeHumanitix)
   };
@@ -515,12 +517,14 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const includeVisitPerth = includeLocal || normalizedTarget === 'visit_perth' || args.includes('--include-visit-perth');
   const includeCockburn = includeLocal || normalizedTarget === 'cockburn' || args.includes('--include-cockburn');
   const includeFremantle = includeLocal || normalizedTarget === 'fremantle' || args.includes('--include-fremantle');
+  const includeDlgsc = includeLocal || normalizedTarget === 'dlgsc' || args.includes('--include-dlgsc');
   const crawlers = options.crawlers || getDefaultCrawlers({
     includeLocal,
     includeEventbrite,
     includeVisitPerth,
     includeCockburn,
-    includeFremantle
+    includeFremantle,
+    includeDlgsc
   });
 
   const summary = await runCrawlerHarness({

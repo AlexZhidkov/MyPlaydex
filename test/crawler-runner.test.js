@@ -508,11 +508,11 @@ test('Seam 7: getDefaultCrawlers registers the 14 scheduled crawlers and exclude
   assert.ok(names.includes('nedlands'), 'nedlands should be in default crawlers');
   assert.ok(names.includes('joondalup'), 'joondalup should be in default crawlers');
   assert.ok(names.includes('swan'), 'swan should be in default crawlers');
-  assert.ok(names.includes('dlgsc'), 'dlgsc should be in default crawlers');
+  assert.ok(!names.includes('dlgsc'), 'dlgsc should be excluded from default scheduled crawlers');
   assert.ok(names.includes('volleyball_wa'), 'volleyball_wa should be in default crawlers');
   assert.ok(names.includes('meetup'), 'meetup should be in default crawlers');
   assert.ok(!names.includes('eventbrite'), 'eventbrite should be excluded from default scheduled crawlers');
-  assert.equal(names.length, 14);
+  assert.equal(names.length, 13);
 
   const vincent = crawlers.find(c => c.name === 'vincent');
   assert.equal(vincent?.group, 'councils');
@@ -526,21 +526,26 @@ test('Seam 7: getDefaultCrawlers registers the 14 scheduled crawlers and exclude
   const withVisitPerth = getDefaultCrawlers({ includeVisitPerth: true });
   const withVisitPerthNames = withVisitPerth.map(c => c.name);
   assert.ok(withVisitPerthNames.includes('visit_perth'), 'visit_perth should be included when includeVisitPerth is true');
-  assert.equal(withVisitPerthNames.length, 15);
+  assert.equal(withVisitPerthNames.length, 14);
 
   const withFremantle = getDefaultCrawlers({ includeFremantle: true });
   const withFremantleNames = withFremantle.map(c => c.name);
   assert.ok(withFremantleNames.includes('fremantle'), 'fremantle should be included when includeFremantle is true');
-  assert.equal(withFremantleNames.length, 15);
+  assert.equal(withFremantleNames.length, 14);
+
+  const withDlgsc = getDefaultCrawlers({ includeDlgsc: true });
+  const withDlgscNames = withDlgsc.map(c => c.name);
+  assert.ok(withDlgscNames.includes('dlgsc'), 'dlgsc should be included when includeDlgsc is true');
+  assert.equal(withDlgscNames.length, 14);
 
   const withEventbrite = getDefaultCrawlers({ includeEventbrite: true });
   const withEventbriteNames = withEventbrite.map(c => c.name);
   assert.ok(withEventbriteNames.includes('eventbrite'), 'eventbrite should be included when includeEventbrite is true');
-  assert.equal(withEventbriteNames.length, 15);
+  assert.equal(withEventbriteNames.length, 14);
 
-  const withAllOptIn = getDefaultCrawlers({ includeVisitPerth: true, includeCockburn: true, includeFremantle: true, includeEventbrite: true, includeHumanitix: true });
+  const withAllOptIn = getDefaultCrawlers({ includeVisitPerth: true, includeCockburn: true, includeFremantle: true, includeDlgsc: true, includeEventbrite: true, includeHumanitix: true });
   assert.equal(withAllOptIn.length, 19);
-  for (const localName of ['visit_perth', 'cockburn', 'fremantle', 'eventbrite', 'humanitix']) {
+  for (const localName of ['visit_perth', 'cockburn', 'fremantle', 'dlgsc', 'eventbrite', 'humanitix']) {
     assert.equal(withAllOptIn.find(c => c.name === localName)?.localOnly, true, `${localName} should have localOnly=true`);
   }
 
@@ -548,6 +553,7 @@ test('Seam 7: getDefaultCrawlers registers the 14 scheduled crawlers and exclude
   assert.equal(withIncludeLocal.length, 19);
   assert.ok(withIncludeLocal.some(c => c.name === 'cockburn'));
   assert.ok(withIncludeLocal.some(c => c.name === 'fremantle'));
+  assert.ok(withIncludeLocal.some(c => c.name === 'dlgsc'));
   assert.ok(withIncludeLocal.some(c => c.name === 'humanitix'));
 });
 

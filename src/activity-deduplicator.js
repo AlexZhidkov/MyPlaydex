@@ -666,9 +666,8 @@ function evaluateCandidateMatch(incoming, candidate) {
     };
   }
 
-  const isWeeklyVsDated = isWeeklyA !== isWeeklyB;
   if (
-    (within500m && (weakTitle || sameOrg || isWeeklyVsDated)) ||
+    (within500m && (weakTitle || sameOrg)) ||
     ((fallbackA || fallbackB) && exactNormalizedTitle && (sameOrg || sameNormalizedVenueName))
   ) {
     return {

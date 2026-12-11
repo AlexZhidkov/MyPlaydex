@@ -278,6 +278,7 @@ export function createDlgscCrawler(options = {}) {
 
   return {
     name: 'dlgsc',
+    localOnly: true,
     ...(typeof options.minExpectedListings === 'number' ? { minExpectedListings: options.minExpectedListings } : {}),
 
     async fetchListings() {
