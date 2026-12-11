@@ -11,6 +11,91 @@ import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../public/shared/perth
 
 export const PERTH_CENTROID = { lat: -31.9505, lng: 115.8605 };
 export const MAX_PERTH_RADIUS_KM = 85;
+export const NAME_ONLY_SUBURB_MAX_DISTANCE_KM = 8;
+export const NAME_ONLY_FALLBACK_CENTROID_MAX_DISTANCE_KM = 20;
+
+const SPECIFIC_PERTH_SUBURB_MATCHERS = (() => {
+  const seen = new Set();
+  const entries = [];
+  for (const suburb of PERTH_SUBURBS) {
+    const lowerName = String(suburb?.name || '').trim().toLowerCase();
+    // Exclude generic "Perth" so metro-wide mentions don't reject outer-suburb venues.
+    if (!lowerName || lowerName === 'perth' || seen.has(lowerName)) continue;
+    seen.add(lowerName);
+    const escaped = lowerName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    entries.push({
+      suburb,
+      key: lowerName,
+      regex: new RegExp(`\\b${escaped}\\b`, 'gi')
+    });
+  }
+  return entries.sort((a, b) => b.key.length - a.key.length);
+})();
+
+function extractSpecificPerthSuburbs(text = '') {
+  const normalizedText = String(text || '');
+  if (!normalizedText.trim()) return [];
+
+  let working = normalizedText.toLowerCase();
+  const found = [];
+  const foundKeys = new Set();
+
+  for (const matcher of SPECIFIC_PERTH_SUBURB_MATCHERS) {
+    matcher.regex.lastIndex = 0;
+    if (!matcher.regex.test(working)) continue;
+    if (!foundKeys.has(matcher.key)) {
+      foundKeys.add(matcher.key);
+      found.push(matcher.suburb);
+    }
+    matcher.regex.lastIndex = 0;
+    working = working.replace(matcher.regex, match => ' '.repeat(match.length));
+  }
+
+  const postcodeMatches = normalizedText.match(/\b6\d{3}\b/g) || [];
+  for (const code of postcodeMatches) {
+    const suburb = getSuburbByPostcodeOrName(code);
+    if (!suburb) continue;
+    const key = String(suburb.name || '').trim().toLowerCase();
+    if (!key || key === 'perth' || foundKeys.has(key)) continue;
+    foundKeys.add(key);
+    found.push(suburb);
+  }
+
+  return found;
+}
+
+function extractListingSuburbsForVenueGuard(raw = {}) {
+  const structuredText = [
+    raw.location_text,
+    raw.address,
+    raw.suburb,
+    raw.venue?.address,
+    raw.venue_name,
+    raw.venue?.name
+  ].filter(Boolean).join(' ');
+  const fromStructured = extractSpecificPerthSuburbs(structuredText);
+  if (fromStructured.length > 0) {
+    return fromStructured;
+  }
+
+  const fallbackText = [raw.title, raw.description].filter(Boolean).join(' ');
+  return extractSpecificPerthSuburbs(fallbackText);
+}
+
+function isNameOnlyVenueMatchGeographicallyConsistent(candidateCoords, raw, suppliedFallback) {
+  const mentionedSuburbs = extractListingSuburbsForVenueGuard(raw);
+  if (mentionedSuburbs.length > 0) {
+    return mentionedSuburbs.some(
+      suburb => calculateDistanceKm(candidateCoords, suburb) <= NAME_ONLY_SUBURB_MAX_DISTANCE_KM
+    );
+  }
+
+  if (suppliedFallback && isWithinPerthRadius(suppliedFallback)) {
+    return calculateDistanceKm(candidateCoords, suppliedFallback) <= NAME_ONLY_FALLBACK_CENTROID_MAX_DISTANCE_KM;
+  }
+
+  return true;
+}
 
 const NON_WA_LOCATION_REGEX = /\b(NSW|VIC|QLD|SA|TAS|ACT|NT|New South Wales|Victoria(?!\s+(?:Park|Quay|Square|St(?:reet)?|Rd|Road|Ave(?:nue)?|Pde|Parade|Pl(?:ace)?|Dr(?:ive)?|Ct|Court|Way|Ln|Lane|Tce|Terrace|Cres(?:cent)?|Gardens|Bridge|Library|Leisurelife)\b)|Queensland|South Australia|Tasmania|Northern Territory|Sydney|Melbourne|Brisbane|Adelaide|Hobart|Canberra|Darwin)\b/i;
 const WA_LOCATION_REGEX = /\b(WA|Western Australia|Perth)\b/i;
@@ -199,6 +284,8 @@ export function resolveActivityVenueAndCoordinates(raw = {}, options = {}) {
     return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
   }
 
+  const suppliedFallback = raw.fallbackCentroid || raw.fallback_centroid || fallbackCentroid;
+
   // Step 2: Normalized Venue name/slug lookup against /venues catalog
   const venueName = raw.venue_name || raw.venue?.name || '';
   const nameMatch = matchVenueByNameOnly(venueName, venuesCatalog);
@@ -206,19 +293,21 @@ export function resolveActivityVenueAndCoordinates(raw = {}, options = {}) {
     if (!isWithinPerthRadius(nameMatch.candidate.coordinates)) {
       return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
     }
-    const resolvedGeohash = nameMatch.candidate.geohash ||
-      encodeGeohash(nameMatch.candidate.coordinates.lat, nameMatch.candidate.coordinates.lng, 9);
-    return resolvedVenueResult(nameMatch.candidate.coordinates, {
-      geohash: resolvedGeohash,
-      venueOverride: {
-        id: nameMatch.candidate.id,
-        name: nameMatch.candidate.name,
-        coordinates: nameMatch.candidate.coordinates,
+    if (isNameOnlyVenueMatchGeographicallyConsistent(nameMatch.candidate.coordinates, raw, suppliedFallback)) {
+      const resolvedGeohash = nameMatch.candidate.geohash ||
+        encodeGeohash(nameMatch.candidate.coordinates.lat, nameMatch.candidate.coordinates.lng, 9);
+      return resolvedVenueResult(nameMatch.candidate.coordinates, {
         geohash: resolvedGeohash,
-        google_place_id: nameMatch.candidate.google_place_id || null
-      },
-      fallbackReviewReason: nameMatch.status === 'uncertain' ? 'uncertain_venue_match' : null
-    });
+        venueOverride: {
+          id: nameMatch.candidate.id,
+          name: nameMatch.candidate.name,
+          coordinates: nameMatch.candidate.coordinates,
+          geohash: resolvedGeohash,
+          google_place_id: nameMatch.candidate.google_place_id || null
+        },
+        fallbackReviewReason: nameMatch.status === 'uncertain' ? 'uncertain_venue_match' : null
+      });
+    }
   }
 
   // Step 3: Greater Perth suburb/postcode centroid lookup
@@ -241,7 +330,6 @@ export function resolveActivityVenueAndCoordinates(raw = {}, options = {}) {
   }
 
   // Step 4: Supplied fallback centroid (e.g. LGA centroid) or Organizer centroid
-  const suppliedFallback = raw.fallbackCentroid || raw.fallback_centroid || fallbackCentroid;
   if (suppliedFallback && isWithinPerthRadius(suppliedFallback)) {
     return resolvedVenueResult(
       { lat: suppliedFallback.lat, lng: suppliedFallback.lng },

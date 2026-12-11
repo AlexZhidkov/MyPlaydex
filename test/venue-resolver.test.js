@@ -155,3 +155,89 @@ test('detectOutOfRegionLocation flags regional WA postcodes, regional WA towns, 
     suburb: 'Scarborough'
   }).outOfRegion, false);
 });
+
+test('Step 2 guard: rejects name-only /venues match when conflicting with suburb or distant fallbackCentroid', () => {
+  const scarboroughPiazza = {
+    id: 'venue_main_street_piazza_qd66d1',
+    name: 'Main Street Piazza',
+    coordinates: { lat: -31.8942, lng: 115.7571 },
+    geohash: 'qd66d1gdz'
+  };
+  const yanchepVenue = {
+    id: 'venue_yanchep_hub',
+    name: 'Yanchep Community Hub',
+    coordinates: { lat: -31.5495, lng: 115.7280 },
+    geohash: 'qd66y1234'
+  };
+  const swanLgaCentroid = { lat: -31.8906, lng: 116.0028 };
+  const wannerooLgaCentroid = { lat: -31.7508, lng: 115.8039 };
+  const stirlingLgaCentroid = { lat: -31.8847, lng: 115.8079 };
+  const ellenbrook = getSuburbByPostcodeOrName('Ellenbrook');
+
+  // 1. Conflicting suburb in description ("in Ellenbrook") falls through to Step 3 (Ellenbrook centroid)
+  const conflictingSuburb = resolveActivityVenueAndCoordinates(
+    {
+      title: 'Christmas in Elfenbrook 2026',
+      description: 'Six hours of festive magic in Ellenbrook.',
+      venue_name: 'Main Street Piazza'
+    },
+    { venuesCatalog: [scarboroughPiazza], fallbackCentroid: swanLgaCentroid }
+  );
+  assert.equal(conflictingSuburb.outOfArea, false);
+  assert.deepEqual(conflictingSuburb.coordinates, { lat: ellenbrook.lat, lng: ellenbrook.lng });
+  assert.equal(conflictingSuburb.venueOverride, null);
+  assert.equal(conflictingSuburb.fallbackReviewReason, 'unmatched_venue');
+
+  // 2. No suburb mentioned, but fallbackCentroid is > 20 km away -> falls through to Step 4 (LGA centroid)
+  const distantFallback = resolveActivityVenueAndCoordinates(
+    {
+      title: 'Swan Twilight Market',
+      description: 'Evening market with local stalls.',
+      venue_name: 'Main Street Piazza'
+    },
+    { venuesCatalog: [scarboroughPiazza], fallbackCentroid: swanLgaCentroid }
+  );
+  assert.equal(distantFallback.outOfArea, false);
+  assert.deepEqual(distantFallback.coordinates, swanLgaCentroid);
+  assert.equal(distantFallback.venueOverride, null);
+  assert.equal(distantFallback.fallbackReviewReason, 'unmatched_venue');
+
+  // 3a. Generic "Perth" in description must NOT reject a valid name-only match
+  const genericPerth = resolveActivityVenueAndCoordinates(
+    {
+      title: 'Summer Fair',
+      description: 'Join families across Perth for markets.',
+      venue_name: 'Main Street Piazza'
+    },
+    { venuesCatalog: [scarboroughPiazza], fallbackCentroid: stirlingLgaCentroid }
+  );
+  assert.equal(genericPerth.outOfArea, false);
+  assert.equal(genericPerth.venueOverride?.id, 'venue_main_street_piazza_qd66d1');
+  assert.equal(genericPerth.fallbackReviewReason, null);
+
+  // 3b. Matching specific suburb within 8 km succeeds even when fallbackCentroid is > 20 km away
+  const wideLgaWithMatchingSuburb = resolveActivityVenueAndCoordinates(
+    {
+      title: 'Yanchep Social Run',
+      description: 'Meet in Yanchep for a 5km loop.',
+      venue_name: 'Yanchep Community Hub'
+    },
+    { venuesCatalog: [yanchepVenue], fallbackCentroid: wannerooLgaCentroid }
+  );
+  assert.equal(wideLgaWithMatchingSuburb.outOfArea, false);
+  assert.equal(wideLgaWithMatchingSuburb.venueOverride?.id, 'venue_yanchep_hub');
+  assert.equal(wideLgaWithMatchingSuburb.fallbackReviewReason, null);
+
+  // 3c. No suburb mentioned and fallbackCentroid is within 20 km -> accepts match
+  const closeFallback = resolveActivityVenueAndCoordinates(
+    {
+      title: 'Upcycle Markets',
+      description: 'Local sustainable market.',
+      venue_name: 'Main Street Piazza'
+    },
+    { venuesCatalog: [scarboroughPiazza], fallbackCentroid: stirlingLgaCentroid }
+  );
+  assert.equal(closeFallback.outOfArea, false);
+  assert.equal(closeFallback.venueOverride?.id, 'venue_main_street_piazza_qd66d1');
+  assert.equal(closeFallback.fallbackReviewReason, null);
+});
