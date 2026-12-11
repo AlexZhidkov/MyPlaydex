@@ -37,6 +37,8 @@ import {
   resolveActivityVenueAndCoordinates
 } from './venue-resolver.js';
 import { deduplicateActivities } from './activity-deduplicator.js';
+import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 
 export { extractFacebookEvents };
 
@@ -142,6 +144,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const delayMs = Number.isFinite(parsedDelayMs) && parsedDelayMs >= 0 ? parsedDelayMs : DEFAULT_FETCH_DELAY_MS;
 
   const useAdc = argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
+  const noLlm = argv.includes('--no-llm');
   const project = getArgValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex';
 
   return {
@@ -150,6 +153,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
     organizer,
     dryRun,
     refresh,
+    noLlm,
     limit: Number.isNaN(limit) ? undefined : limit,
     maxFetches,
     delayMs,
@@ -677,6 +681,7 @@ export async function runFacebookSync({
   adapter,
   fetchFn = globalThis.fetch,
   cacheStore,
+  geminiClient = null,
   options = {},
   env = process.env,
   logger = console
@@ -696,6 +701,7 @@ export async function runFacebookSync({
       : (adapter?.scanActivities ? adapter.scanActivities() : [])
   ]);
   let activitiesCatalog = initialActivities.map(a => ({ ...a }));
+  const persistedActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
 
   const explicitOrganizer = options.organizer
     ? organizersCatalog.find(o => o.id === options.organizer) || { id: options.organizer, name: options.organizer }
@@ -805,14 +811,76 @@ export async function runFacebookSync({
   };
 
   let upserted = 0;
+  const llmDuplicateReview = {
+    candidates: 0,
+    evaluated: 0,
+    merged: 0,
+    markedDistinct: 0,
+    flaggedForAdmin: 0,
+    failedBatches: 0
+  };
   const pendingUpsertBatch = [];
   const flushUpsertBatch = async () => {
-    if (dryRun || pendingUpsertBatch.length === 0 || !adapter?.batchUpsertActivities) {
+    if (pendingUpsertBatch.length === 0) {
       return;
     }
     const batch = pendingUpsertBatch.splice(0, pendingUpsertBatch.length);
-    const res = await adapter.batchUpsertActivities(batch);
-    upserted += res?.upserted ?? batch.length;
+    const reviewed = await reviewIngestionBorderlineDuplicates({
+      activitiesToUpsert: batch,
+      catalog: activitiesCatalog,
+      existingIds: persistedActivityIds,
+      geminiClient: geminiClient || options.geminiClient || null,
+      noLlm: Boolean(options.noLlm),
+      logger
+    });
+    activitiesCatalog = reviewed.catalog;
+
+    const reviewStats = reviewed.llmReview?.stats || {};
+    llmDuplicateReview.candidates += reviewStats.candidates ?? 0;
+    llmDuplicateReview.evaluated += reviewStats.evaluated ?? 0;
+    llmDuplicateReview.merged += reviewStats.merged ?? 0;
+    llmDuplicateReview.markedDistinct += reviewStats.markedDistinct ?? 0;
+    llmDuplicateReview.flaggedForAdmin += reviewStats.flaggedForAdmin ?? 0;
+    llmDuplicateReview.failedBatches += reviewStats.failedBatches ?? 0;
+
+    const removedIds = new Set(
+      batch
+        .filter(item => item?.id && !reviewed.activitiesToUpsert.some(u => u.id === item.id))
+        .map(item => item.id)
+    );
+    for (const delId of reviewed.activityIdsToDelete) {
+      removedIds.add(delId);
+    }
+    if (removedIds.size > 0) {
+      for (let i = activities.length - 1; i >= 0; i--) {
+        if (removedIds.has(activities[i]?.id)) {
+          activities.splice(i, 1);
+        }
+      }
+    }
+    for (const updated of reviewed.activitiesToUpsert) {
+      if (!updated?.id) continue;
+      const idx = activities.findIndex(a => a.id === updated.id);
+      if (idx !== -1) activities[idx] = updated;
+      else activities.push(updated);
+    }
+
+    if (dryRun) {
+      return;
+    }
+    if (reviewed.activitiesToUpsert.length > 0 && adapter?.batchUpsertActivities) {
+      const res = await adapter.batchUpsertActivities(reviewed.activitiesToUpsert);
+      upserted += res?.upserted ?? reviewed.activitiesToUpsert.length;
+      for (const act of reviewed.activitiesToUpsert) {
+        if (act?.id) persistedActivityIds.add(act.id);
+      }
+    }
+    if (reviewed.activityIdsToDelete.length > 0 && typeof adapter?.batchApplyActivityDeduplication === 'function') {
+      await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: reviewed.activityIdsToDelete });
+      for (const delId of reviewed.activityIdsToDelete) {
+        persistedActivityIds.delete(delId);
+      }
+    }
   };
 
   const recordOutcome = async (outcome) => {
@@ -1050,6 +1118,7 @@ export async function runFacebookSync({
     circuitBreakerTripped: runState.circuitBreakerTripped,
     stoppedReason: runState.stoppedReason,
     dryRun,
+    llmDuplicateReview,
     activities
   };
 }
@@ -1085,12 +1154,16 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   });
 
   const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH, { flushEvery: 25 });
+  const geminiClient = options.geminiClient !== undefined
+    ? options.geminiClient
+    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { fetchFn: options.fetchFn, logger }));
 
   try {
     return await runFacebookSync({
       adapter,
       fetchFn: options.fetchFn,
       cacheStore,
+      geminiClient,
       env,
       options: {
         url: parsedArgs.url,
@@ -1098,6 +1171,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         organizer: parsedArgs.organizer,
         dryRun: effectiveDryRun,
         refresh: parsedArgs.refresh,
+        noLlm: parsedArgs.noLlm,
         limit: parsedArgs.limit,
         maxFetches: parsedArgs.maxFetches,
         delayMs: parsedArgs.delayMs,

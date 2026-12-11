@@ -10,6 +10,8 @@ import { sanitizeListing, resolveListingType, extractCanonicalEntities, hasExpli
 import { reconcileListingWithCatalog } from './entity-matcher.js';
 import { applyVenueResolution, resolveActivityVenueAndCoordinates } from './venue-resolver.js';
 import { deduplicateActivities } from './activity-deduplicator.js';
+import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { createUrlVerifier } from './url-verifier.js';
 import { createStirlingCrawler } from './crawlers/stirling-crawler.js';
@@ -121,6 +123,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   let activitiesCatalog = Array.isArray(options.existingActivities)
     ? options.existingActivities.map(a => ({ ...a }))
     : (typeof adapter?.scanActivities === 'function' ? await adapter.scanActivities() : []);
+  const persistedActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
 
   const results = [];
   let totalRaw = 0;
@@ -129,6 +132,14 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   let totalUpserted = 0;
   let successfulCrawlers = 0;
   let failedCrawlers = 0;
+  const llmDuplicateReview = {
+    candidates: 0,
+    evaluated: 0,
+    merged: 0,
+    markedDistinct: 0,
+    flaggedForAdmin: 0,
+    failedBatches: 0
+  };
 
   for (const crawler of activeCrawlers) {
     const startTime = Date.now();
@@ -257,15 +268,44 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
         }
 
         let itemsToPersist = nonActivityItems;
+        let reviewedActivitiesToUpsert = [];
+        let llmDeleteIds = [];
         if (activityItems.length > 0) {
           const dedupResult = deduplicateActivities(activityItems, activitiesCatalog);
-          activitiesCatalog = dedupResult.catalog;
-          itemsToPersist = [...dedupResult.activitiesToUpsert, ...nonActivityItems];
+          const reviewed = await reviewIngestionBorderlineDuplicates({
+            activitiesToUpsert: dedupResult.activitiesToUpsert,
+            catalog: dedupResult.catalog,
+            existingIds: persistedActivityIds,
+            geminiClient: options.geminiClient || null,
+            noLlm: Boolean(options.noLlm),
+            logger
+          });
+          activitiesCatalog = reviewed.catalog;
+          reviewedActivitiesToUpsert = reviewed.activitiesToUpsert;
+          llmDeleteIds = reviewed.activityIdsToDelete;
+          itemsToPersist = [...reviewedActivitiesToUpsert, ...nonActivityItems];
+
+          const reviewStats = reviewed.llmReview?.stats || {};
+          llmDuplicateReview.candidates += reviewStats.candidates ?? 0;
+          llmDuplicateReview.evaluated += reviewStats.evaluated ?? 0;
+          llmDuplicateReview.merged += reviewStats.merged ?? 0;
+          llmDuplicateReview.markedDistinct += reviewStats.markedDistinct ?? 0;
+          llmDuplicateReview.flaggedForAdmin += reviewStats.flaggedForAdmin ?? 0;
+          llmDuplicateReview.failedBatches += reviewStats.failedBatches ?? 0;
         }
 
         const writeResult = typeof adapter.batchUpsertListings === 'function'
           ? await adapter.batchUpsertListings(itemsToPersist)
           : await adapter.batchUpsertActivities(itemsToPersist);
+        for (const act of reviewedActivitiesToUpsert) {
+          if (act?.id) persistedActivityIds.add(act.id);
+        }
+        if (llmDeleteIds.length > 0 && typeof adapter.batchApplyActivityDeduplication === 'function') {
+          await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: llmDeleteIds });
+          for (const delId of llmDeleteIds) {
+            persistedActivityIds.delete(delId);
+          }
+        }
         upsertedCount = writeResult.upserted;
         totalUpserted += upsertedCount;
       }
@@ -329,6 +369,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
     totalValid,
     totalInvalid,
     totalUpserted,
+    llmDuplicateReview,
     results
   };
 
@@ -420,6 +461,8 @@ export async function runDripSyncPersistence({
   refresh = false,
   dryRun = false,
   skipUrlVerification = true,
+  geminiClient = null,
+  noLlm = false,
   logger = console
 }) {
   const shouldSkipUpsert = (stats.successfulFetches ?? stats.liveFetches ?? 0) === 0 && !refresh;
@@ -453,6 +496,8 @@ export async function runDripSyncPersistence({
       crawler: crawlerName,
       minExpectedListings: 0,
       skipUrlVerification,
+      geminiClient,
+      noLlm,
       logger
     }
   });
@@ -487,6 +532,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const minExpectedArgMatch = args.find(a => a.startsWith('--min-expected=') || a.startsWith('--min-expected-listings='));
   const minExpectedListings = minExpectedArgMatch ? parseInt(minExpectedArgMatch.split('=')[1], 10) : undefined;
   const useAdc = args.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
+  const noLlm = args.includes('--no-llm');
 
   logger.log?.(`[Crawler Harness] Initializing run (crawler: ${targetCrawler}, dry-run: ${isDryRunArg}, project: ${targetProject})`);
 
@@ -527,12 +573,18 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     includeDlgsc
   });
 
+  const geminiClient = options.geminiClient !== undefined
+    ? options.geminiClient
+    : (noLlm ? null : createGeminiFlashClientFromEnv(env, { logger }));
+
   const summary = await runCrawlerHarness({
     crawlers,
     adapter,
     options: {
       crawler: targetCrawler,
       minExpectedListings,
+      geminiClient,
+      noLlm,
       logger
     }
   });

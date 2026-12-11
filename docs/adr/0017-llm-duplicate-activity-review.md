@@ -1,6 +1,6 @@
 # LLM-Assisted Duplicate Activity Review and Suppression
 
-To clear borderline `possible_duplicate` `Unreviewed Listing` queues without adding backend server infrastructure or exposing `GEMINI_API_KEY` to `/admin`, MyPlaydex runs a batched Gemini structured-JSON review pass inside `npm run dedupe:activities` with tiered autonomy (`high`/`medium` confidence auto-resolve; `low` confidence falls back to `/admin` with persisted rationale), reuses deterministic merge logic, and stores symmetric `not_duplicate_of` suppression lists so dismissed pairs are never re-flagged or re-evaluated.
+To clear borderline `possible_duplicate` `Unreviewed Listing` queues without adding backend server infrastructure or exposing `GEMINI_API_KEY` to `/admin`, MyPlaydex runs a batched Gemini structured-JSON review pass inline at the end of every Activity ingestion/sync pipeline (`crawl`, `sync:eventbrite`, `sync:humanitix`, `sync:facebook`, `sync:organizer-websites`, `sync:venues`) as well as in `npm run dedupe:activities` with tiered autonomy (`high`/`medium` confidence auto-resolve; `low` confidence falls back to `/admin` with persisted rationale), reuses deterministic merge logic, and stores symmetric `not_duplicate_of` suppression lists so dismissed pairs are never re-flagged or re-evaluated.
 
 ## Considered Options
 
@@ -11,7 +11,8 @@ To clear borderline `possible_duplicate` `Unreviewed Listing` queues without add
 ## Consequences
 
 - **Execution Surface & Flags**:
-  - Runs inside `dedupe:activities` when `GEMINI_API_KEY` is present (with `--no-llm`, `--model=` defaulting to `gemini-3.1-flash-lite`, and `--recheck`), keeping crawlers fast and synchronous.
+  - Runs inline at the end of every ingestion/sync pipeline (`crawler-runner.js`, `eventbrite-sync.js`, `humanitix-sync.js`, `facebook-sync.js`, `organizer-website-sync.js`, `venue-website-sync.js`) via `reviewIngestionBorderlineDuplicates` when `GEMINI_API_KEY` is present (with `--no-llm` opt-out), so obvious false positives and cross-source duplicates are resolved before hitting `/admin`.
+  - Also runs inside `dedupe:activities` (`--no-llm`, `--model=` defaulting to `gemini-3.1-flash-lite`, and `--recheck`) for full-catalog sweeps and re-evaluating previously persisted `low`-confidence pairs.
   - Evaluates ~10 pairs per batched structured-JSON request using stored Firestore fields only (no live URL scraping).
 - **Tiered Autonomy & Domain Rubric**:
   - `high`/`medium` `duplicate`: merges via deterministic `mergeClusterPair` / `mergeMatchedActivities` (first-seen survivor ID per [ADR 0010](0010-activity-deduplication-and-source-merging.md), merged `Source Reference` links, `curated_fields` protection per [ADR 0016](0016-admin-curation-workspace-and-curated-fields.md), redundant doc deleted).

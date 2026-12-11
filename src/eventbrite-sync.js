@@ -19,6 +19,7 @@ import { resolveCliLogger } from './crawler-reporter.js';
 import { runDripSyncPersistence } from './crawler-runner.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
+import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { loadDotEnv } from './places-sync.js';
 
 export const DEFAULT_EVENTBRITE_CACHE_PATH = path.resolve(process.cwd(), '.scratch/eventbrite-sync-cache.json');
@@ -56,6 +57,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
     maxPages: parseIntArg(getArgValue(argv, 'max-pages'), DEFAULT_MAX_PAGES, 1),
     delayMs: parseIntArg(getArgValue(argv, 'delay-ms'), DEFAULT_DELAY_MS, 0),
     useAdc: argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC),
+    noLlm: argv.includes('--no-llm'),
     project: getArgValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex'
   };
 }
@@ -144,6 +146,7 @@ export async function runEventbriteSync({
   adapter,
   fetchFn = globalThis.fetch,
   cacheStore,
+  geminiClient = null,
   sleepFn = defaultSleep,
   randomFn = Math.random,
   options = {},
@@ -266,6 +269,8 @@ export async function runEventbriteSync({
     refresh,
     dryRun,
     skipUrlVerification: options.skipUrlVerification ?? true,
+    geminiClient: geminiClient || options.geminiClient || null,
+    noLlm: Boolean(options.noLlm),
     logger
   });
 }
@@ -301,17 +306,22 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   });
 
   const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_EVENTBRITE_CACHE_PATH, { flushEvery: 10 });
+  const geminiClient = options.geminiClient !== undefined
+    ? options.geminiClient
+    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { fetchFn: options.fetchFn, logger }));
 
   try {
     return await runEventbriteSync({
       adapter,
       fetchFn: options.fetchFn,
       cacheStore,
+      geminiClient,
       sleepFn: options.sleepFn,
       randomFn: options.randomFn,
       options: {
         dryRun: effectiveDryRun,
         refresh: parsedArgs.refresh,
+        noLlm: parsedArgs.noLlm,
         maxFetches: parsedArgs.maxFetches,
         maxPages: parsedArgs.maxPages,
         delayMs: parsedArgs.delayMs,

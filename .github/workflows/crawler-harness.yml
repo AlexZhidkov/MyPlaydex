@@ -62,6 +62,7 @@ jobs:
       - name: Execute Crawler Ingestion Pipeline
         env:
           FIREBASE_SERVICE_ACCOUNT_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CRAWLER_TARGET: ${{ inputs.crawler || 'all' }}
           DRY_RUN: ${{ inputs.dry_run || false }}
         run: |

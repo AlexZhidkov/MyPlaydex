@@ -398,3 +398,178 @@ export async function reviewBorderlineDuplicatePairs({
     }
   };
 }
+
+function attachCanonicalEntities(doc, entities) {
+  if (!doc || !entities) return doc;
+  Object.defineProperty(doc, '_canonicalEntities', {
+    value: { ...entities, activity: doc },
+    enumerable: false,
+    configurable: true,
+    writable: true
+  });
+  return doc;
+}
+
+/**
+ * Runs an inline Gemini duplicate-review pass over newly flagged `possible_duplicate`
+ * Activities at the end of an ingestion/sync pipeline, before Firestore writes.
+ *
+ * @param {object} [params={}]
+ * @param {Array<object>} [params.activitiesToUpsert=[]]
+ * @param {Array<object>} [params.catalog=[]]
+ * @param {Set<string>|Array<string>} [params.existingIds=[]]
+ * @param {object|null} [params.geminiClient=null]
+ * @param {boolean} [params.noLlm=false]
+ * @param {number} [params.batchSize=10]
+ * @param {Function} [params.now]
+ * @param {object} [params.logger=console]
+ * @returns {Promise<{ activitiesToUpsert: Array<object>, activityIdsToDelete: Array<string>, catalog: Array<object>, llmReview: object }>}
+ */
+export async function reviewIngestionBorderlineDuplicates({
+  activitiesToUpsert = [],
+  catalog = [],
+  existingIds = [],
+  geminiClient = null,
+  noLlm = false,
+  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  now = () => new Date().toISOString(),
+  logger = console
+} = {}) {
+  const catalogById = new Map();
+  for (const doc of catalog) {
+    if (doc?.id) catalogById.set(doc.id, doc);
+  }
+
+  const borderlinePairs = [];
+  for (const doc of activitiesToUpsert) {
+    if (
+      doc?.id &&
+      doc.review_reason === 'possible_duplicate' &&
+      doc.duplicate_candidate_id &&
+      doc.duplicate_candidate_id !== doc.id &&
+      catalogById.has(doc.duplicate_candidate_id)
+    ) {
+      borderlinePairs.push({
+        activityId: doc.id,
+        title: doc.title || '',
+        candidateId: doc.duplicate_candidate_id,
+        candidateTitle: catalogById.get(doc.duplicate_candidate_id)?.title || '',
+        alreadyFlagged: false
+      });
+    }
+  }
+
+  const activeClient =
+    !noLlm &&
+    geminiClient &&
+    typeof geminiClient.reviewDuplicateActivityPairs === 'function'
+      ? geminiClient
+      : null;
+
+  if (!activeClient || borderlinePairs.length === 0) {
+    return {
+      activitiesToUpsert,
+      activityIdsToDelete: [],
+      catalog,
+      llmReview: {
+        enabled: Boolean(activeClient),
+        model: activeClient?.model || null,
+        circuitBreakerTripped: false,
+        circuitBreakerReason: null,
+        pairResults: [],
+        errors: [],
+        stats: {
+          candidates: borderlinePairs.length,
+          evaluated: 0,
+          batches: 0,
+          failedBatches: 0,
+          skippedExistingReview: 0,
+          merged: 0,
+          markedDistinct: 0,
+          flaggedForAdmin: 0,
+          noVerdict: 0
+        }
+      }
+    };
+  }
+
+  const canonicalEntitiesById = new Map();
+  for (const doc of activitiesToUpsert) {
+    if (doc?.id && doc._canonicalEntities) {
+      canonicalEntitiesById.set(doc.id, doc._canonicalEntities);
+    }
+  }
+
+  const reviewedPlan = await reviewBorderlineDuplicatePairs({
+    plan: {
+      borderlinePairs,
+      activitiesToUpdate: [],
+      activityIdsToDelete: [],
+      clusters: [],
+      stats: {}
+    },
+    activities: catalog,
+    geminiClient: activeClient,
+    recheck: false,
+    batchSize,
+    now,
+    logger
+  });
+
+  const nextUpsertMap = new Map(
+    activitiesToUpsert.filter(doc => doc?.id).map(doc => [doc.id, doc])
+  );
+  const nextCatalogMap = new Map(
+    catalog.filter(doc => doc?.id).map(doc => [doc.id, doc])
+  );
+
+  const mergedIncomingEntitiesBySurvivor = new Map();
+  for (const res of reviewedPlan.llmReview?.pairResults || []) {
+    if (res?.action !== 'merged' || !res.survivorId || !res.redundantId) continue;
+    const redundantEntities = canonicalEntitiesById.get(res.redundantId);
+    if (redundantEntities) {
+      mergedIncomingEntitiesBySurvivor.set(res.survivorId, redundantEntities);
+    }
+  }
+
+  for (const delId of reviewedPlan.activityIdsToDelete || []) {
+    nextUpsertMap.delete(delId);
+    nextCatalogMap.delete(delId);
+  }
+
+  for (const updatedDoc of reviewedPlan.activitiesToUpdate || []) {
+    if (!updatedDoc?.id) continue;
+    if (canonicalEntitiesById.has(updatedDoc.id)) {
+      attachCanonicalEntities(updatedDoc, canonicalEntitiesById.get(updatedDoc.id));
+    } else if (mergedIncomingEntitiesBySurvivor.has(updatedDoc.id)) {
+      const incomingEntities = mergedIncomingEntitiesBySurvivor.get(updatedDoc.id);
+      const preservedEntities = { ...incomingEntities, activity: updatedDoc };
+      const isCuratedOrg =
+        updatedDoc.needs_review === false ||
+        (Array.isArray(updatedDoc.curated_fields) && updatedDoc.curated_fields.includes('organizer'));
+      if (isCuratedOrg) {
+        preservedEntities.organizer = null;
+      }
+      attachCanonicalEntities(updatedDoc, preservedEntities);
+    }
+    nextUpsertMap.set(updatedDoc.id, updatedDoc);
+    nextCatalogMap.set(updatedDoc.id, updatedDoc);
+  }
+
+  const existingIdSet = existingIds instanceof Set ? existingIds : new Set(existingIds);
+  const activityIdsToDelete = (reviewedPlan.activityIdsToDelete || []).filter(id => existingIdSet.has(id));
+
+  const llmStats = reviewedPlan.llmReview?.stats || {};
+  if ((llmStats.candidates ?? 0) > 0) {
+    logger?.log?.(
+      `[Dedupe LLM] Reviewed ${llmStats.evaluated ?? 0}/${llmStats.candidates} borderline pair(s): merged=${llmStats.merged ?? 0}, distinct=${llmStats.markedDistinct ?? 0}, admin=${llmStats.flaggedForAdmin ?? 0}, failedBatches=${llmStats.failedBatches ?? 0}`
+    );
+  }
+
+  return {
+    activitiesToUpsert: Array.from(nextUpsertMap.values()),
+    activityIdsToDelete,
+    catalog: Array.from(nextCatalogMap.values()),
+    llmReview: reviewedPlan.llmReview
+  };
+}

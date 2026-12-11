@@ -10,6 +10,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { deduplicateActivities } from './activity-deduplicator.js';
+import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
 import { resolveCliLogger } from './crawler-reporter.js';
 import {
   anchorAwstTimestamp,
@@ -140,6 +141,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
     refresh: argv.includes('--refresh'),
     force: argv.includes('--force'),
     venue: getArgValue(argv, 'venue'),
+    noLlm: argv.includes('--no-llm'),
     maxDetailScrapes,
     detailCacheTtlMs: detailCacheTtlDays * 24 * 60 * 60 * 1000,
     venueCooldownMs: cooldownDays * 24 * 60 * 60 * 1000,
@@ -729,14 +731,35 @@ export async function runVenueWebsiteSync({
     }
   }
 
-  const dedupedActivities = validActivities.length > 0
-    ? deduplicateActivities(validActivities, existingActivities).activitiesToUpsert
-    : [];
+  const existingActivityIds = new Set(existingActivities.filter(a => a?.id).map(a => a.id));
+  const dedupResult = validActivities.length > 0
+    ? deduplicateActivities(validActivities, existingActivities)
+    : { activitiesToUpsert: [], catalog: existingActivities };
+  const reviewedDuplicates = validActivities.length > 0
+    ? await reviewIngestionBorderlineDuplicates({
+        activitiesToUpsert: dedupResult.activitiesToUpsert,
+        catalog: dedupResult.catalog,
+        existingIds: existingActivityIds,
+        geminiClient,
+        noLlm: Boolean(options.noLlm),
+        logger
+      })
+    : {
+        activitiesToUpsert: [],
+        activityIdsToDelete: [],
+        catalog: existingActivities,
+        llmReview: null
+      };
+  const dedupedActivities = reviewedDuplicates.activitiesToUpsert;
+  const llmDeleteIds = reviewedDuplicates.activityIdsToDelete;
 
   let upsertedCount = 0;
   if (!dryRun && dedupedActivities.length > 0 && adapter?.batchUpsertActivities) {
     const writeRes = await adapter.batchUpsertActivities(dedupedActivities);
     upsertedCount = writeRes?.upserted ?? dedupedActivities.length;
+  }
+  if (!dryRun && llmDeleteIds.length > 0 && adapter?.batchApplyActivityDeduplication) {
+    await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: llmDeleteIds });
   }
 
   logger?.log?.(
@@ -753,7 +776,8 @@ export async function runVenueWebsiteSync({
     ...detailStats,
     extractedCount,
     validCount: validActivities.length,
-    upsertedCount
+    upsertedCount,
+    llmDuplicateReview: reviewedDuplicates.llmReview?.stats || null
   });
 }
 

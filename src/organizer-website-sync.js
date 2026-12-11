@@ -13,6 +13,7 @@ import {
   reconcileStaleWeeklyActivities
 } from './activity-deduplicator.js';
 export { reconcileStaleWeeklyActivities };
+import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
 import { resolveCliLogger } from './crawler-reporter.js';
 import {
   anchorAwstTimestamp,
@@ -169,6 +170,7 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
     maxDomains,
     maxUrlsPerDomain,
     useAdc: argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC),
+    noLlm: argv.includes('--no-llm'),
     project: getArgValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex',
     firecrawlUrl
   };
@@ -1671,9 +1673,26 @@ export async function runOrganizerWebsiteSync({
     await placesVenueLookup?.flushCache?.();
   }
 
-  const dedupedActivities = validActivities.length > 0
-    ? deduplicateActivities(validActivities, activitiesCatalog).activitiesToUpsert
-    : [];
+  const existingActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
+  const dedupResult = validActivities.length > 0
+    ? deduplicateActivities(validActivities, activitiesCatalog)
+    : { activitiesToUpsert: [], catalog: activitiesCatalog };
+  const reviewedDuplicates = validActivities.length > 0
+    ? await reviewIngestionBorderlineDuplicates({
+        activitiesToUpsert: dedupResult.activitiesToUpsert,
+        catalog: dedupResult.catalog,
+        existingIds: existingActivityIds,
+        geminiClient,
+        noLlm: Boolean(options.noLlm),
+        logger
+      })
+    : {
+        activitiesToUpsert: [],
+        activityIdsToDelete: [],
+        catalog: activitiesCatalog,
+        llmReview: null
+      };
+  const dedupedActivities = reviewedDuplicates.activitiesToUpsert;
   const dedupedIds = new Set(dedupedActivities.filter(a => a?.id).map(a => a.id));
 
   const staleReconciliation = reconcileStaleWeeklyActivities({
@@ -1681,7 +1700,10 @@ export async function runOrganizerWebsiteSync({
     cleanUrlSourceKeys
   });
   const prunedToApply = staleReconciliation.prunedActivities.filter(a => a?.id && !dedupedIds.has(a.id));
-  const deleteIds = staleReconciliation.deleteIds.filter(id => id && !dedupedIds.has(id));
+  const deleteIds = Array.from(new Set([
+    ...staleReconciliation.deleteIds,
+    ...reviewedDuplicates.activityIdsToDelete
+  ])).filter(id => id && !dedupedIds.has(id));
   const allUpdates = [...dedupedActivities, ...prunedToApply];
   const createdVenues = [...createdVenuesById.values()];
 
@@ -1755,6 +1777,7 @@ export async function runOrganizerWebsiteSync({
     placesLookupStats,
     deletedCount,
     prunedCount,
+    llmDuplicateReview: reviewedDuplicates.llmReview?.stats || null,
     wouldDeleteIds: dryRun ? deleteIds : [],
     wouldPruneIds: dryRun ? prunedToApply.map(a => a.id) : []
   };
