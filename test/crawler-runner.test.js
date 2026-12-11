@@ -1879,4 +1879,284 @@ test('Issue #115: crawler-harness.yml uses Node 24 actions (checkout@v7, setup-n
   assert.doesNotMatch(workflowYaml, /^\s*npm install\b/m);
 });
 
+test('Issue #121: crawler-harness.yml enables npm dependency caching in setup-node', () => {
+  const workflowYaml = readFileSync(resolve(process.cwd(), '.github/workflows/crawler-harness.yml'), 'utf8');
+  assert.match(workflowYaml, /uses:\s*actions\/setup-node@v7[\s\S]*?cache:\s*['"]?npm['"]?/);
+});
+
+test('Issue #121: runCrawlerHarness executes crawlers concurrently up to bounded concurrency limit', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const makeDelayedCrawler = (name, delayMs) => ({
+    name,
+    async fetchListings() {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(r => setTimeout(r, delayMs));
+      inFlight -= 1;
+      return [
+        {
+          source: name,
+          source_id: `${name}_1`,
+          title: `${name} Activity`,
+          sport: 'tennis',
+          coordinates: { lat: -31.95, lng: 115.86 },
+          venue_name: 'Perth Tennis Club'
+        }
+      ];
+    }
+  });
+
+  const crawlers = [
+    makeDelayedCrawler('c1', 40),
+    makeDelayedCrawler('c2', 40),
+    makeDelayedCrawler('c3', 40),
+    makeDelayedCrawler('c4', 40),
+    makeDelayedCrawler('c5', 40)
+  ];
+
+  const adapter = createFirestoreAdapter({ dryRun: true });
+  const summary = await runCrawlerHarness({
+    crawlers,
+    adapter,
+    options: {
+      concurrency: 2,
+      skipUrlVerification: true,
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  assert.equal(maxInFlight, 2, 'Should run 2 crawlers concurrently and never exceed concurrency limit');
+  assert.equal(summary.totalCrawlers, 5);
+  assert.equal(summary.successfulCrawlers, 5);
+  assert.equal(summary.totalUpserted, 5);
+});
+
+test('Issue #121: runCrawlerHarness preserves deterministic result order and summary totals under out-of-order completion', async () => {
+  const makeActivity = (source, idx) => ({
+    source,
+    source_id: `${source}_${idx}`,
+    title: `${source} Activity ${idx}`,
+    sport: 'soccer',
+    coordinates: { lat: -31.95, lng: 115.86 },
+    venue_name: 'Perth Oval'
+  });
+
+  // Slowest crawler first, fastest crawler last -> will finish in reverse order
+  const crawlers = [
+    {
+      name: 'slow_first',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 60));
+        return [makeActivity('slow_first', 1), makeActivity('slow_first', 2)];
+      }
+    },
+    {
+      name: 'medium_second',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 30));
+        return [
+          makeActivity('medium_second', 1),
+          { source: 'medium_second', source_id: 'bad', title: 'Missing Coords' } // 1 invalid out of 2 -> ERR_SCHEMA_DRIFT
+        ];
+      }
+    },
+    {
+      name: 'fast_third',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 5));
+        return [makeActivity('fast_third', 1), makeActivity('fast_third', 2), makeActivity('fast_third', 3)];
+      }
+    }
+  ];
+
+  const adapter = createFirestoreAdapter({ dryRun: true });
+  const summary = await runCrawlerHarness({
+    crawlers,
+    adapter,
+    options: {
+      concurrency: 3,
+      skipUrlVerification: true,
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  assert.deepEqual(
+    summary.results.map(r => r.crawlerName),
+    ['slow_first', 'medium_second', 'fast_third'],
+    'Results must preserve input crawler order regardless of completion order'
+  );
+  assert.equal(summary.totalCrawlers, 3);
+  assert.equal(summary.successfulCrawlers, 2);
+  assert.equal(summary.failedCrawlers, 1);
+  assert.equal(summary.totalRaw, 7);
+  assert.equal(summary.totalValid, 6);
+  assert.equal(summary.totalInvalid, 1);
+  assert.equal(summary.totalUpserted, 6);
+});
+
+test('Issue #121: runCrawlerHarness isolates fetch, zero-yield, schema-drift, and commit errors under concurrent execution', async () => {
+  const persistedBySource = [];
+  const adapter = {
+    async batchUpsertListings(items) {
+      const source = items[0]?.source;
+      if (source === 'commit_fail') {
+        const err = new Error('Firestore batch write failed');
+        err.code = 'ERR_FIRESTORE_WRITE';
+        throw err;
+      }
+      persistedBySource.push(source);
+      return { upserted: items.length };
+    }
+  };
+
+  const makeValid = (source, id) => ({
+    source,
+    source_id: id,
+    title: `${source} ${id}`,
+    sport: 'basketball',
+    coordinates: { lat: -31.95, lng: 115.86 },
+    venue_name: 'Bendat Centre'
+  });
+
+  const crawlers = [
+    {
+      name: 'fetch_fail',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 15));
+        throw new Error('Network timeout');
+      }
+    },
+    {
+      name: 'zero_yield',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 10));
+        return [];
+      }
+    },
+    {
+      name: 'commit_fail',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 5));
+        return [makeValid('commit_fail', '1')];
+      }
+    },
+    {
+      name: 'schema_drift',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 20));
+        return [
+          makeValid('schema_drift', '1'),
+          { source: 'schema_drift', source_id: 'bad', title: 'No coords' }
+        ];
+      }
+    },
+    {
+      name: 'healthy_after_commit_fail',
+      async fetchListings() {
+        await new Promise(r => setTimeout(r, 25));
+        return [makeValid('healthy_after_commit_fail', '1'), makeValid('healthy_after_commit_fail', '2')];
+      }
+    }
+  ];
+
+  const summary = await runCrawlerHarness({
+    crawlers,
+    adapter,
+    options: {
+      concurrency: 4,
+      skipUrlVerification: true,
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  assert.equal(summary.totalCrawlers, 5);
+  assert.equal(summary.successfulCrawlers, 1);
+  assert.equal(summary.failedCrawlers, 4);
+  assert.equal(summary.totalRaw, 5);
+  assert.equal(summary.totalValid, 4);
+  assert.equal(summary.totalInvalid, 1);
+  assert.equal(summary.totalUpserted, 3); // 1 from schema_drift + 2 from healthy_after_commit_fail
+
+  const byName = Object.fromEntries(summary.results.map(r => [r.crawlerName, r]));
+  assert.equal(byName.fetch_fail.status, 'failed');
+  assert.equal(byName.fetch_fail.errorCode, 'ERR_EXECUTION_FAILED');
+  assert.equal(byName.zero_yield.status, 'failed');
+  assert.equal(byName.zero_yield.errorCode, 'ERR_ZERO_YIELD');
+  assert.equal(byName.commit_fail.status, 'failed');
+  assert.equal(byName.commit_fail.errorCode, 'ERR_FIRESTORE_WRITE');
+  assert.equal(byName.commit_fail.upsertedCount, 0);
+  assert.equal(byName.schema_drift.status, 'failed');
+  assert.equal(byName.schema_drift.errorCode, 'ERR_SCHEMA_DRIFT');
+  assert.equal(byName.schema_drift.upsertedCount, 1);
+  assert.equal(byName.healthy_after_commit_fail.status, 'ok');
+  assert.equal(byName.healthy_after_commit_fail.upsertedCount, 2);
+  assert.ok(persistedBySource.includes('healthy_after_commit_fail'));
+});
+
+test('Issue #121: main respects --concurrency flag and CRAWLER_CONCURRENCY env while preserving single-crawler and dry-run modes', async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+
+  const makeCouncil = (name) => ({
+    name,
+    group: 'councils',
+    async fetchListings() {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise(r => setTimeout(r, 30));
+      inFlight -= 1;
+      return [{
+        source: name,
+        source_id: `${name}_1`,
+        title: `${name} Activity`,
+        sport: 'tennis',
+        coordinates: { lat: -31.95, lng: 115.86 },
+        venue_name: 'Perth Tennis Club'
+      }];
+    }
+  });
+
+  const crawlers = [
+    makeCouncil('stirling'),
+    makeCouncil('vincent'),
+    makeCouncil('wanneroo'),
+    makeCouncil('gosnells')
+  ];
+
+  // 1. CLI --concurrency=2 with --crawler=councils and --dry-run
+  const summaryCli = await main(
+    ['--dry-run', '--crawler=councils', '--concurrency=2'],
+    {},
+    {
+      crawlers,
+      exitOnFailure: false,
+      firestoreEnv: { db: null, dryRun: true, projectId: null },
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  );
+  assert.equal(maxInFlight, 2);
+  assert.equal(summaryCli.totalCrawlers, 4);
+  assert.equal(summaryCli.successfulCrawlers, 4);
+
+  // 2. CRAWLER_CONCURRENCY env var with single-crawler dry-run mode
+  inFlight = 0;
+  maxInFlight = 0;
+  const summarySingle = await main(
+    ['--dry-run', '--crawler=vincent'],
+    { CRAWLER_CONCURRENCY: '3' },
+    {
+      crawlers,
+      exitOnFailure: false,
+      firestoreEnv: { db: null, dryRun: true, projectId: null },
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  );
+  assert.equal(maxInFlight, 1);
+  assert.equal(summarySingle.totalCrawlers, 1);
+  assert.equal(summarySingle.results[0].crawlerName, 'vincent');
+});
+
+
 

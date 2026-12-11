@@ -55,6 +55,43 @@ export const DEFAULT_CRAWLER_LOG_PATH = resolve(DEFAULT_LOG_DIR, 'crawler-runner
 /** Maximum fraction of invalid records allowed before triggering ERR_SCHEMA_DRIFT */
 export const MAX_INVALID_DROP_RATE = 0.20;
 
+/** Default bounded concurrency for executing independent crawlers */
+export const DEFAULT_CRAWLER_CONCURRENCY = 4;
+
+/**
+ * Resolves a positive integer concurrency limit, falling back to `fallback`
+ * for missing, non-numeric, or non-positive values.
+ *
+ * @param {number|string|undefined|null} value
+ * @param {number} [fallback=DEFAULT_CRAWLER_CONCURRENCY]
+ * @returns {number}
+ */
+export function resolveCrawlerConcurrency(value, fallback = DEFAULT_CRAWLER_CONCURRENCY) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return fallback;
+  }
+  return Math.floor(parsed);
+}
+
+/**
+ * Creates a FIFO serial async queue so shared-state mutations and Firestore
+ * batch writes execute one at a time without blocking subsequent tasks if one fails.
+ */
+function createSerialQueue() {
+  let tail = Promise.resolve();
+  return {
+    enqueue(task) {
+      const run = tail.then(task);
+      tail = run.catch(() => {});
+      return run;
+    }
+  };
+}
+
 /**
  * Builds a standardized crawler execution record.
  */
@@ -83,6 +120,233 @@ function createResultRecord({
 }
 
 /**
+ * Executes a single crawler through fetch, sanitization, URL verification,
+ * catalog reconciliation, and serialized deduplication + persistence.
+ */
+async function executeCrawler({
+  crawler,
+  adapter,
+  urlVerifier,
+  venuesCatalog,
+  organizersCatalog,
+  sharedState,
+  commitQueue,
+  options,
+  logger
+}) {
+  const startTime = Date.now();
+  const limit = options.limit;
+  let rawItems = [];
+  let validItems = [];
+  let invalidItems = [];
+  let upsertedCount = 0;
+
+  try {
+    logger.log?.(`[Harness] Starting crawler: ${crawler.name}`);
+    rawItems = await crawler.fetchListings();
+
+    if (limit && limit > 0) {
+      rawItems = rawItems.slice(0, limit);
+    }
+
+    const minExpectedListings = typeof crawler.minExpectedListings === 'number'
+      ? crawler.minExpectedListings
+      : (typeof options.minExpectedListings === 'number' ? options.minExpectedListings : 1);
+
+    if (rawItems.length < minExpectedListings) {
+      const durationMs = Date.now() - startTime;
+      logger.error?.(`[Harness] Crawler ${crawler.name} failed with ERR_ZERO_YIELD: returned ${rawItems.length} items (expected at least ${minExpectedListings})`);
+      return createResultRecord({
+        crawlerName: crawler.name,
+        status: 'failed',
+        errorCode: 'ERR_ZERO_YIELD',
+        error: 'ERR_ZERO_YIELD',
+        rawCount: rawItems.length,
+        validCount: 0,
+        invalidCount: 0,
+        upsertedCount: 0,
+        durationMs
+      });
+    }
+
+    const validEntries = [];
+    for (const item of rawItems) {
+      try {
+        const listingType = resolveListingType(item);
+        if (listingType === 'venue') {
+          continue;
+        }
+        let resolvedVenue = null;
+        let itemForSanitization = item;
+        if (listingType === 'activity') {
+          resolvedVenue = resolveActivityVenueAndCoordinates(item, {
+            venuesCatalog,
+            organizersCatalog,
+            fallbackCentroid: item.fallbackCentroid || item.fallback_centroid || crawler.fallbackCentroid || options.fallbackCentroid || null
+          });
+          if (resolvedVenue.outOfArea && resolvedVenue.outOfRegionReason === 'explicit_out_of_region') {
+            continue;
+          }
+          if (!resolvedVenue.outOfArea) {
+            itemForSanitization = {
+              ...item,
+              coordinates: resolvedVenue.coordinates,
+              geohash: resolvedVenue.geohash,
+              ...(resolvedVenue.venueOverride ? { venue_name: resolvedVenue.venueOverride.name } : {})
+            };
+          }
+        }
+        const sanitized = sanitizeListing(itemForSanitization);
+        validItems.push(sanitized);
+        validEntries.push({ raw: item, listingType, resolvedVenue, sanitizedVenue: sanitized.venue });
+      } catch (err) {
+        invalidItems.push({ item, error: err.message });
+      }
+    }
+
+    if (validItems.length > 0) {
+      const verifiedItems = options.skipUrlVerification
+        ? validItems
+        : await urlVerifier.verifyListings(validItems);
+
+      const reconciledItems = [];
+      for (let idx = 0; idx < verifiedItems.length; idx++) {
+        const verifiedItem = verifiedItems[idx];
+        const entry = validEntries[idx];
+        const reconciled = reconcileListingWithCatalog(
+          verifiedItem,
+          { venuesCatalog, organizersCatalog },
+          entry?.listingType || 'activity'
+        );
+
+        if (entry?.listingType === 'activity') {
+          applyVenueResolution(reconciled, entry.resolvedVenue, entry.sanitizedVenue);
+          const entities = extractCanonicalEntities(reconciled, entry.raw);
+          if (!hasExplicitOrganizerName(entry.raw)) {
+            entities.organizer = null;
+            reconciled.needs_review = true;
+            reconciled.review_reason = 'unmatched_organizer';
+          } else if (reconciled.review_reason === 'unmatched_organizer' && entities.organizer) {
+            entities.organizer.needs_review = true;
+            entities.organizer.review_reason = 'crawler_created';
+          } else if (reconciled.review_reason === 'uncertain_organizer_match') {
+            entities.organizer = null;
+          }
+          Object.defineProperty(reconciled, '_canonicalEntities', {
+            value: entities,
+            enumerable: false,
+            configurable: true,
+            writable: true
+          });
+        }
+
+        reconciledItems.push(reconciled);
+      }
+
+      const activityItems = [];
+      const nonActivityItems = [];
+      for (const item of reconciledItems) {
+        if (resolveListingType(item) === 'activity') {
+          activityItems.push(item);
+        } else {
+          nonActivityItems.push(item);
+        }
+      }
+
+      upsertedCount = await commitQueue.enqueue(async () => {
+        let itemsToPersist = nonActivityItems;
+        let reviewedActivitiesToUpsert = [];
+        let llmDeleteIds = [];
+
+        if (activityItems.length > 0) {
+          const dedupResult = deduplicateActivities(activityItems, sharedState.activitiesCatalog);
+          const reviewed = await reviewIngestionBorderlineDuplicates({
+            activitiesToUpsert: dedupResult.activitiesToUpsert,
+            catalog: dedupResult.catalog,
+            existingIds: sharedState.persistedActivityIds,
+            geminiClient: options.geminiClient || null,
+            noLlm: Boolean(options.noLlm),
+            logger
+          });
+          sharedState.activitiesCatalog = reviewed.catalog;
+          reviewedActivitiesToUpsert = reviewed.activitiesToUpsert;
+          llmDeleteIds = reviewed.activityIdsToDelete;
+          itemsToPersist = [...reviewedActivitiesToUpsert, ...nonActivityItems];
+
+          const reviewStats = reviewed.llmReview?.stats || {};
+          sharedState.llmDuplicateReview.candidates += reviewStats.candidates ?? 0;
+          sharedState.llmDuplicateReview.evaluated += reviewStats.evaluated ?? 0;
+          sharedState.llmDuplicateReview.merged += reviewStats.merged ?? 0;
+          sharedState.llmDuplicateReview.markedDistinct += reviewStats.markedDistinct ?? 0;
+          sharedState.llmDuplicateReview.flaggedForAdmin += reviewStats.flaggedForAdmin ?? 0;
+          sharedState.llmDuplicateReview.failedBatches += reviewStats.failedBatches ?? 0;
+        }
+
+        const writeResult = typeof adapter.batchUpsertListings === 'function'
+          ? await adapter.batchUpsertListings(itemsToPersist)
+          : await adapter.batchUpsertActivities(itemsToPersist);
+        for (const act of reviewedActivitiesToUpsert) {
+          if (act?.id) sharedState.persistedActivityIds.add(act.id);
+        }
+        if (llmDeleteIds.length > 0 && typeof adapter.batchApplyActivityDeduplication === 'function') {
+          await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: llmDeleteIds });
+          for (const delId of llmDeleteIds) {
+            sharedState.persistedActivityIds.delete(delId);
+          }
+        }
+        return writeResult.upserted;
+      });
+    }
+
+    const durationMs = Date.now() - startTime;
+    const isSchemaDrift = rawItems.length > 0 && (invalidItems.length / rawItems.length) > MAX_INVALID_DROP_RATE;
+
+    if (isSchemaDrift) {
+      logger.error?.(`[Harness] Crawler ${crawler.name} breached anomaly gate ERR_SCHEMA_DRIFT: drop rate ${((invalidItems.length / rawItems.length) * 100).toFixed(1)}% exceeds ${(MAX_INVALID_DROP_RATE * 100).toFixed(0)}% threshold`);
+      return createResultRecord({
+        crawlerName: crawler.name,
+        status: 'failed',
+        errorCode: 'ERR_SCHEMA_DRIFT',
+        error: 'ERR_SCHEMA_DRIFT',
+        rawCount: rawItems.length,
+        validCount: validItems.length,
+        invalidCount: invalidItems.length,
+        upsertedCount,
+        durationMs
+      });
+    }
+
+    logger.log?.(`[Harness] Finished ${crawler.name}: ${validItems.length} valid / ${rawItems.length} raw (${durationMs}ms)`);
+    return createResultRecord({
+      crawlerName: crawler.name,
+      status: 'ok',
+      errorCode: null,
+      error: null,
+      rawCount: rawItems.length,
+      validCount: validItems.length,
+      invalidCount: invalidItems.length,
+      upsertedCount,
+      durationMs
+    });
+  } catch (err) {
+    const durationMs = Date.now() - startTime;
+    logger.error?.(`[Harness] Crawler ${crawler.name} failed:`, err);
+
+    return createResultRecord({
+      crawlerName: crawler.name,
+      status: 'failed',
+      errorCode: err.code || 'ERR_EXECUTION_FAILED',
+      error: err.message,
+      rawCount: rawItems.length,
+      validCount: validItems.length,
+      invalidCount: invalidItems.length,
+      upsertedCount,
+      durationMs
+    });
+  }
+}
+
+/**
  * Executes a suite of crawlers through the sanitization and ingestion pipeline.
  *
  * @param {object} params
@@ -91,13 +355,14 @@ function createResultRecord({
  * @param {object} [params.options] - Runner configuration options
  * @param {string} [params.options.crawler='all'] - Filter to specific crawler name
  * @param {number} [params.options.limit] - Optional max listings per crawler
+ * @param {number} [params.options.concurrency=DEFAULT_CRAWLER_CONCURRENCY] - Max concurrent crawlers
  * @param {object} [params.options.logger=console] - Logger interface
  * @returns {Promise<object>} Summary report of the crawl execution
  */
 export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }) {
   const targetCrawler = options.crawler || 'all';
-  const limit = options.limit;
   const logger = options.logger || console;
+  const concurrency = resolveCrawlerConcurrency(options.concurrency);
 
   const urlVerifier = options.urlVerifier || createUrlVerifier({
     adapter,
@@ -120,244 +385,64 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   const organizersCatalog = Array.isArray(options.existingOrganizers)
     ? options.existingOrganizers
     : (typeof adapter?.scanOrganizers === 'function' ? await adapter.scanOrganizers() : []);
-  let activitiesCatalog = Array.isArray(options.existingActivities)
+  const activitiesCatalog = Array.isArray(options.existingActivities)
     ? options.existingActivities.map(a => ({ ...a }))
     : (typeof adapter?.scanActivities === 'function' ? await adapter.scanActivities() : []);
   const persistedActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
 
-  const results = [];
+  const sharedState = {
+    activitiesCatalog,
+    persistedActivityIds,
+    llmDuplicateReview: {
+      candidates: 0,
+      evaluated: 0,
+      merged: 0,
+      markedDistinct: 0,
+      flaggedForAdmin: 0,
+      failedBatches: 0
+    }
+  };
+  const commitQueue = createSerialQueue();
+  const results = new Array(activeCrawlers.length);
+
+  if (activeCrawlers.length > 0) {
+    let nextIndex = 0;
+    const workerCount = Math.min(concurrency, activeCrawlers.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (nextIndex < activeCrawlers.length) {
+        const idx = nextIndex++;
+        results[idx] = await executeCrawler({
+          crawler: activeCrawlers[idx],
+          adapter,
+          urlVerifier,
+          venuesCatalog,
+          organizersCatalog,
+          sharedState,
+          commitQueue,
+          options,
+          logger
+        });
+      }
+    });
+    await Promise.all(workers);
+  }
+
   let totalRaw = 0;
   let totalValid = 0;
   let totalInvalid = 0;
   let totalUpserted = 0;
   let successfulCrawlers = 0;
   let failedCrawlers = 0;
-  const llmDuplicateReview = {
-    candidates: 0,
-    evaluated: 0,
-    merged: 0,
-    markedDistinct: 0,
-    flaggedForAdmin: 0,
-    failedBatches: 0
-  };
 
-  for (const crawler of activeCrawlers) {
-    const startTime = Date.now();
-    let rawItems = [];
-    let validItems = [];
-    let invalidItems = [];
-    let upsertedCount = 0;
-
-    try {
-      logger.log?.(`[Harness] Starting crawler: ${crawler.name}`);
-      rawItems = await crawler.fetchListings();
-
-      if (limit && limit > 0) {
-        rawItems = rawItems.slice(0, limit);
-      }
-
-      totalRaw += rawItems.length;
-
-      const minExpectedListings = typeof crawler.minExpectedListings === 'number'
-        ? crawler.minExpectedListings
-        : (typeof options.minExpectedListings === 'number' ? options.minExpectedListings : 1);
-
-      if (rawItems.length < minExpectedListings) {
-        const durationMs = Date.now() - startTime;
-        failedCrawlers += 1;
-        results.push(createResultRecord({
-          crawlerName: crawler.name,
-          status: 'failed',
-          errorCode: 'ERR_ZERO_YIELD',
-          error: 'ERR_ZERO_YIELD',
-          rawCount: rawItems.length,
-          validCount: 0,
-          invalidCount: 0,
-          upsertedCount: 0,
-          durationMs
-        }));
-        logger.error?.(`[Harness] Crawler ${crawler.name} failed with ERR_ZERO_YIELD: returned ${rawItems.length} items (expected at least ${minExpectedListings})`);
-        continue;
-      }
-
-      const validEntries = [];
-      for (const item of rawItems) {
-        try {
-          const listingType = resolveListingType(item);
-          if (listingType === 'venue') {
-            continue;
-          }
-          let resolvedVenue = null;
-          let itemForSanitization = item;
-          if (listingType === 'activity') {
-            resolvedVenue = resolveActivityVenueAndCoordinates(item, {
-              venuesCatalog,
-              organizersCatalog,
-              fallbackCentroid: item.fallbackCentroid || item.fallback_centroid || crawler.fallbackCentroid || options.fallbackCentroid || null
-            });
-            if (resolvedVenue.outOfArea && resolvedVenue.outOfRegionReason === 'explicit_out_of_region') {
-              continue;
-            }
-            if (!resolvedVenue.outOfArea) {
-              itemForSanitization = {
-                ...item,
-                coordinates: resolvedVenue.coordinates,
-                geohash: resolvedVenue.geohash,
-                ...(resolvedVenue.venueOverride ? { venue_name: resolvedVenue.venueOverride.name } : {})
-              };
-            }
-          }
-          const sanitized = sanitizeListing(itemForSanitization);
-          validItems.push(sanitized);
-          validEntries.push({ raw: item, listingType, resolvedVenue, sanitizedVenue: sanitized.venue });
-        } catch (err) {
-          invalidItems.push({ item, error: err.message });
-        }
-      }
-
-      totalValid += validItems.length;
-      totalInvalid += invalidItems.length;
-
-      if (validItems.length > 0) {
-        const verifiedItems = options.skipUrlVerification
-          ? validItems
-          : await urlVerifier.verifyListings(validItems);
-
-        const reconciledItems = [];
-        for (let idx = 0; idx < verifiedItems.length; idx++) {
-          const verifiedItem = verifiedItems[idx];
-          const entry = validEntries[idx];
-          const reconciled = reconcileListingWithCatalog(
-            verifiedItem,
-            { venuesCatalog, organizersCatalog },
-            entry?.listingType || 'activity'
-          );
-
-          if (entry?.listingType === 'activity') {
-            applyVenueResolution(reconciled, entry.resolvedVenue, entry.sanitizedVenue);
-            const entities = extractCanonicalEntities(reconciled, entry.raw);
-            if (!hasExplicitOrganizerName(entry.raw)) {
-              entities.organizer = null;
-              reconciled.needs_review = true;
-              reconciled.review_reason = 'unmatched_organizer';
-            } else if (reconciled.review_reason === 'unmatched_organizer' && entities.organizer) {
-              entities.organizer.needs_review = true;
-              entities.organizer.review_reason = 'crawler_created';
-            } else if (reconciled.review_reason === 'uncertain_organizer_match') {
-              entities.organizer = null;
-            }
-            Object.defineProperty(reconciled, '_canonicalEntities', {
-              value: entities,
-              enumerable: false,
-              configurable: true,
-              writable: true
-            });
-          }
-
-          reconciledItems.push(reconciled);
-        }
-
-        const activityItems = [];
-        const nonActivityItems = [];
-        for (const item of reconciledItems) {
-          if (resolveListingType(item) === 'activity') {
-            activityItems.push(item);
-          } else {
-            nonActivityItems.push(item);
-          }
-        }
-
-        let itemsToPersist = nonActivityItems;
-        let reviewedActivitiesToUpsert = [];
-        let llmDeleteIds = [];
-        if (activityItems.length > 0) {
-          const dedupResult = deduplicateActivities(activityItems, activitiesCatalog);
-          const reviewed = await reviewIngestionBorderlineDuplicates({
-            activitiesToUpsert: dedupResult.activitiesToUpsert,
-            catalog: dedupResult.catalog,
-            existingIds: persistedActivityIds,
-            geminiClient: options.geminiClient || null,
-            noLlm: Boolean(options.noLlm),
-            logger
-          });
-          activitiesCatalog = reviewed.catalog;
-          reviewedActivitiesToUpsert = reviewed.activitiesToUpsert;
-          llmDeleteIds = reviewed.activityIdsToDelete;
-          itemsToPersist = [...reviewedActivitiesToUpsert, ...nonActivityItems];
-
-          const reviewStats = reviewed.llmReview?.stats || {};
-          llmDuplicateReview.candidates += reviewStats.candidates ?? 0;
-          llmDuplicateReview.evaluated += reviewStats.evaluated ?? 0;
-          llmDuplicateReview.merged += reviewStats.merged ?? 0;
-          llmDuplicateReview.markedDistinct += reviewStats.markedDistinct ?? 0;
-          llmDuplicateReview.flaggedForAdmin += reviewStats.flaggedForAdmin ?? 0;
-          llmDuplicateReview.failedBatches += reviewStats.failedBatches ?? 0;
-        }
-
-        const writeResult = typeof adapter.batchUpsertListings === 'function'
-          ? await adapter.batchUpsertListings(itemsToPersist)
-          : await adapter.batchUpsertActivities(itemsToPersist);
-        for (const act of reviewedActivitiesToUpsert) {
-          if (act?.id) persistedActivityIds.add(act.id);
-        }
-        if (llmDeleteIds.length > 0 && typeof adapter.batchApplyActivityDeduplication === 'function') {
-          await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: llmDeleteIds });
-          for (const delId of llmDeleteIds) {
-            persistedActivityIds.delete(delId);
-          }
-        }
-        upsertedCount = writeResult.upserted;
-        totalUpserted += upsertedCount;
-      }
-
-      const durationMs = Date.now() - startTime;
-      const isSchemaDrift = rawItems.length > 0 && (invalidItems.length / rawItems.length) > MAX_INVALID_DROP_RATE;
-
-      if (isSchemaDrift) {
-        failedCrawlers += 1;
-        results.push(createResultRecord({
-          crawlerName: crawler.name,
-          status: 'failed',
-          errorCode: 'ERR_SCHEMA_DRIFT',
-          error: 'ERR_SCHEMA_DRIFT',
-          rawCount: rawItems.length,
-          validCount: validItems.length,
-          invalidCount: invalidItems.length,
-          upsertedCount,
-          durationMs
-        }));
-        logger.error?.(`[Harness] Crawler ${crawler.name} breached anomaly gate ERR_SCHEMA_DRIFT: drop rate ${((invalidItems.length / rawItems.length) * 100).toFixed(1)}% exceeds ${(MAX_INVALID_DROP_RATE * 100).toFixed(0)}% threshold`);
-      } else {
-        successfulCrawlers += 1;
-        results.push(createResultRecord({
-          crawlerName: crawler.name,
-          status: 'ok',
-          errorCode: null,
-          error: null,
-          rawCount: rawItems.length,
-          validCount: validItems.length,
-          invalidCount: invalidItems.length,
-          upsertedCount,
-          durationMs
-        }));
-        logger.log?.(`[Harness] Finished ${crawler.name}: ${validItems.length} valid / ${rawItems.length} raw (${durationMs}ms)`);
-      }
-    } catch (err) {
-      const durationMs = Date.now() - startTime;
+  for (const res of results) {
+    totalRaw += res.rawCount;
+    totalValid += res.validCount;
+    totalInvalid += res.invalidCount;
+    totalUpserted += res.upsertedCount;
+    if (res.status === 'ok') {
+      successfulCrawlers += 1;
+    } else {
       failedCrawlers += 1;
-      logger.error?.(`[Harness] Crawler ${crawler.name} failed:`, err);
-
-      results.push(createResultRecord({
-        crawlerName: crawler.name,
-        status: 'failed',
-        errorCode: err.code || 'ERR_EXECUTION_FAILED',
-        error: err.message,
-        rawCount: rawItems.length,
-        validCount: validItems.length,
-        invalidCount: invalidItems.length,
-        upsertedCount,
-        durationMs
-      }));
     }
   }
 
@@ -369,7 +454,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
     totalValid,
     totalInvalid,
     totalUpserted,
-    llmDuplicateReview,
+    llmDuplicateReview: sharedState.llmDuplicateReview,
     results
   };
 
@@ -533,8 +618,13 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const minExpectedListings = minExpectedArgMatch ? parseInt(minExpectedArgMatch.split('=')[1], 10) : undefined;
   const useAdc = args.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
   const noLlm = args.includes('--no-llm');
+  const concurrencyArgMatch = args.find(a => a.startsWith('--concurrency='));
+  const rawConcurrency = concurrencyArgMatch
+    ? concurrencyArgMatch.split('=')[1]
+    : (env.CRAWLER_CONCURRENCY ?? options.concurrency);
+  const concurrency = resolveCrawlerConcurrency(rawConcurrency);
 
-  logger.log?.(`[Crawler Harness] Initializing run (crawler: ${targetCrawler}, dry-run: ${isDryRunArg}, project: ${targetProject})`);
+  logger.log?.(`[Crawler Harness] Initializing run (crawler: ${targetCrawler}, dry-run: ${isDryRunArg}, project: ${targetProject}, concurrency: ${concurrency})`);
 
   // Initialize Firestore from environment credentials (enforce key if live run and not using ADC)
   const firestoreEnv = options.firestoreEnv || (isDryRunArg
@@ -583,6 +673,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
     options: {
       crawler: targetCrawler,
       minExpectedListings,
+      concurrency,
       geminiClient,
       noLlm,
       logger
