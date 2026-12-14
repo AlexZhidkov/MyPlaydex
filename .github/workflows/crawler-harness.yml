@@ -1,9 +1,7 @@
-name: Scheduled Crawler Harness
+name: Crawler Harness
 
 on:
-  schedule:
-    # 01:00 AWST (UTC+8) is 17:00 UTC previous day
-    - cron: '0 17 * * *'
+  # Daily 01:00 AWST run is scheduled via myplaydex-crawler-harness.timer on HPt640.
   workflow_dispatch:
     inputs:
       crawler:

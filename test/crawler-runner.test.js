@@ -1884,6 +1884,14 @@ test('Issue #121: crawler-harness.yml enables npm dependency caching in setup-no
   assert.match(workflowYaml, /uses:\s*actions\/setup-node@v7[\s\S]*?cache:\s*['"]?npm['"]?/);
 });
 
+test('crawler-harness.yml uses manual workflow_dispatch only without schedule or push/PR triggers', () => {
+  const workflowYaml = readFileSync(resolve(process.cwd(), '.github/workflows/crawler-harness.yml'), 'utf8');
+  assert.match(workflowYaml, /^\s*workflow_dispatch:\s*$/m);
+  assert.doesNotMatch(workflowYaml, /^\s*schedule:\s*$/m);
+  assert.doesNotMatch(workflowYaml, /^\s*push:\s*$/m);
+  assert.doesNotMatch(workflowYaml, /^\s*pull_request:\s*$/m);
+});
+
 test('Issue #121: runCrawlerHarness executes crawlers concurrently up to bounded concurrency limit', async () => {
   let inFlight = 0;
   let maxInFlight = 0;
