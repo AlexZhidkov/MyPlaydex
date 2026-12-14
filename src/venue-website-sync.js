@@ -29,7 +29,7 @@ import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
   buildWebsiteSourceRef,
-  extractMarkdownActivities,
+  extractMarkdownActivitiesWithMeta,
   resolvePreferredActivityUrl
 } from './markdown-activity-extractor.js';
 import {
@@ -544,6 +544,7 @@ function buildSyncSummary(overrides = {}) {
     processedVenues: 0,
     failedVenues: 0,
     llmFallbackCalls: 0,
+    llmSkippedUnchanged: 0,
     detailCandidates: 0,
     detailCacheHits: 0,
     detailScrapesAttempted: 0,
@@ -618,6 +619,7 @@ export async function runVenueWebsiteSync({
   let processedVenues = 0;
   let failedVenues = 0;
   let llmFallbackCalls = 0;
+  let llmSkippedUnchanged = 0;
   const detailStats = {
     detailCandidates: 0,
     detailCacheHits: 0,
@@ -661,18 +663,26 @@ export async function runVenueWebsiteSync({
           && typeof scraped?.markdown === 'string'
           && scraped.markdown.trim()
         ) {
-          llmFallbackCalls += 1;
-          const markdownActivities = await extractMarkdownActivities({
+          const extraction = await extractMarkdownActivitiesWithMeta({
             markdown: scraped.markdown,
             scrapedUrl: venueSeed.whatsOnUrl,
             organizer: null,
             venueName: venueSeed.name,
             source: VENUE_WEBSITE_SOURCE,
             geminiClient,
+            cacheStore: effectiveCacheStore,
+            refresh,
+            force,
+            writeCache: !dryRun,
             now,
             logger
           });
-          rawActivities = markdownActivities
+          if (extraction.cacheHit) {
+            llmSkippedUnchanged += 1;
+          } else if (extraction.calledGemini) {
+            llmFallbackCalls += 1;
+          }
+          rawActivities = extraction.activities
             .filter(item => item?.schedule?.recurrence === 'none' && Boolean(item?.schedule?.start_date))
             .map(item => ({
               ...item,
@@ -689,6 +699,7 @@ export async function runVenueWebsiteSync({
           extractVenueJsonLdActivities,
           now,
           refresh,
+          force,
           maxDetailScrapes,
           detailCacheTtlMs,
           state: fanOutState,
@@ -697,6 +708,7 @@ export async function runVenueWebsiteSync({
 
         rawActivities = fanOutResult.activities;
         llmFallbackCalls += fanOutResult.stats.llmFallbackCalls;
+        llmSkippedUnchanged += fanOutResult.stats.llmSkippedUnchanged || 0;
         for (const key of Object.keys(detailStats)) {
           detailStats[key] += fanOutResult.stats[key] || 0;
         }
@@ -764,7 +776,7 @@ export async function runVenueWebsiteSync({
   }
 
   logger?.log?.(
-    `[Venue Website Sync] Venues: ${processedVenues}/${selectedSeeds.length} (cooldownSkipped=${skippedCooldownVenues}), Failed: ${failedVenues}, LLM Fallbacks: ${llmFallbackCalls}, Detail Scrapes: ${detailStats.detailScrapesAttempted} (hits=${detailStats.detailCacheHits}, capped=${detailStats.detailScrapesCapped}, failed=${detailStats.detailScrapesFailed}), Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount} (dryRun=${dryRun})`
+    `[Venue Website Sync] Venues: ${processedVenues}/${selectedSeeds.length} (cooldownSkipped=${skippedCooldownVenues}), Failed: ${failedVenues}, LLM Fallbacks: ${llmFallbackCalls} (skippedUnchanged=${llmSkippedUnchanged}), Detail Scrapes: ${detailStats.detailScrapesAttempted} (hits=${detailStats.detailCacheHits}, capped=${detailStats.detailScrapesCapped}, failed=${detailStats.detailScrapesFailed}), Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount} (dryRun=${dryRun})`
   );
 
   return buildSyncSummary({
@@ -774,6 +786,7 @@ export async function runVenueWebsiteSync({
     processedVenues,
     failedVenues,
     llmFallbackCalls,
+    llmSkippedUnchanged,
     ...detailStats,
     extractedCount,
     validCount: validActivities.length,

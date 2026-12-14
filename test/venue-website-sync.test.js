@@ -1110,4 +1110,132 @@ describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('Seam 5 (Issue #126): skips Gemini extraction when Venue calendar Markdown is unchanged and bypasses on content change or --refresh/--force', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-venue-hash-'));
+    const cachePath = path.join(tempDir, 'venue-cache.json');
+    const racSeed = MAJOR_VENUE_SEEDS.find(s => s.slug === 'rac-arena');
+    assert.ok(racSeed);
+
+    const t0 = new Date('2026-11-01T10:00:00+08:00');
+    const t73h = new Date(t0.getTime() + 73 * 60 * 60 * 1000);
+    const t146h = new Date(t73h.getTime() + 73 * 60 * 60 * 1000);
+    const t219h = new Date(t146h.getTime() + 73 * 60 * 60 * 1000);
+    const t292h = new Date(t219h.getTime() + 73 * 60 * 60 * 1000);
+
+    let currentMarkdown = '# RAC Arena What\'s On\r\nWildcats Home Game — 2026-12-10 19:00  ';
+    let currentTitle = 'Wildcats Home Game';
+    let geminiCalls = 0;
+
+    const fakeFirecrawl = {
+      async scrape() {
+        return {
+          html: '<html><body><p>No JSON-LD here</p></body></html>',
+          markdown: currentMarkdown
+        };
+      },
+      async flushCache() {}
+    };
+
+    const fakeGemini = {
+      async extractActivitiesFromMarkdown() {
+        geminiCalls += 1;
+        return {
+          activities: [
+            {
+              title: currentTitle,
+              category: 'sports',
+              start_date: '2026-12-10',
+              start_time: '19:00',
+              venue_name: 'RAC Arena',
+              is_noise: false,
+              confidence: 'high'
+            }
+          ]
+        };
+      }
+    };
+
+    const logger = { log() {}, warn() {}, error() {} };
+
+    try {
+      // 1. Initial crawl: calls Gemini and persists content hash + extraction
+      const run1 = await runVenueWebsiteSync({
+        adapter: createMemoryAdapter(),
+        firecrawlClient: fakeFirecrawl,
+        geminiClient: fakeGemini,
+        cacheStore: createFileCacheStore(cachePath, { flushEvery: 1 }),
+        options: { venue: 'rac-arena', dryRun: false, now: t0 },
+        logger
+      });
+      assert.equal(geminiCalls, 1);
+      assert.equal(run1.llmFallbackCalls, 1);
+      assert.equal(run1.llmSkippedUnchanged, 0);
+      assert.equal(run1.extractedCount, 1);
+
+      // 2. Re-crawl after cooldown with whitespace-equivalent Markdown: skips Gemini
+      currentMarkdown = '# RAC Arena What\'s On\nWildcats Home Game — 2026-12-10 19:00\n';
+      const adapter2 = createMemoryAdapter();
+      const run2 = await runVenueWebsiteSync({
+        adapter: adapter2,
+        firecrawlClient: fakeFirecrawl,
+        geminiClient: fakeGemini,
+        cacheStore: createFileCacheStore(cachePath, { flushEvery: 1 }),
+        options: { venue: 'rac-arena', dryRun: false, now: t73h },
+        logger
+      });
+      assert.equal(geminiCalls, 1);
+      assert.equal(run2.llmFallbackCalls, 0);
+      assert.equal(run2.llmSkippedUnchanged, 1);
+      assert.equal(run2.extractedCount, 1);
+      assert.equal(adapter2.upsertedBatches.flat()[0].title, 'Wildcats Home Game');
+
+      // 3. Re-crawl with --refresh: bypasses hash cache and calls Gemini
+      currentTitle = 'Wildcats Home Game (Refreshed)';
+      const run3 = await runVenueWebsiteSync({
+        adapter: createMemoryAdapter(),
+        firecrawlClient: fakeFirecrawl,
+        geminiClient: fakeGemini,
+        cacheStore: createFileCacheStore(cachePath, { flushEvery: 1 }),
+        options: { venue: 'rac-arena', dryRun: false, refresh: true, now: t146h },
+        logger
+      });
+      assert.equal(geminiCalls, 2);
+      assert.equal(run3.llmFallbackCalls, 1);
+      assert.equal(run3.llmSkippedUnchanged, 0);
+
+      // 4. Re-crawl with --force: bypasses hash cache and calls Gemini
+      currentTitle = 'Wildcats Home Game (Forced)';
+      const run4 = await runVenueWebsiteSync({
+        adapter: createMemoryAdapter(),
+        firecrawlClient: fakeFirecrawl,
+        geminiClient: fakeGemini,
+        cacheStore: createFileCacheStore(cachePath, { flushEvery: 1 }),
+        options: { venue: 'rac-arena', dryRun: false, force: true, now: t219h },
+        logger
+      });
+      assert.equal(geminiCalls, 3);
+      assert.equal(run4.llmFallbackCalls, 1);
+      assert.equal(run4.llmSkippedUnchanged, 0);
+
+      // 5. Re-crawl with changed Markdown: calls Gemini and updates cached result
+      currentMarkdown = '# RAC Arena What\'s On\nPerth Lynx Home Game — 2026-12-10 19:00';
+      currentTitle = 'Perth Lynx Home Game';
+      const adapter5 = createMemoryAdapter();
+      const run5 = await runVenueWebsiteSync({
+        adapter: adapter5,
+        firecrawlClient: fakeFirecrawl,
+        geminiClient: fakeGemini,
+        cacheStore: createFileCacheStore(cachePath, { flushEvery: 1 }),
+        options: { venue: 'rac-arena', dryRun: false, now: t292h },
+        logger
+      });
+      assert.equal(geminiCalls, 4);
+      assert.equal(run5.llmFallbackCalls, 1);
+      assert.equal(run5.llmSkippedUnchanged, 0);
+      assert.equal(adapter5.upsertedBatches.flat()[0].title, 'Perth Lynx Home Game');
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
 });

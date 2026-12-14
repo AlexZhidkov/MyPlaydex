@@ -53,7 +53,7 @@ import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
   buildOrganizerWebsiteSourceRef,
-  extractMarkdownActivities
+  extractMarkdownActivitiesWithMeta
 } from './markdown-activity-extractor.js';
 import {
   DEFAULT_SKIPPED_ORGANIZER_DOMAINS,
@@ -1228,6 +1228,7 @@ function buildEmptySyncSummary({
     rawHttpFallbackSuccesses: 0,
     llmFallbackCalls: 0,
     llmCalls: 0,
+    llmSkippedUnchanged: 0,
     llmFailures: 0,
     llmCircuitBreakerTripped: false,
     llmCircuitBreakerReason: null,
@@ -1377,6 +1378,7 @@ export async function runOrganizerWebsiteSync({
   let rawHttpFallbackCalls = 0;
   let rawHttpFallbackSuccesses = 0;
   let llmFallbackCalls = 0;
+  let llmSkippedUnchanged = 0;
   let llmFailures = 0;
   let llmCircuitBreakerTripped = false;
   let llmCircuitBreakerReason = null;
@@ -1562,18 +1564,28 @@ export async function runOrganizerWebsiteSync({
             if (llmCircuitBreakerTripped) {
               domainSkippedLlmDueToCircuitBreaker = true;
             } else {
-              llmFallbackCalls += 1;
               try {
-                rawActivities = await extractMarkdownActivities({
+                const extraction = await extractMarkdownActivitiesWithMeta({
                   markdown: scraped.markdown,
                   scrapedUrl: candidateUrl,
                   organizer: target.organizer,
                   geminiClient,
+                  cacheStore,
+                  refresh,
+                  force,
+                  writeCache: !dryRun,
                   now,
                   logger,
                   throwOnError: true
                 });
+                rawActivities = extraction.activities;
+                if (extraction.cacheHit) {
+                  llmSkippedUnchanged += 1;
+                } else if (extraction.calledGemini) {
+                  llmFallbackCalls += 1;
+                }
               } catch (err) {
+                llmFallbackCalls += 1;
                 llmFailed = true;
                 domainHadLlmFailure = true;
                 llmFailures += 1;
@@ -1744,7 +1756,7 @@ export async function runOrganizerWebsiteSync({
     ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedToApply.length}`
     : `Deleted: ${deletedCount}, Pruned: ${prunedCount}`;
   logger?.log?.(
-    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, CreatedVenues: ${createdVenues.length} (upserted=${upsertedVenuesCount}), ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
+    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, CreatedVenues: ${createdVenues.length} (upserted=${upsertedVenuesCount}), ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, llmSkippedUnchanged=${llmSkippedUnchanged}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
   );
 
   return {
@@ -1767,6 +1779,7 @@ export async function runOrganizerWebsiteSync({
     rawHttpFallbackSuccesses,
     llmFallbackCalls,
     llmCalls: llmFallbackCalls,
+    llmSkippedUnchanged,
     llmFailures,
     llmCircuitBreakerTripped,
     llmCircuitBreakerReason,

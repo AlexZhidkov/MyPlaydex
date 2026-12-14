@@ -12,7 +12,7 @@ import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
   buildWebsiteSourceRef,
-  extractMarkdownActivities,
+  extractMarkdownActivitiesWithMeta,
   resolvePreferredActivityUrl
 } from './markdown-activity-extractor.js';
 
@@ -391,10 +391,12 @@ async function scrapeAndExtractDetailEntry({
   venueSeed,
   firecrawlClient,
   geminiClient,
+  detailCacheStore = null,
   extractVenueJsonLdActivities,
   now,
   nowMs,
   refresh,
+  force = false,
   stats,
   logger
 }) {
@@ -423,17 +425,26 @@ async function scrapeAndExtractDetailEntry({
     && typeof scraped?.markdown === 'string'
     && scraped.markdown.trim()
   ) {
-    stats.llmFallbackCalls += 1;
-    const markdownItems = (await extractMarkdownActivities({
+    const extraction = await extractMarkdownActivitiesWithMeta({
       markdown: scraped.markdown,
       scrapedUrl: detailUrl,
       organizer: null,
       venueName: venueSeed?.name || '',
       source: 'venue_website',
       geminiClient,
+      cacheStore: detailCacheStore,
+      refresh,
+      force,
+      writeCache: true,
       now,
       logger
-    }))
+    });
+    if (extraction.cacheHit) {
+      stats.llmSkippedUnchanged += 1;
+    } else if (extraction.calledGemini) {
+      stats.llmFallbackCalls += 1;
+    }
+    const markdownItems = extraction.activities
       .filter(item => item?.schedule?.recurrence === 'none' && Boolean(item?.schedule?.start_date))
       .map(item => ({
         ...item,
@@ -488,6 +499,7 @@ export async function expandVenueActivitiesWithDetailFanOut({
   extractVenueJsonLdActivities,
   now = new Date(),
   refresh = false,
+  force = false,
   maxDetailScrapes = DEFAULT_MAX_DETAIL_SCRAPES_PER_RUN,
   detailCacheTtlMs = DEFAULT_DETAIL_CACHE_TTL_MS,
   state = null,
@@ -509,7 +521,8 @@ export async function expandVenueActivitiesWithDetailFanOut({
     detailScrapesFailed: 0,
     detailScrapesCapped: 0,
     detailExpandedCount: 0,
-    llmFallbackCalls: 0
+    llmFallbackCalls: 0,
+    llmSkippedUnchanged: 0
   };
 
   const expanded = [];
@@ -558,10 +571,12 @@ export async function expandVenueActivitiesWithDetailFanOut({
           venueSeed,
           firecrawlClient,
           geminiClient,
+          detailCacheStore,
           extractVenueJsonLdActivities,
           now,
           nowMs,
           refresh,
+          force,
           stats,
           logger
         });

@@ -2757,4 +2757,150 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     const pdfUpserted = pdfAdapter.upsertedBatches.flat();
     assert.equal(pdfUpserted.find(a => a.title === 'Kings Park Run')?.venue?.id, 'venue_kings_park');
   });
+
+  it('Issue #126: skips Gemini extraction when Organizer website Markdown is unchanged and bypasses on content change or --refresh/--force', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-org-hash-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'org-cache.json'));
+    const t0 = new Date('2026-11-01T10:00:00+08:00');
+    const t8d = new Date('2026-11-09T10:00:00+08:00');
+    const t16d = new Date('2026-11-17T10:00:00+08:00');
+    const t24d = new Date('2026-11-25T10:00:00+08:00');
+    const t32d = new Date('2026-12-03T10:00:00+08:00');
+
+    const organizer = {
+      id: 'org_fremantle_rowing',
+      name: 'Fremantle Rowing Club',
+      website: 'https://freorowing.example.com',
+      tier: 1,
+      suburb: 'Fremantle'
+    };
+    const venue = {
+      id: 'venue_kings_park',
+      name: 'Kings Park',
+      suburb: 'Perth',
+      lat: -31.961,
+      lng: 115.833,
+      address: 'Kings Park, Perth WA',
+      status: 'active'
+    };
+
+    let currentMarkdown = '# Weekly Schedule\r\nTuesday Social Row 6pm at Kings Park  ';
+    let currentTitle = 'Tuesday Social Row';
+    let geminiCalls = 0;
+
+    const firecrawlClient = {
+      async map() {
+        return { links: ['https://freorowing.example.com'] };
+      },
+      async scrape() {
+        return {
+          html: '<html><body><p>No JSON-LD</p></body></html>',
+          markdown: currentMarkdown
+        };
+      },
+      async flushCache() {}
+    };
+
+    const geminiClient = {
+      async extractActivitiesFromMarkdown() {
+        geminiCalls += 1;
+        return {
+          activities: [
+            {
+              title: currentTitle,
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '18:00',
+              venue_name: 'Kings Park',
+              is_noise: false,
+              confidence: 'high'
+            }
+          ]
+        };
+      }
+    };
+
+    const logger = { log() {}, warn() {}, error() {} };
+
+    // 1. Initial crawl: calls Gemini and persists content hash + extraction
+    const run1 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: [organizer], venues: [venue] }),
+      firecrawlClient,
+      geminiClient,
+      cacheStore,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t0 },
+      logger
+    });
+    assert.equal(geminiCalls, 1);
+    assert.equal(run1.llmFallbackCalls, 1);
+    assert.equal(run1.llmSkippedUnchanged, 0);
+    assert.equal(run1.extractedCount, 1);
+
+    // 2. Re-crawl after cooldown with whitespace-equivalent Markdown: skips Gemini
+    currentMarkdown = '# Weekly Schedule\nTuesday Social Row 6pm at Kings Park\n';
+    const adapter2 = createMemoryAdapter({ organizers: [organizer], venues: [venue] });
+    const run2 = await runOrganizerWebsiteSync({
+      adapter: adapter2,
+      firecrawlClient,
+      geminiClient,
+      cacheStore,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t8d },
+      logger
+    });
+    assert.equal(geminiCalls, 1);
+    assert.equal(run2.llmFallbackCalls, 0);
+    assert.equal(run2.llmSkippedUnchanged, 1);
+    assert.equal(run2.extractedCount, 1);
+    assert.equal(adapter2.upsertedBatches.flat()[0].title, 'Tuesday Social Row');
+
+    // 3. Re-crawl with --refresh: bypasses hash cache and calls Gemini
+    currentTitle = 'Tuesday Social Row (Refreshed)';
+    const run3 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: [organizer], venues: [venue] }),
+      firecrawlClient,
+      geminiClient,
+      cacheStore,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, refresh: true, now: t16d },
+      logger
+    });
+    assert.equal(geminiCalls, 2);
+    assert.equal(run3.llmFallbackCalls, 1);
+    assert.equal(run3.llmSkippedUnchanged, 0);
+
+    // 4. Re-crawl with --force: bypasses hash cache and calls Gemini
+    currentTitle = 'Tuesday Social Row (Forced)';
+    const run4 = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: [organizer], venues: [venue] }),
+      firecrawlClient,
+      geminiClient,
+      cacheStore,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, force: true, now: t24d },
+      logger
+    });
+    assert.equal(geminiCalls, 3);
+    assert.equal(run4.llmFallbackCalls, 1);
+    assert.equal(run4.llmSkippedUnchanged, 0);
+
+    // 5. Re-crawl with changed Markdown (no --refresh/--force): calls Gemini and updates cache
+    currentMarkdown = '# Weekly Schedule\nThursday Social Row 6pm at Kings Park';
+    currentTitle = 'Thursday Social Row';
+    const adapter5 = createMemoryAdapter({ organizers: [organizer], venues: [venue] });
+    const run5 = await runOrganizerWebsiteSync({
+      adapter: adapter5,
+      firecrawlClient,
+      geminiClient,
+      cacheStore,
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: t32d },
+      logger
+    });
+    assert.equal(geminiCalls, 4);
+    assert.equal(run5.llmFallbackCalls, 1);
+    assert.equal(run5.llmSkippedUnchanged, 0);
+    assert.equal(adapter5.upsertedBatches.flat()[0].title, 'Thursday Social Row');
+  });
 });

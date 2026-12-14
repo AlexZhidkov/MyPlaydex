@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildDeterministicSourceId,
+  computeMarkdownContentHash,
   extractMarkdownActivities,
+  extractMarkdownActivitiesWithMeta,
   filterAndNormalizeGeminiActivities
 } from '../src/markdown-activity-extractor.js';
 
@@ -211,5 +213,124 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     assert.equal(extracted[0].source_url, 'https://www.ticketmaster.com.au/event/12345');
     assert.equal(extracted[0].verified, true);
     assert.equal(extracted[0].sources.length, 1);
+  });
+
+  it('Seam 4 (Issue #126): computes deterministic normalized SHA-256 hash, reuses cached extraction on unchanged Markdown, and bypasses on change or --refresh/--force', async () => {
+    const hashA = computeMarkdownContentHash('  # Timetable  \r\n\r\n\r\nTuesday Badminton 7pm  \r\n');
+    const hashB = computeMarkdownContentHash('# Timetable\n\nTuesday Badminton 7pm');
+    const hashChanged = computeMarkdownContentHash('# Timetable\n\nWednesday Badminton 7pm');
+    assert.equal(hashA, hashB);
+    assert.equal(hashA.length, 64);
+    assert.notEqual(hashA, hashChanged);
+
+    const storeData = new Map();
+    const cacheStore = {
+      async read(key) {
+        return storeData.has(key) ? structuredClone(storeData.get(key)) : null;
+      },
+      async write(key, val) {
+        storeData.set(key, structuredClone(val));
+      }
+    };
+
+    let geminiCalls = 0;
+    let currentTitle = 'Tuesday Badminton';
+    const mockGeminiClient = {
+      async extractActivitiesFromMarkdown() {
+        geminiCalls += 1;
+        return {
+          activities: [
+            {
+              title: currentTitle,
+              category: 'sports',
+              weekday: 'Tuesday',
+              start_time: '19:00',
+              venue_name: 'Kings Park',
+              is_noise: false,
+              confidence: 'high'
+            }
+          ]
+        };
+      }
+    };
+
+    // 1. Initial call: cache miss -> calls Gemini and writes hash + rawActivities
+    const first = await extractMarkdownActivitiesWithMeta({
+      markdown: '# Timetable\r\nTuesday Badminton 7pm  ',
+      scrapedUrl,
+      organizer: { id: 'org_club', name: 'Perth Club' },
+      geminiClient: mockGeminiClient,
+      cacheStore,
+      now
+    });
+    assert.equal(geminiCalls, 1);
+    assert.equal(first.cacheHit, false);
+    assert.equal(first.calledGemini, true);
+    assert.equal(first.activities.length, 1);
+    assert.equal(first.activities[0].title, 'Tuesday Badminton');
+
+    // 2. Re-crawl with whitespace-normalized equivalent Markdown -> cache hit, zero Gemini calls
+    const second = await extractMarkdownActivitiesWithMeta({
+      markdown: '# Timetable\nTuesday Badminton 7pm\n',
+      scrapedUrl,
+      organizer: { id: 'org_club', name: 'Perth Club' },
+      geminiClient: mockGeminiClient,
+      cacheStore,
+      now
+    });
+    assert.equal(geminiCalls, 1);
+    assert.equal(second.cacheHit, true);
+    assert.equal(second.calledGemini, false);
+    assert.equal(second.contentHash, first.contentHash);
+    assert.equal(second.activities.length, 1);
+    assert.equal(second.activities[0].title, 'Tuesday Badminton');
+
+    // 3. Re-crawl with --refresh -> bypasses cache and calls Gemini
+    currentTitle = 'Tuesday Badminton Refreshed';
+    const refreshed = await extractMarkdownActivitiesWithMeta({
+      markdown: '# Timetable\nTuesday Badminton 7pm',
+      scrapedUrl,
+      organizer: { id: 'org_club', name: 'Perth Club' },
+      geminiClient: mockGeminiClient,
+      cacheStore,
+      refresh: true,
+      now
+    });
+    assert.equal(geminiCalls, 2);
+    assert.equal(refreshed.cacheHit, false);
+    assert.equal(refreshed.calledGemini, true);
+    assert.equal(refreshed.activities[0].title, 'Tuesday Badminton Refreshed');
+
+    // 4. Re-crawl with --force -> bypasses cache and calls Gemini
+    currentTitle = 'Tuesday Badminton Forced';
+    const forced = await extractMarkdownActivitiesWithMeta({
+      markdown: '# Timetable\nTuesday Badminton 7pm',
+      scrapedUrl,
+      organizer: { id: 'org_club', name: 'Perth Club' },
+      geminiClient: mockGeminiClient,
+      cacheStore,
+      force: true,
+      now
+    });
+    assert.equal(geminiCalls, 3);
+    assert.equal(forced.cacheHit, false);
+    assert.equal(forced.calledGemini, true);
+    assert.equal(forced.activities[0].title, 'Tuesday Badminton Forced');
+
+    // 5. Re-crawl with changed Markdown -> cache miss, calls Gemini and updates cache
+    currentTitle = 'Wednesday Badminton';
+    const changed = await extractMarkdownActivitiesWithMeta({
+      markdown: '# Timetable\nWednesday Badminton 7pm',
+      scrapedUrl,
+      organizer: { id: 'org_club', name: 'Perth Club' },
+      geminiClient: mockGeminiClient,
+      cacheStore,
+      now
+    });
+    assert.equal(geminiCalls, 4);
+    assert.equal(changed.cacheHit, false);
+    assert.equal(changed.calledGemini, true);
+    assert.notEqual(changed.contentHash, first.contentHash);
+    assert.equal(changed.activities[0].title, 'Wednesday Badminton');
   });
 });

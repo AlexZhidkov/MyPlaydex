@@ -479,7 +479,7 @@ describe('Venue Detail Fan-Out (Issue #63)', () => {
       assert.equal(run2.activities.length, 1);
       assert.equal(run2.activities[0].schedule.start_date, '2026-12-12');
 
-      // Run 3 (Day +11, past 10-day TTL): re-scrapes
+      // Run 3 (Day +11, past 10-day TTL): re-scrapes, but skips Gemini when Markdown is unchanged
       const run3 = await expandVenueActivitiesWithDetailFanOut({
         rawActivities: indexCard,
         venueSeed: crownSeed,
@@ -490,11 +490,12 @@ describe('Venue Detail Fan-Out (Issue #63)', () => {
         now: new Date('2026-12-08T10:00:00+08:00')
       });
       assert.equal(scrapeCount, 2);
-      assert.equal(geminiCount, 2);
+      assert.equal(geminiCount, 1);
+      assert.equal(run3.stats.llmSkippedUnchanged, 1);
       assert.equal(run3.stats.detailCacheHits, 0);
       assert.equal(run3.stats.detailScrapesAttempted, 1);
 
-      // Run 4 (refresh: true within TTL): forces re-scrape
+      // Run 4 (refresh: true within TTL): forces re-scrape and bypasses Markdown hash cache
       const run4 = await expandVenueActivitiesWithDetailFanOut({
         rawActivities: indexCard,
         venueSeed: crownSeed,
@@ -506,6 +507,8 @@ describe('Venue Detail Fan-Out (Issue #63)', () => {
         refresh: true
       });
       assert.equal(scrapeCount, 3);
+      assert.equal(geminiCount, 2);
+      assert.equal(run4.stats.llmFallbackCalls, 1);
       assert.equal(run4.stats.detailScrapesAttempted, 1);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });

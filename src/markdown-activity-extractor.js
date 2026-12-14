@@ -10,6 +10,48 @@ import { normalizeSport, parseSchedule } from './sanitizer.js';
 
 export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
 export const DEFAULT_WEBSITE_SOURCE = 'organizer_website';
+export const MARKDOWN_CACHE_KEY_PREFIX = 'markdown_extraction|';
+
+/**
+ * Normalizes scraped Markdown so insignificant line-ending or trailing-whitespace
+ * differences produce a stable content hash.
+ *
+ * @param {string} [markdown='']
+ * @returns {string}
+ */
+export function normalizeMarkdownForHash(markdown = '') {
+  if (typeof markdown !== 'string') return '';
+  return markdown
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.trimEnd())
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Computes a deterministic SHA-256 hex digest of normalized scraped Markdown.
+ *
+ * @param {string} [markdown='']
+ * @returns {string}
+ */
+export function computeMarkdownContentHash(markdown = '') {
+  return createHash('sha256')
+    .update(normalizeMarkdownForHash(markdown), 'utf8')
+    .digest('hex');
+}
+
+/**
+ * Builds the cache key for a page's Markdown extraction checkpoint.
+ *
+ * @param {string} scrapedUrl
+ * @param {string} [source=DEFAULT_WEBSITE_SOURCE]
+ * @returns {string}
+ */
+export function buildMarkdownExtractionCacheKey(scrapedUrl, source = DEFAULT_WEBSITE_SOURCE) {
+  return `${MARKDOWN_CACHE_KEY_PREFIX}${normalizeWebsiteSource(source)}|${scrapedUrl}`;
+}
 
 const WEEKDAY_NAME_TO_INT = Object.freeze({
   sunday: 0,
@@ -282,29 +324,67 @@ export function filterAndNormalizeGeminiActivities(
 }
 
 /**
- * Extracts and guardrails Activity candidates from scraped Markdown using Gemini Flash.
- * Skips cleanly (returns `[]`) when `geminiClient` is null or `markdown` is empty.
+ * Extracts and guardrails Activity candidates from scraped Markdown using Gemini Flash,
+ * skipping the LLM call when a persisted content hash matches normalized Markdown.
  *
  * @param {object} [params={}]
- * @returns {Promise<Array<object>>}
+ * @returns {Promise<{ activities: Array<object>, cacheHit: boolean, calledGemini: boolean, contentHash: string | null }>}
  */
-export async function extractMarkdownActivities({
+export async function extractMarkdownActivitiesWithMeta({
   markdown = '',
   scrapedUrl,
   organizer = null,
   venueName = '',
   source = DEFAULT_WEBSITE_SOURCE,
   geminiClient = null,
+  cacheStore = null,
+  refresh = false,
+  force = false,
+  writeCache = true,
   now = new Date(),
   logger = console,
   throwOnError = false
 } = {}) {
   if (!geminiClient || typeof markdown !== 'string' || !markdown.trim() || !scrapedUrl) {
-    return [];
+    return {
+      activities: [],
+      cacheHit: false,
+      calledGemini: false,
+      contentHash: null
+    };
   }
 
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
   const todayAwst = formatTodayAwst(nowMs);
+  const contentHash = computeMarkdownContentHash(markdown);
+  const cacheKey = buildMarkdownExtractionCacheKey(scrapedUrl, source);
+  const bypassCache = Boolean(refresh || force);
+
+  if (cacheStore && !bypassCache) {
+    try {
+      const cached = await cacheStore.read(cacheKey);
+      if (
+        cached
+        && typeof cached.contentHash === 'string'
+        && cached.contentHash === contentHash
+        && Array.isArray(cached.rawActivities)
+      ) {
+        return {
+          activities: filterAndNormalizeGeminiActivities(cached.rawActivities, {
+            scrapedUrl,
+            organizer,
+            source,
+            now
+          }),
+          cacheHit: true,
+          calledGemini: false,
+          contentHash
+        };
+      }
+    } catch (cacheErr) {
+      logger?.warn?.(`[Markdown Extractor] Cache read failed for ${scrapedUrl}: ${cacheErr.message}`);
+    }
+  }
 
   try {
     const response = await geminiClient.extractActivitiesFromMarkdown({
@@ -314,17 +394,55 @@ export async function extractMarkdownActivities({
       venueName,
       todayAwst
     });
-    return filterAndNormalizeGeminiActivities(response?.activities || [], {
-      scrapedUrl,
-      organizer,
-      source,
-      now
-    });
+    const rawActivities = Array.isArray(response?.activities) ? response.activities : [];
+
+    if (cacheStore && writeCache) {
+      try {
+        await cacheStore.write(cacheKey, {
+          url: scrapedUrl,
+          source: normalizeWebsiteSource(source),
+          contentHash,
+          updatedAt: Number.isFinite(nowMs) ? new Date(nowMs).toISOString() : new Date().toISOString(),
+          rawActivities
+        });
+      } catch (cacheErr) {
+        logger?.warn?.(`[Markdown Extractor] Cache write failed for ${scrapedUrl}: ${cacheErr.message}`);
+      }
+    }
+
+    return {
+      activities: filterAndNormalizeGeminiActivities(rawActivities, {
+        scrapedUrl,
+        organizer,
+        source,
+        now
+      }),
+      cacheHit: false,
+      calledGemini: true,
+      contentHash
+    };
   } catch (err) {
     logger?.warn?.(`[Markdown Extractor] Gemini Flash fallback failed for ${scrapedUrl}: ${err.message}`);
     if (throwOnError) {
       throw err;
     }
-    return [];
+    return {
+      activities: [],
+      cacheHit: false,
+      calledGemini: true,
+      contentHash
+    };
   }
+}
+
+/**
+ * Extracts and guardrails Activity candidates from scraped Markdown using Gemini Flash.
+ * Skips cleanly (returns `[]`) when `geminiClient` is null or `markdown` is empty.
+ *
+ * @param {object} [params={}]
+ * @returns {Promise<Array<object>>}
+ */
+export async function extractMarkdownActivities(params = {}) {
+  const result = await extractMarkdownActivitiesWithMeta(params);
+  return result.activities;
 }
