@@ -3126,4 +3126,156 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
     assert.equal(cacheMap.has('drip_checkpoint|https://www.facebook.com/dormantclub'), false);
     assert.deepEqual(clearedOrganizerIds, []);
   });
+
+  it('negative-caches Comet non-entity routes for 7 days as metadata-only and silences cache-hit /events fallback warnings', async () => {
+    const t0 = new Date('2026-12-01T09:00:00+08:00');
+    const DAY = 24 * 60 * 60 * 1000;
+    const cacheMap = new Map();
+    const cacheStore = {
+      async read(key) { return cacheMap.get(key) || null; },
+      async readMeta(key) {
+        const entry = cacheMap.get(key);
+        if (!entry) return null;
+        return { url: entry.url, fetchedAt: entry.fetchedAt, httpStatus: entry.httpStatus, notFound: entry.notFound, nonEntity: entry.nonEntity };
+      },
+      async write(key, val) { cacheMap.set(key, val); },
+      async delete(key) { cacheMap.delete(key); },
+      async flush() {}
+    };
+
+    const makeEventHtml = (id, title) => `
+      <html><head>
+        <meta property="og:title" content="${title}" />
+        <meta property="og:url" content="https://www.facebook.com/events/${id}/" />
+        <meta property="event:start_time" content="2027-04-10T10:00:00Z" />
+        <meta property="place:location:latitude" content="-31.9505" />
+        <meta property="place:location:longitude" content="115.8605" />
+      </head></html>
+    `;
+    const cometErrorHtml = '<html><script>{"canonicalRouteName":"comet.fbweb.CometErrorRoute"}</script></html>';
+    const cometEventsHomeHtml = '<html><script>{"canonicalRouteName":"comet.fbweb.CometEventsHomeRoute"}</script></html>';
+
+    const organizers = [
+      { id: 'org_slug', name: 'Slug Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/slugclub' } },
+      { id: 'org_profile', name: 'Profile Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/profile.php?id=556677' } },
+      { id: 'org_broken_base', name: 'Broken Base Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/brokenbase' } }
+    ];
+    const adapter = {
+      async scanVenues() { return []; },
+      async scanOrganizers() { return organizers; },
+      async batchUpsertActivities(items) { return { upserted: items.length }; }
+    };
+
+    const fetchCalls = [];
+    const fetchFn = async (url) => {
+      fetchCalls.push(url);
+      if (url === 'https://www.facebook.com/slugclub/events') {
+        return { ok: true, status: 200, text: async () => cometErrorHtml };
+      }
+      if (url === 'https://www.facebook.com/slugclub') {
+        return { ok: true, status: 200, text: async () => makeEventHtml('9001', 'Slug Base Event') };
+      }
+      if (url === 'https://www.facebook.com/profile.php?id=556677&sk=events') {
+        return { ok: true, status: 200, text: async () => cometEventsHomeHtml };
+      }
+      if (url === 'https://www.facebook.com/profile.php?id=556677') {
+        return { ok: true, status: 200, text: async () => makeEventHtml('9002', 'Profile Base Event') };
+      }
+      if (url === 'https://www.facebook.com/brokenbase/events' || url === 'https://www.facebook.com/brokenbase') {
+        return { ok: true, status: 200, text: async () => cometErrorHtml };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    // Run 1 (t0): live fetches warn once per /events Comet fallback, store metadata-only nonEntity entries, and ingest base events
+    const warningsRun1 = [];
+    const run1 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: t0 },
+      logger: { log: () => {}, warn: (msg) => warningsRun1.push(msg) }
+    });
+
+    assert.equal(run1.valid, 2);
+    assert.equal(run1.eventsTabFallbacks, 3);
+    assert.equal(
+      warningsRun1.filter(w => w.includes('Events tab returned Comet error/home route')).length,
+      3
+    );
+
+    const slugEventsEntry = cacheMap.get('https://www.facebook.com/slugclub/events');
+    const profileEventsEntry = cacheMap.get('https://www.facebook.com/profile.php?id=556677&sk=events');
+    const brokenBaseEntry = cacheMap.get('https://www.facebook.com/brokenbase');
+    assert.equal(slugEventsEntry?.nonEntity, true);
+    assert.equal('body' in (slugEventsEntry || {}), false);
+    assert.equal(profileEventsEntry?.nonEntity, true);
+    assert.equal('body' in (profileEventsEntry || {}), false);
+    assert.equal(brokenBaseEntry?.nonEntity, true);
+    assert.equal('body' in (brokenBaseEntry || {}), false);
+
+    // isCachedFacebookNonEntity handles both metadata-only nonEntity entries and legacy Comet body entries
+    assert.equal(await isCachedFacebookNonEntity('https://www.facebook.com/slugclub/events', cacheStore), true);
+    assert.equal(await isCachedFacebookNonEntity('https://www.facebook.com/profile.php?id=556677&sk=events', cacheStore), true);
+    cacheMap.set('https://www.facebook.com/legacycomet/events', {
+      url: 'https://www.facebook.com/legacycomet/events',
+      fetchedAt: t0.toISOString(),
+      body: cometErrorHtml
+    });
+    assert.equal(await isCachedFacebookNonEntity('https://www.facebook.com/legacycomet/events', cacheStore), true);
+
+    // Drip checkpoint for brokenbase should record error outcome
+    const brokenCheckpoint = cacheMap.get('drip_checkpoint|https://www.facebook.com/brokenbase');
+    assert.equal(brokenCheckpoint?.lastOutcome, 'error');
+    assert.equal(brokenCheckpoint?.consecutiveErrors, 1);
+
+    // Run 2 (t0 + 5 days): /events and brokenbase cache entries are still valid (7d TTL) -> 0 /events live fetches, 0 warnings;
+    // baseUrl for slugclub/profile (48h TTL) expire and refresh cleanly
+    fetchCalls.length = 0;
+    const warningsRun2 = [];
+    const tDay5 = new Date(t0.getTime() + 5 * DAY);
+    const run2 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: tDay5 },
+      logger: { log: () => {}, warn: (msg) => warningsRun2.push(msg) }
+    });
+
+    assert.equal(fetchCalls.includes('https://www.facebook.com/slugclub/events'), false);
+    assert.equal(fetchCalls.includes('https://www.facebook.com/profile.php?id=556677&sk=events'), false);
+    assert.equal(fetchCalls.includes('https://www.facebook.com/brokenbase/events'), false);
+    assert.equal(fetchCalls.includes('https://www.facebook.com/brokenbase'), false);
+    assert.ok(fetchCalls.includes('https://www.facebook.com/slugclub'));
+    assert.ok(fetchCalls.includes('https://www.facebook.com/profile.php?id=556677'));
+    assert.equal(warningsRun2.length, 0);
+    assert.equal(run2.eventsTabFallbacks, 3);
+    assert.equal(run2.valid, 2);
+
+    // Run 3 (t0 + 7 days + 1s): /events and brokenbase non-entity caches expire -> retry live fetches, warn on live /events fallbacks,
+    // and brokenbase increments consecutiveErrors to 2
+    fetchCalls.length = 0;
+    const warningsRun3 = [];
+    const tDay7Expired = new Date(t0.getTime() + 7 * DAY + 1000);
+    const run3 = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn,
+      options: { dryRun: false, now: tDay7Expired },
+      logger: { log: () => {}, warn: (msg) => warningsRun3.push(msg) }
+    });
+
+    assert.ok(fetchCalls.includes('https://www.facebook.com/slugclub/events'));
+    assert.ok(fetchCalls.includes('https://www.facebook.com/profile.php?id=556677&sk=events'));
+    assert.ok(fetchCalls.includes('https://www.facebook.com/brokenbase/events'));
+    assert.ok(fetchCalls.includes('https://www.facebook.com/brokenbase'));
+    assert.equal(
+      warningsRun3.filter(w => w.includes('Events tab returned Comet error/home route')).length,
+      3
+    );
+    assert.equal(run3.eventsTabFallbacks, 3);
+    assert.equal(run3.valid, 2);
+    const brokenCheckpointDay7 = cacheMap.get('drip_checkpoint|https://www.facebook.com/brokenbase');
+    assert.equal(brokenCheckpointDay7?.consecutiveErrors, 2);
+  });
 });

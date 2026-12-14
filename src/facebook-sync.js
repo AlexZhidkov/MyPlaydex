@@ -52,6 +52,14 @@ function isNegativeCachedEntry(cached) {
   return Boolean(cached && (cached.notFound === true || NEGATIVE_HTTP_STATUSES.has(cached.httpStatus)));
 }
 
+function isCometNonEntityCachedEntry(cached) {
+  return Boolean(
+    cached &&
+    (cached.nonEntity === true ||
+      (typeof cached.body === 'string' && !isFacebookRateLimited(cached.body) && isCometNonEntityRoute(cached.body)))
+  );
+}
+
 /**
  * Checks whether a Facebook URL is recorded in the local Facebook sync cache
  * as a Comet error/home non-entity route or a negative-cached HTTP 404/410 response.
@@ -68,11 +76,7 @@ export async function isCachedFacebookNonEntity(rawUrl, cacheStore) {
   const keys = Array.from(new Set([canonicalUrl, rawUrl.trim()].filter(Boolean)));
   for (const key of keys) {
     const cached = await cacheStore.read(key);
-    if (
-      cached &&
-      (isNegativeCachedEntry(cached) ||
-        (typeof cached.body === 'string' && !isFacebookRateLimited(cached.body) && isCometNonEntityRoute(cached.body)))
-    ) {
+    if (cached && (isNegativeCachedEntry(cached) || isCometNonEntityCachedEntry(cached))) {
       return true;
     }
   }
@@ -301,7 +305,7 @@ async function recordTargetDripOutcome({
 }
 
 function resolveFacebookCacheTtlMs(canonicalUrl, cached) {
-  if (isNegativeCachedEntry(cached) || (typeof cached?.body === 'string' && isCometNonEntityRoute(cached.body))) {
+  if (isNegativeCachedEntry(cached) || isCometNonEntityCachedEntry(cached)) {
     return NON_ENTITY_CACHE_TTL_MS;
   }
   if (extractFacebookEventIdFromUrl(canonicalUrl)) {
@@ -367,6 +371,15 @@ async function fetchTargetPayload({ url, fetchFn, cacheStore, refresh, facebookC
           sourceUrl: canonicalUrl,
           notFound: true,
           httpStatus: cached.httpStatus
+        };
+      }
+      if (isCometNonEntityCachedEntry(cached)) {
+        if (runState) runState.cacheHits += 1;
+        return {
+          body: '',
+          fromCache: true,
+          sourceUrl: canonicalUrl,
+          nonEntity: true
         };
       }
       if (cached.body && !isFacebookRateLimited(cached.body)) {
@@ -451,19 +464,29 @@ async function fetchTargetPayload({ url, fetchFn, cacheStore, refresh, facebookC
     throw err;
   }
 
+  const nonEntity = isCometNonEntityRoute(body);
   if (cacheStore) {
     try {
-      await cacheStore.write(canonicalUrl, {
-        url: canonicalUrl,
-        fetchedAt: runNow.toISOString(),
-        body
-      });
+      await cacheStore.write(
+        canonicalUrl,
+        nonEntity
+          ? {
+              url: canonicalUrl,
+              fetchedAt: runNow.toISOString(),
+              nonEntity: true
+            }
+          : {
+              url: canonicalUrl,
+              fetchedAt: runNow.toISOString(),
+              body
+            }
+      );
     } catch (err) {
       logger?.warn?.(`[Facebook Sync] Cache write failed for ${canonicalUrl}: ${err.message}`);
     }
   }
 
-  return { body, fromCache: false, sourceUrl: canonicalUrl };
+  return { body: nonEntity ? '' : body, fromCache: false, sourceUrl: canonicalUrl, nonEntity };
 }
 
 async function fetchTargetWithEventsTabFallback({ url, ...transport }) {
@@ -475,9 +498,9 @@ async function fetchTargetWithEventsTabFallback({ url, ...transport }) {
       const tabResult = await fetchTargetPayload({ url: eventsTabUrl, ...transport });
       if (tabResult.notFound) {
         // Negative-cached 404/410 on /events tab: fall back silently to baseUrl
-      } else if (!isCometNonEntityRoute(tabResult.body)) {
+      } else if (!tabResult.nonEntity) {
         return tabResult;
-      } else {
+      } else if (!tabResult.fromCache) {
         transport.logger?.warn?.(`[Facebook Sync] Events tab returned Comet error/home route for ${eventsTabUrl}; falling back to ${baseUrl}`);
       }
     } catch (err) {
@@ -486,6 +509,7 @@ async function fetchTargetWithEventsTabFallback({ url, ...transport }) {
       }
       transport.logger?.warn?.(`[Facebook Sync] Events tab fetch failed for ${eventsTabUrl} (${err.message}); falling back to ${baseUrl}`);
     }
+    if (transport.runState) transport.runState.eventsTabFallbacks += 1;
   }
 
   return fetchTargetPayload({ url: baseUrl, ...transport });
@@ -801,6 +825,7 @@ export async function runFacebookSync({
   const runState = {
     liveFetches: 0,
     cacheHits: 0,
+    eventsTabFallbacks: 0,
     rateLimitedResponses: 0,
     consecutiveRateLimits: 0,
     circuitBreakerTripped: false,
@@ -934,7 +959,13 @@ export async function runFacebookSync({
             failedFetchesByUrl,
             runState
           });
-          target = { body: fetched.body, sourceUrl: fetched.sourceUrl, organizer: spec.organizer, notFound: fetched.notFound };
+          target = {
+            body: fetched.body,
+            sourceUrl: fetched.sourceUrl,
+            organizer: spec.organizer,
+            notFound: fetched.notFound,
+            nonEntity: Boolean(fetched.nonEntity)
+          };
         } catch (err) {
           if (err instanceof FetchBudgetExhaustedError || err instanceof CircuitBreakerTrippedError) {
             break;
@@ -1026,7 +1057,7 @@ export async function runFacebookSync({
       if (spec.isDripSeed && runState.liveFetches > liveFetchesBeforeTarget) {
         const dripOutcome = targetValidCount > 0
           ? 'healthy'
-          : (isCometNonEntityRoute(target.body) ? 'error' : 'zero_valid');
+          : ((target.nonEntity || isCometNonEntityRoute(target.body)) ? 'error' : 'zero_valid');
         await recordTargetDripOutcome({
           cacheStore,
           canonicalUrl: spec.url,
@@ -1099,7 +1130,7 @@ export async function runFacebookSync({
     await flushUpsertBatch();
   }
 
-  logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, cooldownSkipped=${cooldownSkipped}, clearedTargets=${clearedTargets}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
+  logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, eventsTabFallbacks=${runState.eventsTabFallbacks}, cooldownSkipped=${cooldownSkipped}, clearedTargets=${clearedTargets}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
 
   return {
     targets: targetsCount,
@@ -1115,6 +1146,7 @@ export async function runFacebookSync({
     clearedTargets,
     liveFetches: runState.liveFetches,
     cacheHits: runState.cacheHits,
+    eventsTabFallbacks: runState.eventsTabFallbacks,
     rateLimitedResponses: runState.rateLimitedResponses,
     circuitBreakerTripped: runState.circuitBreakerTripped,
     stoppedReason: runState.stoppedReason,
