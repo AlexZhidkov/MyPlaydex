@@ -20,6 +20,7 @@ import { runDripSyncPersistence } from './crawler-runner.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { loadDotEnv } from './places-sync.js';
 
 export const DEFAULT_EVENTBRITE_CACHE_PATH = path.resolve(process.cwd(), '.scratch/eventbrite-sync-cache.json');
@@ -308,7 +309,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_EVENTBRITE_CACHE_PATH, { flushEvery: 10 });
   const geminiClient = options.geminiClient !== undefined
     ? options.geminiClient
-    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { fetchFn: options.fetchFn, logger }));
+    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(argv), fetchFn: options.fetchFn, logger }));
 
   try {
     return await runEventbriteSync({

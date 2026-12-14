@@ -39,6 +39,7 @@ import {
 import { deduplicateActivities } from './activity-deduplicator.js';
 import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { parseGeminiCliArgs } from './gemini-cli-options.js';
 
 export { extractFacebookEvents };
 
@@ -1156,7 +1157,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH, { flushEvery: 25 });
   const geminiClient = options.geminiClient !== undefined
     ? options.geminiClient
-    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { fetchFn: options.fetchFn, logger }));
+    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(argv), fetchFn: options.fetchFn, logger }));
 
   try {
     return await runFacebookSync({

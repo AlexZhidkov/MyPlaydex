@@ -3,10 +3,13 @@ import { describe, it } from 'node:test';
 import {
   ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
   DEFAULT_GEMINI_FLASH_MODEL,
+  DEFAULT_GEMINI_FLEX_TIMEOUT_MS,
+  DEFAULT_GEMINI_TIMEOUT_MS,
   classifyGeminiError,
   createGeminiFlashClient,
   createGeminiFlashClientFromEnv
 } from '../src/gemini-flash-client.js';
+import { parseGeminiCliArgs } from '../src/gemini-cli-options.js';
 
 describe('Gemini Flash Client (Issue #54)', () => {
   it('Seam 1: returns null when GEMINI_API_KEY is unset and calls generateContent with strict JSON schema via injectable fetchFn', async () => {
@@ -439,5 +442,252 @@ describe('Gemini Flash Client (Issue #54)', () => {
       pairs: [{ pairId: 'a::b', activity: { id: 'a', title: 'A' }, candidate: { id: 'b', title: 'B' } }]
     });
     assert.deepEqual(malformed, { verdicts: [] });
+  });
+
+  it('Seam 6 (Issue #125): defaults to flex serviceTier in generateContent payload and supports explicit standard override via options and env', async () => {
+    const requests = [];
+    const mockFetch = async (url, init) => {
+      requests.push({ url, init, body: JSON.parse(init.body) });
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({ activities: [] })
+                }]
+              }
+            }]
+          };
+        }
+      };
+    };
+
+    // 1. Default from createGeminiFlashClientFromEnv uses flex
+    const defaultClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key' },
+      { fetchFn: mockFetch, logger: { warn() {}, error() {} } }
+    );
+    assert.equal(defaultClient.serviceTier, 'flex');
+    await defaultClient.extractActivitiesFromMarkdown({
+      markdown: '# Yoga',
+      sourceUrl: 'https://club.org.au/yoga',
+      todayAwst: '2026-12-14'
+    });
+    assert.equal(requests[0].body.serviceTier, 'flex');
+
+    // Also verify duplicate Activity review succeeds on flex tier by default
+    const flexReviewRequests = [];
+    const flexReviewClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key' },
+      {
+        logger: { warn() {}, error() {} },
+        fetchFn: async (_url, init) => {
+          flexReviewRequests.push(JSON.parse(init.body));
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        verdicts: [{
+                          pair_id: 'a::b',
+                          verdict: 'duplicate',
+                          confidence: 'high',
+                          reason: 'Same weekly session.'
+                        }]
+                      })
+                    }]
+                  }
+                }]
+              };
+            }
+          };
+        }
+      }
+    );
+    const flexVerdicts = await flexReviewClient.reviewDuplicateActivityPairs({
+      pairs: [{ pairId: 'a::b', activity: { id: 'a', title: 'A' }, candidate: { id: 'b', title: 'B' } }]
+    });
+    assert.equal(flexReviewRequests[0].serviceTier, 'flex');
+    assert.equal(flexVerdicts.verdicts.length, 1);
+    assert.equal(flexVerdicts.verdicts[0].verdict, 'duplicate');
+
+    // 2. GEMINI_SERVICE_TIER=standard overrides default
+    const envStandardClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key', GEMINI_SERVICE_TIER: 'standard' },
+      { fetchFn: mockFetch, logger: { warn() {}, error() {} } }
+    );
+    assert.equal(envStandardClient.serviceTier, 'standard');
+    await envStandardClient.extractActivitiesFromMarkdown({
+      markdown: '# Yoga',
+      sourceUrl: 'https://club.org.au/yoga',
+      todayAwst: '2026-12-14'
+    });
+    assert.equal(requests[1].body.serviceTier, 'standard');
+
+    // 3. Explicit client option serviceTier overrides env
+    const optionStandardClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key', GEMINI_SERVICE_TIER: 'flex' },
+      { serviceTier: 'standard', fetchFn: mockFetch, logger: { warn() {}, error() {} } }
+    );
+    assert.equal(optionStandardClient.serviceTier, 'standard');
+    await optionStandardClient.reviewDuplicateActivityPairs({
+      pairs: [{ pairId: 'a::b', activity: { id: 'a', title: 'A' }, candidate: { id: 'b', title: 'B' } }]
+    });
+    assert.equal(requests[2].body.serviceTier, 'standard');
+  });
+
+  it('Seam 7 (Issue #125): extends default timeout for flex tier and honors GEMINI_TIMEOUT_MS and explicit timeoutMs overrides', async () => {
+    const flexClient = createGeminiFlashClientFromEnv({ GEMINI_API_KEY: 'test-key' });
+    assert.equal(flexClient.serviceTier, 'flex');
+    assert.equal(flexClient.timeoutMs, DEFAULT_GEMINI_FLEX_TIMEOUT_MS);
+    assert.ok(flexClient.timeoutMs >= 600000);
+
+    const standardClient = createGeminiFlashClientFromEnv({
+      GEMINI_API_KEY: 'test-key',
+      GEMINI_SERVICE_TIER: 'standard'
+    });
+    assert.equal(standardClient.timeoutMs, DEFAULT_GEMINI_TIMEOUT_MS);
+
+    const envOverrideClient = createGeminiFlashClientFromEnv({
+      GEMINI_API_KEY: 'test-key',
+      GEMINI_TIMEOUT_MS: '120000'
+    });
+    assert.equal(envOverrideClient.timeoutMs, 120000);
+
+    const explicitClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key', GEMINI_TIMEOUT_MS: '120000' },
+      {
+        timeoutMs: 15,
+        fetchFn: (_url, init) => new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => {
+            reject(init.signal.reason || new Error('aborted'));
+          });
+        })
+      }
+    );
+    assert.equal(explicitClient.timeoutMs, 15);
+    await assert.rejects(
+      () => explicitClient.extractActivitiesFromMarkdown({
+        markdown: '# Slow Flex Queue',
+        sourceUrl: 'https://club.org.au/slow',
+        todayAwst: '2026-12-14'
+      }),
+      /timed out after 15ms/i
+    );
+  });
+
+  it('Seam 8 (Issue #125): retries 503 on flex with backoff before optional fallback to standard, and does not fallback on 429', async () => {
+    // 1. Flex 503 x3 -> fallback to standard -> 200 succeeds
+    const requests = [];
+    const sleeps = [];
+    const warnings = [];
+    const client = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key', GEMINI_FLEX_FALLBACK_TO_STANDARD: 'true' },
+      {
+        sleepFn: async (ms) => sleeps.push(ms),
+        logger: { warn: (msg) => warnings.push(msg), error() {} },
+        fetchFn: async (_url, init) => {
+          const body = JSON.parse(init.body);
+          requests.push(body.serviceTier);
+          if (body.serviceTier === 'flex') {
+            return { ok: false, status: 503, async text() { return 'Flex capacity shed'; } };
+          }
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                candidates: [{
+                  content: {
+                    parts: [{
+                      text: JSON.stringify({
+                        activities: [{
+                          title: 'Fallback Yoga',
+                          category: 'fitness',
+                          weekday: 'Wednesday',
+                          is_noise: false,
+                          confidence: 'high'
+                        }]
+                      })
+                    }]
+                  }
+                }]
+              };
+            }
+          };
+        }
+      }
+    );
+
+    assert.equal(client.fallbackToStandard, true);
+    const result = await client.extractActivitiesFromMarkdown({
+      markdown: '# Fallback Yoga\nEvery Wednesday',
+      sourceUrl: 'https://club.org.au/yoga',
+      todayAwst: '2026-12-14'
+    });
+    assert.deepEqual(requests, ['flex', 'flex', 'flex', 'standard']);
+    assert.deepEqual(sleeps, [500, 1000]);
+    assert.ok(warnings.some(w => /falling back to standard/i.test(w)));
+    assert.equal(result.activities.length, 1);
+    assert.equal(result.activities[0].title, 'Fallback Yoga');
+
+    // 2. 429 quota error does NOT fallback to standard even when fallbackToStandard is true
+    const quotaRequests = [];
+    const quotaClient = createGeminiFlashClient({
+      apiKey: 'test-key',
+      fallbackToStandard: true,
+      sleepFn: async () => {},
+      logger: { warn() {}, error() {} },
+      fetchFn: async (_url, init) => {
+        quotaRequests.push(JSON.parse(init.body).serviceTier);
+        return { ok: false, status: 429, async text() { return 'Quota exceeded'; } };
+      }
+    });
+
+    await assert.rejects(
+      () => quotaClient.reviewDuplicateActivityPairs({
+        pairs: [{ pairId: 'a::b', activity: { id: 'a', title: 'A' }, candidate: { id: 'b', title: 'B' } }]
+      }),
+      (err) => err?.status === 429
+    );
+    assert.deepEqual(quotaRequests, ['flex', 'flex', 'flex']);
+
+    // 3. Default fallbackToStandard is false
+    const defaultClient = createGeminiFlashClientFromEnv({ GEMINI_API_KEY: 'test-key' });
+    assert.equal(defaultClient.fallbackToStandard, false);
+  });
+
+  it('Seam 9 (Issue #125): parseGeminiCliArgs parses --gemini-tier, --gemini-fallback-standard, and --gemini-timeout-ms without overriding unset env defaults', () => {
+    assert.deepEqual(parseGeminiCliArgs([]), {});
+
+    const parsed = parseGeminiCliArgs([
+      '--apply',
+      '--gemini-tier=standard',
+      '--gemini-fallback-standard',
+      '--gemini-timeout-ms=45000'
+    ]);
+    assert.deepEqual(parsed, {
+      serviceTier: 'standard',
+      fallbackToStandard: true,
+      timeoutMs: 45000
+    });
+
+    const client = createGeminiFlashClientFromEnv(
+      {
+        GEMINI_API_KEY: 'test-key',
+        GEMINI_SERVICE_TIER: 'flex',
+        GEMINI_FLEX_FALLBACK_TO_STANDARD: 'true'
+      },
+      parseGeminiCliArgs(['--gemini-tier', 'standard', '--no-gemini-fallback-standard'])
+    );
+    assert.equal(client.serviceTier, 'standard');
+    assert.equal(client.fallbackToStandard, false);
   });
 });

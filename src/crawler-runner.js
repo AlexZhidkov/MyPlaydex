@@ -12,6 +12,7 @@ import { applyVenueResolution, resolveActivityVenueAndCoordinates } from './venu
 import { deduplicateActivities } from './activity-deduplicator.js';
 import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { createUrlVerifier } from './url-verifier.js';
 import { createStirlingCrawler } from './crawlers/stirling-crawler.js';
@@ -665,7 +666,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 
   const geminiClient = options.geminiClient !== undefined
     ? options.geminiClient
-    : (noLlm ? null : createGeminiFlashClientFromEnv(env, { logger }));
+    : (noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(args), logger }));
 
   const summary = await runCrawlerHarness({
     crawlers,

@@ -48,6 +48,7 @@ import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { classifyGeminiError, createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
@@ -1841,6 +1842,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const geminiClient = options.geminiClient !== undefined
     ? options.geminiClient
     : createGeminiFlashClientFromEnv(env, {
+        ...parseGeminiCliArgs(argv),
         fetchFn: options.fetchFn,
         ...(options.sleepFn !== undefined ? { sleepFn: options.sleepFn } : {}),
         logger

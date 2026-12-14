@@ -11,6 +11,7 @@ import { resolveCliLogger } from './crawler-reporter.js';
 import { reviewBorderlineDuplicatePairs } from './duplicate-activity-reviewer.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { createGeminiFlashClientFromEnv, DEFAULT_GEMINI_FLASH_MODEL } from './gemini-flash-client.js';
+import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { loadDotEnv } from './places-sync.js';
 
 /**
@@ -239,7 +240,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
 
   const geminiClient = options.geminiClient !== undefined
     ? options.geminiClient
-    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { model: parsedArgs.model, logger }));
+    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(argv), model: parsedArgs.model, logger }));
 
   if (!parsedArgs.noLlm && !geminiClient) {
     logger.log?.('[Dedupe CLI] GEMINI_API_KEY is unset; skipping LLM duplicate review pass.');

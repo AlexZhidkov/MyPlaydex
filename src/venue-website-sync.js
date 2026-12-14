@@ -22,6 +22,7 @@ import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { encodeGeohash } from './geohash.js';
 import { MAJOR_VENUE_SEEDS, findMajorVenueSeed } from './major-venue-seeds.js';
 import {
@@ -842,6 +843,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
   const geminiClient = options.geminiClient !== undefined
     ? options.geminiClient
     : createGeminiFlashClientFromEnv(env, {
+        ...parseGeminiCliArgs(argv),
         fetchFn: options.fetchFn,
         logger
       });

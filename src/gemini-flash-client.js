@@ -8,7 +8,12 @@ import { CANONICAL_CATEGORIES } from './sanitizer.js';
 
 export const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+export const GEMINI_SERVICE_TIER_FLEX = 'flex';
+export const GEMINI_SERVICE_TIER_STANDARD = 'standard';
+export const DEFAULT_GEMINI_SERVICE_TIER = GEMINI_SERVICE_TIER_FLEX;
+export const GEMINI_SERVICE_TIERS = new Set([GEMINI_SERVICE_TIER_FLEX, GEMINI_SERVICE_TIER_STANDARD]);
 export const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
+export const DEFAULT_GEMINI_FLEX_TIMEOUT_MS = 600000;
 export const DEFAULT_MAX_MARKDOWN_CHARS = 30000;
 export const DEFAULT_GEMINI_MAX_RETRIES = 2;
 export const DEFAULT_GEMINI_RETRY_BASE_DELAY_MS = 500;
@@ -216,6 +221,12 @@ function buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, 
   ].filter(line => line !== null).join('\n');
 }
 
+function normalizeServiceTier(value, fallback = DEFAULT_GEMINI_SERVICE_TIER) {
+  if (typeof value !== 'string') return fallback;
+  const normalized = value.trim().toLowerCase();
+  return GEMINI_SERVICE_TIERS.has(normalized) ? normalized : fallback;
+}
+
 /**
  * Creates a zero-dependency Gemini Flash structured-JSON client.
  * Returns `null` if `apiKey` is missing or blank so callers skip cleanly.
@@ -227,8 +238,10 @@ export function createGeminiFlashClient({
   apiKey,
   model = DEFAULT_GEMINI_FLASH_MODEL,
   baseUrl = DEFAULT_GEMINI_API_BASE_URL,
+  serviceTier = DEFAULT_GEMINI_SERVICE_TIER,
+  fallbackToStandard = false,
   fetchFn = globalThis.fetch,
-  timeoutMs = DEFAULT_GEMINI_TIMEOUT_MS,
+  timeoutMs,
   maxRetries = DEFAULT_GEMINI_MAX_RETRIES,
   retryBaseDelayMs = DEFAULT_GEMINI_RETRY_BASE_DELAY_MS,
   sleepFn = defaultSleep,
@@ -241,6 +254,13 @@ export function createGeminiFlashClient({
 
   const normalizedBaseUrl = String(baseUrl || DEFAULT_GEMINI_API_BASE_URL).replace(/\/+$/, '');
   const cleanModel = String(model || DEFAULT_GEMINI_FLASH_MODEL).trim();
+  const effectiveServiceTier = normalizeServiceTier(serviceTier, DEFAULT_GEMINI_SERVICE_TIER);
+  const effectiveFallbackToStandard = Boolean(fallbackToStandard);
+  const explicitTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : undefined;
+  const defaultTimeoutForTier = effectiveServiceTier === GEMINI_SERVICE_TIER_FLEX
+    ? DEFAULT_GEMINI_FLEX_TIMEOUT_MS
+    : DEFAULT_GEMINI_TIMEOUT_MS;
+  const effectiveTimeoutMs = explicitTimeoutMs ?? defaultTimeoutForTier;
   const effectiveMaxRetries = Number.isFinite(maxRetries) && maxRetries >= 0
     ? Math.floor(maxRetries)
     : DEFAULT_GEMINI_MAX_RETRIES;
@@ -249,7 +269,7 @@ export function createGeminiFlashClient({
     : DEFAULT_GEMINI_RETRY_BASE_DELAY_MS;
   const effectiveSleep = typeof sleepFn === 'function' ? sleepFn : defaultSleep;
 
-  async function generateStructuredJson({ prompt, responseSchema, contextLabel = 'unknown' }) {
+  async function sendGenerateContent({ prompt, responseSchema, contextLabel, tier, requestTimeoutMs, maxRetryAttempts }) {
     const endpoint = `${normalizedBaseUrl}/models/${encodeURIComponent(cleanModel)}:generateContent`;
     const requestBody = JSON.stringify({
       contents: [
@@ -258,6 +278,7 @@ export function createGeminiFlashClient({
           parts: [{ text: prompt }]
         }
       ],
+      serviceTier: tier,
       generationConfig: {
         responseMimeType: 'application/json',
         responseSchema,
@@ -266,10 +287,10 @@ export function createGeminiFlashClient({
     });
 
     let response;
-    for (let attempt = 0; attempt <= effectiveMaxRetries; attempt++) {
+    for (let attempt = 0; attempt <= maxRetryAttempts; attempt++) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = controller && timeoutMs > 0
-        ? setTimeout(() => controller.abort(new Error(`Gemini Flash request timed out after ${timeoutMs}ms`)), timeoutMs)
+      const timer = controller && requestTimeoutMs > 0
+        ? setTimeout(() => controller.abort(new Error(`Gemini Flash request timed out after ${requestTimeoutMs}ms`)), requestTimeoutMs)
         : null;
 
       try {
@@ -295,10 +316,10 @@ export function createGeminiFlashClient({
       err.status = response.status;
       err.retryable = RETRYABLE_GEMINI_HTTP_STATUSES.has(response.status);
 
-      if (err.retryable && attempt < effectiveMaxRetries) {
+      if (err.retryable && attempt < maxRetryAttempts) {
         const delayMs = effectiveRetryBaseDelayMs * (2 ** attempt);
         logger?.warn?.(
-          `[Gemini Flash] Transient HTTP ${response.status} for ${contextLabel}; retrying in ${delayMs}ms (attempt ${attempt + 1}/${effectiveMaxRetries})`
+          `[Gemini Flash] Transient HTTP ${response.status} for ${contextLabel}; retrying in ${delayMs}ms (attempt ${attempt + 1}/${maxRetryAttempts})`
         );
         await effectiveSleep(delayMs);
         continue;
@@ -322,6 +343,34 @@ export function createGeminiFlashClient({
     } catch (err) {
       logger?.warn?.(`[Gemini Flash] Failed to parse structured JSON response for ${contextLabel}: ${err.message}`);
       return null;
+    }
+  }
+
+  async function generateStructuredJson({ prompt, responseSchema, contextLabel = 'unknown' }) {
+    try {
+      return await sendGenerateContent({
+        prompt,
+        responseSchema,
+        contextLabel,
+        tier: effectiveServiceTier,
+        requestTimeoutMs: effectiveTimeoutMs,
+        maxRetryAttempts: effectiveMaxRetries
+      });
+    } catch (err) {
+      if (err?.status === 503 && effectiveServiceTier === GEMINI_SERVICE_TIER_FLEX && effectiveFallbackToStandard) {
+        logger?.warn?.(
+          `[Gemini Flash] Flex tier exhausted retries on HTTP 503 for ${contextLabel}; falling back to standard tier`
+        );
+        return sendGenerateContent({
+          prompt,
+          responseSchema,
+          contextLabel,
+          tier: GEMINI_SERVICE_TIER_STANDARD,
+          requestTimeoutMs: explicitTimeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS,
+          maxRetryAttempts: 0
+        });
+      }
+      throw err;
     }
   }
 
@@ -361,9 +410,27 @@ export function createGeminiFlashClient({
 
   return {
     model: cleanModel,
+    serviceTier: effectiveServiceTier,
+    timeoutMs: effectiveTimeoutMs,
+    fallbackToStandard: effectiveFallbackToStandard,
     extractActivitiesFromMarkdown,
     reviewDuplicateActivityPairs
   };
+}
+
+function parseOptionalNonNegativeNumber(value) {
+  if (value === undefined || value === null || value === '') return undefined;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseOptionalBoolean(value) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') return true;
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') return false;
+  return undefined;
 }
 
 /**
@@ -375,9 +442,14 @@ export function createGeminiFlashClient({
  * @returns {object|null}
  */
 export function createGeminiFlashClientFromEnv(env = process.env, overrides = {}) {
+  const envTimeoutMs = parseOptionalNonNegativeNumber(env?.GEMINI_TIMEOUT_MS);
+  const envFallback = parseOptionalBoolean(env?.GEMINI_FLEX_FALLBACK_TO_STANDARD);
   return createGeminiFlashClient({
     apiKey: env?.GEMINI_API_KEY,
     model: env?.GEMINI_FLASH_MODEL || DEFAULT_GEMINI_FLASH_MODEL,
+    serviceTier: env?.GEMINI_SERVICE_TIER || DEFAULT_GEMINI_SERVICE_TIER,
+    ...(envFallback !== undefined ? { fallbackToStandard: envFallback } : {}),
+    ...(envTimeoutMs !== undefined ? { timeoutMs: envTimeoutMs } : {}),
     ...overrides
   });
 }
