@@ -186,8 +186,9 @@ describe('Gemini Flash Client (Issue #54)', () => {
     assert.equal(withVenue.activities[0].ticket_url, 'https://premier.ticketek.com.au/shows/show.aspx?sh=SWANLAKE');
 
     const promptWithVenue = requests[0].contents[0].parts[0].text;
+    const systemWithVenue = requests[0].systemInstruction?.parts?.[0]?.text || '';
     assert.ok(promptWithVenue.includes('Venue: His Majesty\'s Theatre'));
-    assert.ok(promptWithVenue.includes('ticket_url'));
+    assert.ok(systemWithVenue.includes('ticket_url'));
 
     await client.extractActivitiesFromMarkdown({
       markdown: '# Community Yoga',
@@ -405,14 +406,15 @@ describe('Gemini Flash Client (Issue #54)', () => {
     assert.equal(requests.length, 1);
     const body = requests[0].body;
     const promptText = body.contents[0].parts[0].text;
+    const systemText = body.systemInstruction?.parts?.[0]?.text || '';
     assert.match(promptText, /Tuesday Social Badminton/);
     assert.match(promptText, /Social Badminton - Tue Night/);
-    assert.match(promptText, /cross-source/i);
-    assert.match(promptText, /skill level/i);
-    assert.match(promptText, /age group/i);
-    assert.match(promptText, /gender/i);
-    assert.match(promptText, /concurrent/i);
-    assert.match(promptText, /low/i);
+    assert.match(systemText, /cross-source/i);
+    assert.match(systemText, /skill level/i);
+    assert.match(systemText, /age group/i);
+    assert.match(systemText, /gender/i);
+    assert.match(systemText, /concurrent/i);
+    assert.match(systemText, /low/i);
 
     const schema = body.generationConfig.responseSchema;
     assert.equal(body.generationConfig.responseMimeType, 'application/json');
@@ -803,7 +805,7 @@ describe('Gemini Flash Client (Issue #54)', () => {
     });
 
     assert.equal(prompts.length, 1);
-    const jsonSection = prompts[0].split('\nPairs JSON:\n')[1];
+    const jsonSection = prompts[0].split('Pairs JSON:\n')[1];
     assert.equal(jsonSection.includes('\n'), false, 'Pairs JSON must be compact single-line JSON without pretty-print indentation');
 
     const parsedPairs = JSON.parse(jsonSection);
@@ -830,5 +832,123 @@ describe('Gemini Flash Client (Issue #54)', () => {
     assert.equal('organizer' in pair.activity_b, false);
     assert.equal('cost' in pair.activity_b, false);
     assert.equal('demographics' in pair.activity_b, false);
+  });
+
+  it('Seam 12 (Issue #128): extractActivitiesFromMarkdown sends static rules in systemInstruction and only page metadata + markdown in user contents', async () => {
+    const requests = [];
+    const client = createGeminiFlashClient({
+      apiKey: 'test-key',
+      fetchFn: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ activities: [] }) }] } }]
+            };
+          }
+        };
+      }
+    });
+
+    await client.extractActivitiesFromMarkdown({
+      markdown: '# Tuesday Social Badminton\nEvery Tuesday 7pm at Loftus.',
+      sourceUrl: 'https://club-a.org.au/timetable',
+      organizerName: 'Perth Badminton Club',
+      venueName: 'Loftus Recreation Centre',
+      todayAwst: '2026-12-14'
+    });
+
+    await client.extractActivitiesFromMarkdown({
+      markdown: '# Friday Yoga\nEvery Friday 9am at Beatty Park.',
+      sourceUrl: 'https://club-b.org.au/yoga',
+      todayAwst: '2026-12-15'
+    });
+
+    assert.equal(requests.length, 2);
+    const sys0 = requests[0].systemInstruction?.parts?.[0]?.text;
+    const sys1 = requests[1].systemInstruction?.parts?.[0]?.text;
+    assert.equal(typeof sys0, 'string');
+    assert.equal(sys0, sys1, 'systemInstruction must be identical across extraction calls for context caching');
+    assert.match(sys0, /Extract scheduled, in-person Activities/);
+    assert.match(sys0, /Rules:/);
+    assert.match(sys0, /ticket_url/);
+
+    const user0 = requests[0].contents[0].parts[0].text;
+    assert.ok(user0.includes('Today (AWST): 2026-12-14'));
+    assert.ok(user0.includes('Source URL: https://club-a.org.au/timetable'));
+    assert.ok(user0.includes('Organizer: Perth Badminton Club'));
+    assert.ok(user0.includes('Venue: Loftus Recreation Centre'));
+    assert.ok(user0.includes('Tuesday Social Badminton'));
+    assert.equal(user0.includes('Rules:'), false, 'static rules must not be duplicated in user contents');
+    assert.equal(user0.includes('Extract scheduled, in-person Activities'), false);
+
+    const user1 = requests[1].contents[0].parts[0].text;
+    assert.ok(user1.includes('Today (AWST): 2026-12-15'));
+    assert.ok(user1.includes('Source URL: https://club-b.org.au/yoga'));
+    assert.equal(user1.includes('Organizer:'), false);
+    assert.equal(user1.includes('Venue:'), false);
+    assert.equal(user1.includes('Rules:'), false);
+  });
+
+  it('Seam 13 (Issue #128): reviewDuplicateActivityPairs sends static rubric in systemInstruction and only serialized pairs in user contents', async () => {
+    const requests = [];
+    const client = createGeminiFlashClient({
+      apiKey: 'test-key',
+      fetchFn: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ verdicts: [] }) }] } }]
+            };
+          }
+        };
+      }
+    });
+
+    await client.reviewDuplicateActivityPairs({
+      pairs: [
+        {
+          pairId: 'a1::b1',
+          activity: { id: 'a1', title: 'Badminton A', category: 'sports' },
+          candidate: { id: 'b1', title: 'Badminton B', category: 'sports' }
+        }
+      ]
+    });
+
+    await client.reviewDuplicateActivityPairs({
+      pairs: [
+        {
+          pairId: 'a2::b2',
+          activity: { id: 'a2', title: 'Yoga C', category: 'fitness' },
+          candidate: { id: 'b2', title: 'Yoga D', category: 'fitness' }
+        }
+      ]
+    });
+
+    assert.equal(requests.length, 2);
+    const sys0 = requests[0].systemInstruction?.parts?.[0]?.text;
+    const sys1 = requests[1].systemInstruction?.parts?.[0]?.text;
+    assert.equal(typeof sys0, 'string');
+    assert.equal(sys0, sys1, 'systemInstruction must be identical across duplicate-review calls for context caching');
+    assert.match(sys0, /You are reviewing borderline duplicate Activity pairs/);
+    assert.match(sys0, /Rubric:/);
+
+    const user0 = requests[0].contents[0].parts[0].text;
+    assert.ok(user0.startsWith('Pairs JSON:\n'));
+    assert.ok(user0.includes('Badminton A'));
+    assert.equal(user0.includes('Rubric:'), false, 'static rubric must not be duplicated in user contents');
+    assert.equal(user0.includes('You are reviewing borderline duplicate Activity pairs'), false);
+    const parsed0 = JSON.parse(user0.slice('Pairs JSON:\n'.length));
+    assert.equal(parsed0[0].pair_id, 'a1::b1');
+
+    const user1 = requests[1].contents[0].parts[0].text;
+    assert.ok(user1.startsWith('Pairs JSON:\n'));
+    assert.ok(user1.includes('Yoga C'));
+    assert.equal(user1.includes('Rubric:'), false);
   });
 });

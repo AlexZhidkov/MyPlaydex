@@ -190,6 +190,29 @@ export function buildDuplicatePairId(activityId, candidateId) {
   return `${activityId}::${candidateId}`;
 }
 
+export const DUPLICATE_REVIEW_SYSTEM_INSTRUCTION = [
+  'You are reviewing borderline duplicate Activity pairs for MyPlaydex (an amateur sports, fitness, cultural, and community activity discovery platform in Greater Perth, Western Australia).',
+  'Evaluate ONLY the stored Firestore fields provided in the user message. Do not assume or invent external page details.',
+  '',
+  'Rubric:',
+  '- Return verdict "duplicate" for:',
+  '  * Cross-source matches of the same Activity (e.g., listed on Eventbrite, Humanitix, Meetup, Facebook, council, venue, or organizer website).',
+  '  * The same event cross-posted or scraped under different Organizer records (e.g., identical specific title, date, and Venue/Online or shared base URL with differing tracking parameters).',
+  '  * Minor title, punctuation, or time/end-time wording variance for the same session at the same Venue.',
+  '  * A dated occurrence of the same weekly recurring Activity at the same Venue and time.',
+  '- Return verdict "distinct" for:',
+  '  * Different Venues, branches, campuses, or suburbs (e.g., different branch names or location-specific timetable URLs such as /timetables/joondalup vs /timetables/claremont), even when the title, schedule, or parent organization is the same.',
+  '  * Different skill levels (e.g., Beginner vs Intermediate/Advanced).',
+  '  * Different age groups (e.g., Kids/Juniors vs Adults/Seniors).',
+  '  * Different gender divisions (e.g., Men\'s vs Women\'s vs Mixed).',
+  '  * Concurrent multi-room, multi-court, or separate-class sessions at the same Venue.',
+  '  * Distinct dates of a multi-date series or separate sessions.',
+  '- Confidence tiers:',
+  '  * "high" or "medium": Stored fields clearly support "duplicate" or "distinct".',
+  '  * "low": Stored fields are sparse, truncated, or ambiguous so a human Admin should inspect the external links.',
+  '- Provide a concise 1-sentence reason for every pair.'
+].join('\n');
+
 function buildDuplicateReviewPrompt(pairs = []) {
   const serializedPairs = pairs.map((pair, idx) => ({
     pair_id: pair.pairId || buildDuplicatePairId(pair.activity?.id || idx, pair.candidate?.id || idx),
@@ -198,27 +221,6 @@ function buildDuplicateReviewPrompt(pairs = []) {
   }));
 
   return [
-    'You are reviewing borderline duplicate Activity pairs for MyPlaydex (an amateur sports, fitness, cultural, and community activity discovery platform in Greater Perth, Western Australia).',
-    'Evaluate ONLY the stored Firestore fields provided below. Do not assume or invent external page details.',
-    '',
-    'Rubric:',
-    '- Return verdict "duplicate" for:',
-    '  * Cross-source matches of the same Activity (e.g., listed on Eventbrite, Humanitix, Meetup, Facebook, council, venue, or organizer website).',
-    '  * The same event cross-posted or scraped under different Organizer records (e.g., identical specific title, date, and Venue/Online or shared base URL with differing tracking parameters).',
-    '  * Minor title, punctuation, or time/end-time wording variance for the same session at the same Venue.',
-    '  * A dated occurrence of the same weekly recurring Activity at the same Venue and time.',
-    '- Return verdict "distinct" for:',
-    '  * Different Venues, branches, campuses, or suburbs (e.g., different branch names or location-specific timetable URLs such as /timetables/joondalup vs /timetables/claremont), even when the title, schedule, or parent organization is the same.',
-    '  * Different skill levels (e.g., Beginner vs Intermediate/Advanced).',
-    '  * Different age groups (e.g., Kids/Juniors vs Adults/Seniors).',
-    '  * Different gender divisions (e.g., Men\'s vs Women\'s vs Mixed).',
-    '  * Concurrent multi-room, multi-court, or separate-class sessions at the same Venue.',
-    '  * Distinct dates of a multi-date series or separate sessions.',
-    '- Confidence tiers:',
-    '  * "high" or "medium": Stored fields clearly support "duplicate" or "distinct".',
-    '  * "low": Stored fields are sparse, truncated, or ambiguous so a human Admin should inspect the external links.',
-    '- Provide a concise 1-sentence reason for every pair.',
-    '',
     'Pairs JSON:',
     JSON.stringify(serializedPairs)
   ].join('\n');
@@ -229,6 +231,23 @@ function normalizeMaxMarkdownChars(value) {
     ? Math.floor(value)
     : DEFAULT_MAX_MARKDOWN_CHARS;
 }
+
+export const ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION = [
+  'Extract scheduled, in-person Activities (social sports, fitness classes, cultural performances, family activities, workshops, community gatherings) in Greater Perth, Western Australia from the scraped Markdown provided in the user message.',
+  '',
+  'Rules:',
+  '- Only extract real, scheduled in-person activities with either an explicit calendar date (start_date as YYYY-MM-DD) OR a recurring weekly weekday (weekday as Sunday..Saturday with start_date null).',
+  '- For undated recurring weekly timetable classes, set weekday (e.g. "Tuesday") and leave start_date and end_date as null.',
+  '- For multi-row weekly timetables (tables or grouped-by-day class schedules), emit one separate activity entry per class session row with its specific weekday, start_time, end_time, and facility-level venue_name.',
+  '- Set venue_name to the building or facility name only (e.g. "ATI Martial Arts Joondalup" rather than "ATI Martial Arts Joondalup - Floor 1" or "Room B1, Kalamunda Christian School"); omit room, floor, mat, studio, or court suffixes from venue_name and put them in description if helpful. Never put a class title into venue_name.',
+  '- For dated Activities, set start_date (and end_date if multi-day) as YYYY-MM-DD in AWST.',
+  '- For multi-performance runs (multiple dates or session times on a show page), emit one separate dated activity entry per discrete performance date/time.',
+  '- Format start_time and end_time as 24-hour HH:mm when known, or null if missing.',
+  '- When the page includes a direct ticketing or booking checkout URL for an Activity (e.g. Ticketek, Ticketmaster, Moshtix, Eventbrite, Humanitix, Oztix, TryBooking), set ticket_url to that exact URL; otherwise set ticket_url to null.',
+  '- When an index listing links to a show detail page without a direct ticketing URL, set detail_url to that show detail URL; otherwise set detail_url to null.',
+  '- Mark is_noise: true (or omit) for AGMs, committee notices, job ads, volunteer recruitment, generic "contact us for private lessons" enquiries, or news articles without a scheduled session.',
+  '- Set confidence to "high", "medium", or "low" based on how clearly the schedule and venue are stated.'
+].join('\n');
 
 function buildExtractionPrompt({
   markdown,
@@ -244,24 +263,10 @@ function buildExtractionPrompt({
     : markdown;
 
   return [
-    'Extract scheduled, in-person Activities (social sports, fitness classes, cultural performances, family activities, workshops, community gatherings) in Greater Perth, Western Australia from the scraped Markdown below.',
     `Today (AWST): ${todayAwst || 'unknown'}`,
     `Source URL: ${sourceUrl || 'unknown'}`,
     organizerName ? `Organizer: ${organizerName}` : null,
     venueName ? `Venue: ${venueName}` : null,
-    '',
-    'Rules:',
-    '- Only extract real, scheduled in-person activities with either an explicit calendar date (start_date as YYYY-MM-DD) OR a recurring weekly weekday (weekday as Sunday..Saturday with start_date null).',
-    '- For undated recurring weekly timetable classes, set weekday (e.g. "Tuesday") and leave start_date and end_date as null.',
-    '- For multi-row weekly timetables (tables or grouped-by-day class schedules), emit one separate activity entry per class session row with its specific weekday, start_time, end_time, and facility-level venue_name.',
-    '- Set venue_name to the building or facility name only (e.g. "ATI Martial Arts Joondalup" rather than "ATI Martial Arts Joondalup - Floor 1" or "Room B1, Kalamunda Christian School"); omit room, floor, mat, studio, or court suffixes from venue_name and put them in description if helpful. Never put a class title into venue_name.',
-    '- For dated Activities, set start_date (and end_date if multi-day) as YYYY-MM-DD in AWST.',
-    '- For multi-performance runs (multiple dates or session times on a show page), emit one separate dated activity entry per discrete performance date/time.',
-    '- Format start_time and end_time as 24-hour HH:mm when known, or null if missing.',
-    '- When the page includes a direct ticketing or booking checkout URL for an Activity (e.g. Ticketek, Ticketmaster, Moshtix, Eventbrite, Humanitix, Oztix, TryBooking), set ticket_url to that exact URL; otherwise set ticket_url to null.',
-    '- When an index listing links to a show detail page without a direct ticketing URL, set detail_url to that show detail URL; otherwise set detail_url to null.',
-    '- Mark is_noise: true (or omit) for AGMs, committee notices, job ads, volunteer recruitment, generic "contact us for private lessons" enquiries, or news articles without a scheduled session.',
-    '- Set confidence to "high", "medium", or "low" based on how clearly the schedule and venue are stated.',
     '',
     'Markdown:',
     truncated
@@ -318,9 +323,24 @@ export function createGeminiFlashClient({
     : DEFAULT_GEMINI_RETRY_BASE_DELAY_MS;
   const effectiveSleep = typeof sleepFn === 'function' ? sleepFn : defaultSleep;
 
-  async function sendGenerateContent({ prompt, responseSchema, contextLabel, tier, requestTimeoutMs, maxRetryAttempts }) {
+  async function sendGenerateContent({
+    systemInstruction,
+    prompt,
+    responseSchema,
+    contextLabel,
+    tier,
+    requestTimeoutMs,
+    maxRetryAttempts
+  }) {
     const endpoint = `${normalizedBaseUrl}/models/${encodeURIComponent(cleanModel)}:generateContent`;
     const requestBody = JSON.stringify({
+      ...(systemInstruction
+        ? {
+            systemInstruction: {
+              parts: [{ text: systemInstruction }]
+            }
+          }
+        : {}),
       contents: [
         {
           role: 'user',
@@ -395,9 +415,10 @@ export function createGeminiFlashClient({
     }
   }
 
-  async function generateStructuredJson({ prompt, responseSchema, contextLabel = 'unknown' }) {
+  async function generateStructuredJson({ systemInstruction, prompt, responseSchema, contextLabel = 'unknown' }) {
     try {
       return await sendGenerateContent({
+        systemInstruction,
         prompt,
         responseSchema,
         contextLabel,
@@ -411,6 +432,7 @@ export function createGeminiFlashClient({
           `[Gemini Flash] Flex tier exhausted retries on HTTP 503 for ${contextLabel}; falling back to standard tier`
         );
         return sendGenerateContent({
+          systemInstruction,
           prompt,
           responseSchema,
           contextLabel,
@@ -437,6 +459,7 @@ export function createGeminiFlashClient({
     }
 
     const parsed = await generateStructuredJson({
+      systemInstruction: ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION,
       prompt: buildExtractionPrompt({
         markdown: cleanedMarkdown,
         sourceUrl,
@@ -458,6 +481,7 @@ export function createGeminiFlashClient({
     }
 
     const parsed = await generateStructuredJson({
+      systemInstruction: DUPLICATE_REVIEW_SYSTEM_INSTRUCTION,
       prompt: buildDuplicateReviewPrompt(pairs),
       responseSchema: DUPLICATE_REVIEW_RESPONSE_SCHEMA,
       contextLabel: `duplicate-review (${pairs.length} pairs)`
