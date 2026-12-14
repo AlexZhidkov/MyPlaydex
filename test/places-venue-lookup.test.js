@@ -309,4 +309,165 @@ describe('On-Demand Google Places Venue Lookup (ADR 0020)', () => {
     const locality = await lookup.lookupVenue({ venueName: 'Busselton Locality', venuesCatalog: [] });
     assert.equal(locality.status, 'miss');
   });
+
+  it('logs structured Google Places 403 error details, trips the per-run circuit breaker, and still serves cached hits', async () => {
+    const cache = createMemoryCache();
+    const currentNow = Date.parse('2026-12-03T10:00:00Z');
+    await cache.set('places_text:ati_martial_arts_joondalup', {
+      checkedAt: currentNow - 1000,
+      query: 'ATI Martial Arts Joondalup, Perth WA',
+      place: {
+        id: 'ChIJAtiJoondalup',
+        displayName: { text: 'ATI Martial Arts Joondalup' },
+        formattedAddress: '100 Winton Rd, Joondalup WA 6027',
+        location: { latitude: -31.7429, longitude: 115.7617 },
+        primaryType: 'martial_arts_school',
+        types: ['martial_arts_school'],
+        businessStatus: 'OPERATIONAL'
+      }
+    });
+
+    const warnings = [];
+    let fetchCalls = 0;
+    const fetchFn = async () => {
+      fetchCalls += 1;
+      return {
+        ok: false,
+        status: 403,
+        async text() {
+          return JSON.stringify({
+            error: {
+              code: 403,
+              status: 'PERMISSION_DENIED',
+              message: 'Permission denied on the service.',
+              details: [
+                {
+                  '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+                  reason: 'ACCESS_DENIED'
+                }
+              ]
+            }
+          });
+        }
+      };
+    };
+
+    const lookup = createPlacesVenueLookup({
+      apiKey: 'bad-places-key',
+      fetchFn,
+      cacheStore: cache,
+      maxLookupsPerRun: 10,
+      now: () => currentNow,
+      logger: { warn: (msg) => warnings.push(msg) }
+    });
+
+    const first = await lookup.lookupVenue({ venueName: 'Optus Stadium', venuesCatalog: [] });
+    assert.equal(first.status, 'error');
+    assert.match(first.error, /403/);
+    assert.match(first.error, /PERMISSION_DENIED\/ACCESS_DENIED/);
+    assert.match(first.error, /Permission denied on the service\./);
+    assert.equal(fetchCalls, 1);
+    assert.equal(warnings.length, 2);
+    assert.match(warnings[0], /PERMISSION_DENIED\/ACCESS_DENIED/);
+    assert.match(warnings[1], /Circuit breaker tripped after HTTP 403/);
+
+    const second = await lookup.lookupVenue({ venueName: 'HBF Park', venuesCatalog: [] });
+    assert.equal(second.status, 'circuit_open');
+    assert.equal(second.venue, null);
+    assert.equal(fetchCalls, 1);
+
+    const cachedHit = await lookup.lookupVenue({ venueName: 'ATI Martial Arts Joondalup', venuesCatalog: [] });
+    assert.equal(cachedHit.status, 'created');
+    assert.equal(cachedHit.cached, true);
+    assert.equal(fetchCalls, 1);
+
+    const stats = lookup.getStats();
+    assert.equal(stats.apiCalls, 1);
+    assert.equal(stats.errors, 1);
+    assert.equal(stats.circuitBreakerTripped, true);
+    assert.equal(stats.circuitBreakerSkipped, 1);
+    assert.equal(stats.cacheHits, 1);
+  });
+
+  it('trips circuit breaker on 401 but not on transient 500/503 responses', async () => {
+    let calls401 = 0;
+    const lookup401 = createPlacesVenueLookup({
+      apiKey: 'expired-key',
+      fetchFn: async () => {
+        calls401 += 1;
+        return {
+          ok: false,
+          status: 401,
+          async json() {
+            return {
+              error: {
+                code: 401,
+                status: 'UNAUTHENTICATED',
+                message: 'API keys are not supported by this API.'
+              }
+            };
+          }
+        };
+      },
+      cacheStore: null,
+      logger: { warn() {} }
+    });
+
+    const res401 = await lookup401.lookupVenue({ venueName: 'Optus Stadium', venuesCatalog: [] });
+    assert.equal(res401.status, 'error');
+    assert.match(res401.error, /UNAUTHENTICATED/);
+    const skipped401 = await lookup401.lookupVenue({ venueName: 'HBF Park', venuesCatalog: [] });
+    assert.equal(skipped401.status, 'circuit_open');
+    assert.equal(calls401, 1);
+    assert.equal(lookup401.getStats().circuitBreakerTripped, true);
+
+    const transientWarnings = [];
+    let transientStep = 0;
+    const lookupTransient = createPlacesVenueLookup({
+      apiKey: 'test-key',
+      fetchFn: async () => {
+        transientStep += 1;
+        if (transientStep === 1) {
+          return { ok: false, status: 500, async text() { return 'Upstream error'; } };
+        }
+        if (transientStep === 2) {
+          return { ok: false, status: 503 };
+        }
+        return {
+          ok: true,
+          async json() {
+            return {
+              places: [{
+                id: 'ChIJOptusStadium',
+                displayName: { text: 'Optus Stadium' },
+                formattedAddress: '333 Victoria Park Dr, Burswood WA 6100, Australia',
+                location: { latitude: -31.9507, longitude: 115.8888 },
+                primaryType: 'stadium',
+                types: ['stadium'],
+                businessStatus: 'OPERATIONAL'
+              }]
+            };
+          }
+        };
+      },
+      cacheStore: null,
+      logger: { warn: (msg) => transientWarnings.push(msg) }
+    });
+
+    const err500 = await lookupTransient.lookupVenue({ venueName: 'HBF Park', venuesCatalog: [] });
+    assert.equal(err500.status, 'error');
+    assert.match(err500.error, /500.*Upstream error/);
+    assert.equal(lookupTransient.getStats().circuitBreakerTripped, false);
+
+    const err503 = await lookupTransient.lookupVenue({ venueName: 'Metro City', venuesCatalog: [] });
+    assert.equal(err503.status, 'error');
+    assert.equal(err503.error, 'Google Places Text Search error (503)');
+    assert.equal(lookupTransient.getStats().circuitBreakerTripped, false);
+
+    const recovered = await lookupTransient.lookupVenue({ venueName: 'Optus Stadium', venuesCatalog: [] });
+    assert.equal(recovered.status, 'created');
+    assert.equal(recovered.venue.google_place_id, 'ChIJOptusStadium');
+    assert.equal(transientStep, 3);
+    assert.equal(transientWarnings.length, 2);
+  });
 });

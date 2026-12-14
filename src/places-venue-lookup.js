@@ -17,6 +17,7 @@ export const PLACES_TEXT_SEARCH_URL = 'https://places.googleapis.com/v1/places:s
 export const DEFAULT_PLACES_VENUE_LOOKUP_CACHE_PATH = path.resolve(process.cwd(), '.cache/places-venue-lookup-cache.json');
 export const DEFAULT_LOOKUP_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_LOOKUPS_PER_RUN = 50;
+export const FATAL_PLACES_AUTH_STATUSES = new Set([401, 403]);
 const PLACES_BIAS_RADIUS_METERS = 50000;
 
 const NON_VENUE_EXACT_REGEX = /^(?:online|virtual|zoom|tba|tbd|various|multiple\s+locations?|perth|western\s+australia|wa|home|remote)$/i;
@@ -203,6 +204,61 @@ function findExistingVenue(candidateVenue, venuesCatalog = []) {
 }
 
 /**
+ * Extracts structured Google Places error details (RPC status, ErrorInfo reason,
+ * and message) from a non-OK fetch response without throwing on minimal mocks.
+ *
+ * @param {object} response
+ * @returns {Promise<{ status: number | null, rpcStatus: string | null, reason: string | null, summary: string, fullMessage: string }>}
+ */
+async function parsePlacesErrorDetail(response) {
+  let rawText = '';
+  let parsed = null;
+
+  if (typeof response?.text === 'function') {
+    rawText = await response.text().catch(() => '');
+    if (rawText) {
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+    }
+  } else if (typeof response?.json === 'function') {
+    parsed = await response.json().catch(() => null);
+  }
+
+  const errorObj = parsed?.error && typeof parsed.error === 'object' ? parsed.error : null;
+  const rpcStatus = typeof errorObj?.status === 'string' ? errorObj.status.trim() : '';
+  const details = Array.isArray(errorObj?.details) ? errorObj.details : [];
+  const reasonDetail = details.find(d => typeof d?.reason === 'string' && d.reason.trim());
+  const reason = reasonDetail ? reasonDetail.reason.trim() : '';
+  const message = typeof errorObj?.message === 'string' ? errorObj.message.trim() : '';
+
+  const codePrefix = [rpcStatus, reason].filter(Boolean).join('/');
+  let summary = '';
+  if (codePrefix && message) {
+    summary = `${codePrefix} — ${message.slice(0, 240)}`;
+  } else if (codePrefix) {
+    summary = codePrefix;
+  } else if (message) {
+    summary = message.slice(0, 240);
+  } else if (rawText.trim()) {
+    summary = rawText.trim().replace(/\s+/g, ' ').slice(0, 240);
+  }
+
+  const status = response?.status ?? null;
+  const fullMessage = `Google Places Text Search error (${status})${summary ? `: ${summary}` : ''}`;
+
+  return {
+    status,
+    rpcStatus: rpcStatus || null,
+    reason: reason || null,
+    summary,
+    fullMessage
+  };
+}
+
+/**
  * Creates a cached, budget-capped Google Places Text Search venue lookup helper.
  *
  * @param {object} options
@@ -233,8 +289,11 @@ export function createPlacesVenueLookup({
     createdVenues: 0,
     skippedIneligible: 0,
     budgetExhausted: 0,
-    errors: 0
+    errors: 0,
+    circuitBreakerTripped: false,
+    circuitBreakerSkipped: 0
   };
+  let circuitBreakerReason = null;
 
   function getNowMs() {
     const val = typeof now === 'function' ? now() : now;
@@ -282,6 +341,11 @@ export function createPlacesVenueLookup({
       return { status: 'skipped', reason: 'unconfigured', venue: null, isNew: false };
     }
 
+    if (circuitBreakerReason) {
+      stats.circuitBreakerSkipped += 1;
+      return { status: 'circuit_open', reason: circuitBreakerReason, venue: null, isNew: false };
+    }
+
     if (stats.apiCalls >= effectiveMax) {
       stats.budgetExhausted += 1;
       return { status: 'budget_exhausted', venue: null, isNew: false };
@@ -316,7 +380,12 @@ export function createPlacesVenueLookup({
       });
 
       if (!response.ok) {
-        throw new Error(`Google Places Text Search error (${response.status})`);
+        const detail = await parsePlacesErrorDetail(response);
+        const err = new Error(detail.fullMessage);
+        err.status = response.status;
+        err.rpcStatus = detail.rpcStatus;
+        err.reason = detail.reason;
+        throw err;
       }
 
       const data = await response.json();
@@ -324,6 +393,13 @@ export function createPlacesVenueLookup({
     } catch (err) {
       stats.errors += 1;
       logger?.warn?.(`[Places Venue Lookup] Lookup failed for "${textQuery}": ${err?.message || err}`);
+      if (FATAL_PLACES_AUTH_STATUSES.has(err?.status) && !circuitBreakerReason) {
+        circuitBreakerReason = err.message;
+        stats.circuitBreakerTripped = true;
+        logger?.warn?.(
+          `[Places Venue Lookup] Circuit breaker tripped after HTTP ${err.status}; skipping remaining uncached Google Places lookups for this run.`
+        );
+      }
       return { status: 'error', error: err?.message || String(err), venue: null, isNew: false };
     }
 
