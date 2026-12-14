@@ -12,6 +12,135 @@ export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
 export const DEFAULT_WEBSITE_SOURCE = 'organizer_website';
 export const MARKDOWN_CACHE_KEY_PREFIX = 'markdown_extraction|';
 
+const HAS_SCHEDULE_CUE_REGEX = /\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)|20\d{2}|ticket|tickets|book\s+now|register)\b/i;
+const SKIP_LINK_LINE_REGEX = /^\s*(?:[-*•]\s*)?\[(?:skip\s+to\s+(?:main\s+)?content|skip\s+navigation|back\s+to\s+top|top\s+of\s+page|jump\s+to\s+content)\]\([^)]*\)\s*$/i;
+const UTILITY_LINK_LINE_REGEX = /^\s*(?:[-*•]\s*)?\[(?:facebook|instagram|twitter|x|youtube|linkedin|tiktok|pinterest|privacy(?:\s+policy)?|terms(?:\s+(?:of\s+(?:service|use)|(?:&|and)\s+conditions))?|cookie(?:\s+policy)?|sitemap|accessibility|subscribe|newsletter|log\s*in|sign\s*in|menu|close|search)\]\([^)]*\)\s*$/i;
+const COPYRIGHT_LINE_REGEX = /^\s*(?:©|copyright\b|all\s+rights\s+reserved\b|powered\s+by\b|website\s+by\b|built\s+by\b)/i;
+const FOOTER_HEADING_REGEX = /^\s*#{1,6}\s*(?:quick\s+links|footer|follow\s+us|connect\s+with\s+us|legal|useful\s+links)\s*$/i;
+const LINK_ONLY_LINE_REGEX = /^\s*(?:[-*+•]\s+|#{1,6}\s+)?\[([^\]]+)\]\([^)]*\)\s*$/;
+const GENERIC_NAV_LABEL_REGEX = /^(?:home|about(?:\s+us)?|contact(?:\s+us)?|news|blog|faqs?|careers?|membership|donate|support|shop|store|gallery|venues?|hire|venue\s+hire|functions|corporate|accessibility|privacy(?:\s+policy)?|terms(?:\s+.*)?|log\s*in|sign\s*in|register|account|cart|search|menu)$/i;
+
+function isInlineNavBarLine(line) {
+  const linkMatches = line.match(/\[[^\]]+\]\([^)]*\)/g);
+  if (!linkMatches || linkMatches.length < 3) return false;
+  if (HAS_SCHEDULE_CUE_REGEX.test(line)) return false;
+  const remainder = line
+    .replace(/\[[^\]]+\]\([^)]*\)/g, '')
+    .replace(/[\s|·•/,-]+/g, '');
+  return remainder.length === 0;
+}
+
+function isNavLinkBlock(lines) {
+  if (lines.length < 3) return false;
+  let genericCount = 0;
+  for (const line of lines) {
+    if (HAS_SCHEDULE_CUE_REGEX.test(line)) return false;
+    const match = line.match(LINK_ONLY_LINE_REGEX);
+    if (!match) return false;
+    if (GENERIC_NAV_LABEL_REGEX.test(match[1].trim())) {
+      genericCount += 1;
+    }
+  }
+  return genericCount / lines.length >= 0.5;
+}
+
+/**
+ * Strips navigation menus, footers, images, social/utility links, and repeated
+ * non-schedule boilerplate from scraped Markdown prior to Gemini extraction,
+ * while preserving timetable/schedule content and ticketing/detail links.
+ *
+ * @param {string} [markdown='']
+ * @returns {string}
+ */
+export function stripMarkdownBoilerplate(markdown = '') {
+  if (typeof markdown !== 'string' || !markdown) return '';
+
+  const withoutImagesAndEmptyLinks = markdown
+    .replace(/\r\n?/g, '\n')
+    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, '')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/!\[[^\]]*\]\[[^\]]*\]/g, '')
+    .replace(/\[\s*\]\([^)]*\)/g, '');
+
+  const rawLines = withoutImagesAndEmptyLinks.split('\n');
+  const firstPass = [];
+
+  for (const rawLine of rawLines) {
+    const line = rawLine.trimEnd();
+    const trimmed = line.trim();
+    if (!trimmed) {
+      firstPass.push('');
+      continue;
+    }
+    if (
+      SKIP_LINK_LINE_REGEX.test(trimmed)
+      || UTILITY_LINK_LINE_REGEX.test(trimmed)
+      || COPYRIGHT_LINE_REGEX.test(trimmed)
+      || FOOTER_HEADING_REGEX.test(trimmed)
+      || isInlineNavBarLine(trimmed)
+    ) {
+      continue;
+    }
+    firstPass.push(line);
+  }
+
+  // Drop runs of 3+ consecutive generic navigation link-only lines
+  const secondPass = [];
+  let idx = 0;
+  while (idx < firstPass.length) {
+    if (LINK_ONLY_LINE_REGEX.test(firstPass[idx].trim())) {
+      let end = idx;
+      while (end < firstPass.length && LINK_ONLY_LINE_REGEX.test(firstPass[end].trim())) {
+        end += 1;
+      }
+      const run = firstPass.slice(idx, end);
+      if (!isNavLinkBlock(run)) {
+        secondPass.push(...run);
+      }
+      idx = end;
+      continue;
+    }
+    secondPass.push(firstPass[idx]);
+    idx += 1;
+  }
+
+  // Deduplicate repeated non-schedule boilerplate lines
+  const deduped = [];
+  const seenBoilerplateLines = new Set();
+  let prevTrimmed = '';
+
+  for (const line of secondPass) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      deduped.push('');
+      prevTrimmed = '';
+      continue;
+    }
+
+    const isTableRow = /^\|/.test(trimmed);
+    const isHeading = /^#{1,6}\s/.test(trimmed);
+
+    if (trimmed === prevTrimmed && !isTableRow) {
+      continue;
+    }
+
+    if (!isTableRow && !isHeading && trimmed.length >= 20 && !HAS_SCHEDULE_CUE_REGEX.test(trimmed)) {
+      if (seenBoilerplateLines.has(trimmed)) {
+        continue;
+      }
+      seenBoilerplateLines.add(trimmed);
+    }
+
+    deduped.push(line);
+    prevTrimmed = trimmed;
+  }
+
+  return deduped
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 /**
  * Normalizes scraped Markdown so insignificant line-ending or trailing-whitespace
  * differences produce a stable content hash.
@@ -345,7 +474,8 @@ export async function extractMarkdownActivitiesWithMeta({
   logger = console,
   throwOnError = false
 } = {}) {
-  if (!geminiClient || typeof markdown !== 'string' || !markdown.trim() || !scrapedUrl) {
+  const cleanedMarkdown = stripMarkdownBoilerplate(markdown);
+  if (!geminiClient || typeof cleanedMarkdown !== 'string' || !cleanedMarkdown.trim() || !scrapedUrl) {
     return {
       activities: [],
       cacheHit: false,
@@ -356,7 +486,7 @@ export async function extractMarkdownActivitiesWithMeta({
 
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
   const todayAwst = formatTodayAwst(nowMs);
-  const contentHash = computeMarkdownContentHash(markdown);
+  const contentHash = computeMarkdownContentHash(cleanedMarkdown);
   const cacheKey = buildMarkdownExtractionCacheKey(scrapedUrl, source);
   const bypassCache = Boolean(refresh || force);
 
@@ -388,7 +518,7 @@ export async function extractMarkdownActivitiesWithMeta({
 
   try {
     const response = await geminiClient.extractActivitiesFromMarkdown({
-      markdown,
+      markdown: cleanedMarkdown,
       sourceUrl: scrapedUrl,
       organizerName: organizer?.name || '',
       venueName,

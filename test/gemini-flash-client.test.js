@@ -5,6 +5,7 @@ import {
   DEFAULT_GEMINI_FLASH_MODEL,
   DEFAULT_GEMINI_FLEX_TIMEOUT_MS,
   DEFAULT_GEMINI_TIMEOUT_MS,
+  DEFAULT_MAX_MARKDOWN_CHARS,
   classifyGeminiError,
   createGeminiFlashClient,
   createGeminiFlashClientFromEnv
@@ -689,5 +690,145 @@ describe('Gemini Flash Client (Issue #54)', () => {
     );
     assert.equal(client.serviceTier, 'standard');
     assert.equal(client.fallbackToStandard, false);
+  });
+
+  it('Seam 10 (Issue #127): tightens DEFAULT_MAX_MARKDOWN_CHARS while remaining configurable via options, env, and CLI args', async () => {
+    assert.ok(DEFAULT_MAX_MARKDOWN_CHARS > 0 && DEFAULT_MAX_MARKDOWN_CHARS < 30000);
+    assert.equal(DEFAULT_MAX_MARKDOWN_CHARS, 16000);
+
+    const prompts = [];
+    const mockFetch = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      prompts.push(body.contents[0].parts[0].text);
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { candidates: [{ content: { parts: [{ text: JSON.stringify({ activities: [] }) }] } }] };
+        }
+      };
+    };
+
+    const defaultClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key' },
+      { fetchFn: mockFetch }
+    );
+    assert.equal(defaultClient.maxMarkdownChars, DEFAULT_MAX_MARKDOWN_CHARS);
+
+    const scheduleLine = 'Tuesday Badminton 19:00 - 21:00 at Loftus Recreation Centre';
+    const longMarkdown = `${scheduleLine}\n${'x'.repeat(25000)}`;
+    await defaultClient.extractActivitiesFromMarkdown({
+      markdown: longMarkdown,
+      sourceUrl: 'https://club.org.au/timetable',
+      todayAwst: '2026-12-14'
+    });
+    assert.ok(prompts[0].includes(scheduleLine));
+    const markdownSection = prompts[0].split('\nMarkdown:\n')[1];
+    assert.equal(markdownSection.length, DEFAULT_MAX_MARKDOWN_CHARS);
+
+    // Configurable via GEMINI_MAX_MARKDOWN_CHARS env var and CLI override
+    const envClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key', GEMINI_MAX_MARKDOWN_CHARS: '500' },
+      { fetchFn: mockFetch }
+    );
+    assert.equal(envClient.maxMarkdownChars, 500);
+
+    await envClient.extractActivitiesFromMarkdown({
+      markdown: `${scheduleLine}\n${'y'.repeat(1200)}`,
+      sourceUrl: 'https://club.org.au/timetable',
+      todayAwst: '2026-12-14'
+    });
+    assert.equal(prompts[1].split('\nMarkdown:\n')[1].length, 500);
+
+    const cliOverrides = parseGeminiCliArgs(['--gemini-max-markdown-chars=22000']);
+    assert.deepEqual(cliOverrides, { maxMarkdownChars: 22000 });
+    const cliClient = createGeminiFlashClientFromEnv(
+      { GEMINI_API_KEY: 'test-key', GEMINI_MAX_MARKDOWN_CHARS: '500' },
+      { ...cliOverrides, fetchFn: mockFetch }
+    );
+    assert.equal(cliClient.maxMarkdownChars, 22000);
+  });
+
+  it('Seam 11 (Issue #127): reviewDuplicateActivityPairs serializes pairs as compact JSON and omits null or empty fields', async () => {
+    const prompts = [];
+    const client = createGeminiFlashClient({
+      apiKey: 'test-key',
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        prompts.push(body.contents[0].parts[0].text);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ verdicts: [] }) }] } }]
+            };
+          }
+        };
+      }
+    });
+
+    await client.reviewDuplicateActivityPairs({
+      pairs: [
+        {
+          pairId: 'act_1::act_2',
+          activity: {
+            id: 'act_1',
+            title: 'Tuesday Badminton',
+            description: '   ',
+            category: 'sports',
+            subcategory: '',
+            schedule: { recurrence: 'weekly', weekday: 'Tuesday', start_date: null, end_date: '', start_time: '19:00', end_time: null },
+            venue: { id: null, name: 'Loftus Rec Centre', suburb: 'Leederville', address: '' },
+            organizer: { id: null, name: '' },
+            cost: { is_free: false, description: '' },
+            demographics: { age_groups: [], skill_levels: [] },
+            source: 'meetup',
+            source_url: 'https://meetup.com/badminton-1'
+          },
+          candidate: {
+            id: 'act_2',
+            title: 'Tuesday Badminton Social',
+            category: 'sports',
+            schedule: {},
+            venue: null,
+            organizer: null,
+            cost: { is_free: null, description: null },
+            demographics: null,
+            source: 'eventbrite',
+            source_url: 'https://eventbrite.com.au/e/badminton-2'
+          }
+        }
+      ]
+    });
+
+    assert.equal(prompts.length, 1);
+    const jsonSection = prompts[0].split('\nPairs JSON:\n')[1];
+    assert.equal(jsonSection.includes('\n'), false, 'Pairs JSON must be compact single-line JSON without pretty-print indentation');
+
+    const parsedPairs = JSON.parse(jsonSection);
+    assert.equal(parsedPairs.length, 1);
+    const [pair] = parsedPairs;
+
+    assert.equal('description' in pair.activity_a, false);
+    assert.equal('subcategory' in pair.activity_a, false);
+    assert.equal('organizer' in pair.activity_a, false);
+    assert.equal('demographics' in pair.activity_a, false);
+    assert.deepEqual(pair.activity_a.schedule, {
+      recurrence: 'weekly',
+      weekday: 'Tuesday',
+      start_time: '19:00'
+    });
+    assert.deepEqual(pair.activity_a.venue, {
+      name: 'Loftus Rec Centre',
+      suburb: 'Leederville'
+    });
+    assert.deepEqual(pair.activity_a.cost, { is_free: false });
+
+    assert.equal('schedule' in pair.activity_b, false);
+    assert.equal('venue' in pair.activity_b, false);
+    assert.equal('organizer' in pair.activity_b, false);
+    assert.equal('cost' in pair.activity_b, false);
+    assert.equal('demographics' in pair.activity_b, false);
   });
 });

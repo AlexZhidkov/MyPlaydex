@@ -46,5 +46,13 @@ export function parseGeminiCliArgs(argv = process.argv.slice(2)) {
     }
   }
 
+  const rawMaxMarkdownChars = getCliFlagValue(args, 'gemini-max-markdown-chars');
+  if (rawMaxMarkdownChars !== undefined && rawMaxMarkdownChars !== '') {
+    const parsedMaxChars = Number(rawMaxMarkdownChars);
+    if (Number.isFinite(parsedMaxChars) && parsedMaxChars > 0) {
+      overrides.maxMarkdownChars = Math.floor(parsedMaxChars);
+    }
+  }
+
   return overrides;
 }

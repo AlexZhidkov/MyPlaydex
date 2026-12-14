@@ -2903,4 +2903,116 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(run5.llmSkippedUnchanged, 0);
     assert.equal(adapter5.upsertedBatches.flat()[0].title, 'Thursday Social Row');
   });
+
+  it('Seam 6 (Issue #127): preserves full HTML for JSON-LD extraction while stripping Markdown boilerplate before Gemini', async () => {
+    const now = new Date('2026-11-01T10:00:00+08:00');
+    const organizer = {
+      id: 'org_freo_row',
+      name: 'Fremantle Rowing Club',
+      website: 'https://freorowing.example.com',
+      tier: 1,
+      suburb: 'Fremantle'
+    };
+    const venue = {
+      id: 'venue_kings_park',
+      name: 'Kings Park',
+      suburb: 'Perth',
+      lat: -31.961,
+      lng: 115.833,
+      address: 'Kings Park, Perth WA',
+      status: 'active'
+    };
+
+    const scrapeCalls = [];
+    const geminiMarkdowns = [];
+    const logger = { log() {}, warn() {}, error() {} };
+
+    // 1. JSON-LD extraction remains unaffected (onlyMainContent: false)
+    const jsonLdAdapter = createMemoryAdapter({ organizers: [organizer], venues: [venue] });
+    const jsonLdRun = await runOrganizerWebsiteSync({
+      adapter: jsonLdAdapter,
+      firecrawlClient: {
+        async map() { return { links: ['https://freorowing.example.com'] }; },
+        async scrape(url, opts) {
+          scrapeCalls.push({ url, opts });
+          return {
+            html: `<html><head><script type="application/ld+json">${JSON.stringify({
+              '@context': 'https://schema.org',
+              '@type': 'SportsEvent',
+              name: 'Swan River Regatta',
+              startDate: '2026-12-15T08:00:00+08:00',
+              location: { '@type': 'Place', name: 'Kings Park' }
+            })}</script></head><body><footer>Footer</footer></body></html>`,
+            markdown: '- [Home](/)\n- [About](/about)\n- [Contact](/contact)'
+          };
+        },
+        async flushCache() {}
+      },
+      geminiClient: {
+        async extractActivitiesFromMarkdown({ markdown }) {
+          geminiMarkdowns.push(markdown);
+          return { activities: [] };
+        }
+      },
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now },
+      logger
+    });
+
+    assert.equal(scrapeCalls[0].opts.onlyMainContent, false);
+    assert.equal(jsonLdRun.extractedCount, 1);
+    assert.equal(geminiMarkdowns.length, 0);
+    assert.equal(jsonLdAdapter.upsertedBatches.flat()[0].title, 'Swan River Regatta');
+
+    // 2. Fallback to Gemini strips Markdown boilerplate while preserving schedule content
+    const fallbackRun = await runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers: [organizer], venues: [venue] }),
+      firecrawlClient: {
+        async map() { return { links: ['https://freorowing.example.com'] }; },
+        async scrape() {
+          return {
+            html: '<html><body><p>No JSON-LD</p></body></html>',
+            markdown: [
+              '- [Home](https://freorowing.example.com/)',
+              '- [About](https://freorowing.example.com/about)',
+              '- [Contact](https://freorowing.example.com/contact)',
+              '![Club Photo](https://freorowing.example.com/hero.jpg)',
+              '# Weekly Timetable',
+              'Tuesday Social Row — Every Tuesday 06:00 - 07:30 at Kings Park',
+              '© 2026 Fremantle Rowing Club. All rights reserved.'
+            ].join('\n')
+          };
+        },
+        async flushCache() {}
+      },
+      geminiClient: {
+        async extractActivitiesFromMarkdown({ markdown }) {
+          geminiMarkdowns.push(markdown);
+          return {
+            activities: [
+              {
+                title: 'Tuesday Social Row',
+                category: 'sports',
+                weekday: 'Tuesday',
+                start_time: '06:00',
+                end_time: '07:30',
+                venue_name: 'Kings Park',
+                is_noise: false,
+                confidence: 'high'
+              }
+            ]
+          };
+        }
+      },
+      dnsLookup: okDnsLookup,
+      options: { dryRun: false, maxDomains: 1, now },
+      logger
+    });
+
+    assert.equal(fallbackRun.extractedCount, 1);
+    assert.equal(geminiMarkdowns.length, 1);
+    assert.equal(geminiMarkdowns[0].includes('hero.jpg'), false);
+    assert.equal(geminiMarkdowns[0].includes('All rights reserved'), false);
+    assert.ok(geminiMarkdowns[0].includes('Tuesday Social Row — Every Tuesday 06:00 - 07:30 at Kings Park'));
+  });
 });

@@ -741,6 +741,97 @@ describe('Major-Venue Calendar Sync (Issue #62)', () => {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('Seam 6 (Issue #127): preserves full HTML for JSON-LD extraction while stripping Markdown boilerplate before Gemini', async () => {
+    const scrapeCalls = [];
+    const geminiMarkdowns = [];
+    const logger = { log() {}, warn() {}, error() {} };
+
+    // 1. JSON-LD in footer/head is still extracted with onlyMainContent: false
+    const jsonLdAdapter = createMemoryAdapter();
+    const jsonLdRun = await runVenueWebsiteSync({
+      adapter: jsonLdAdapter,
+      firecrawlClient: {
+        async scrape(url, opts) {
+          scrapeCalls.push({ url, opts });
+          return {
+            html: `<html><head><script type="application/ld+json">${JSON.stringify({
+              '@context': 'https://schema.org',
+              '@type': 'Event',
+              name: 'West Coast Fever Home Game',
+              startDate: '2026-12-18T18:30:00+08:00',
+              location: { '@type': 'Place', name: 'RAC Arena' }
+            })}</script></head><body><footer>Footer</footer></body></html>`,
+            markdown: '- [Home](/)\n- [About](/about)\n- [Contact](/contact)\n© 2026 RAC Arena'
+          };
+        },
+        async flushCache() {}
+      },
+      geminiClient: {
+        async extractActivitiesFromMarkdown({ markdown }) {
+          geminiMarkdowns.push(markdown);
+          return { activities: [] };
+        }
+      },
+      options: { venue: 'rac-arena', dryRun: false, now: new Date('2026-11-01T10:00:00+08:00') },
+      logger
+    });
+
+    assert.equal(scrapeCalls[0].opts.onlyMainContent, false);
+    assert.equal(jsonLdRun.extractedCount, 1);
+    assert.equal(geminiMarkdowns.length, 0);
+    assert.equal(jsonLdAdapter.upsertedBatches.flat()[0].title, 'West Coast Fever Home Game');
+
+    // 2. When JSON-LD is absent, Gemini receives boilerplate-stripped Markdown
+    const fallbackRun = await runVenueWebsiteSync({
+      adapter: createMemoryAdapter(),
+      firecrawlClient: {
+        async scrape() {
+          return {
+            html: '<html><body><p>No JSON-LD</p></body></html>',
+            markdown: [
+              '[Skip to content](#main)',
+              '- [Home](https://racarena.com.au/)',
+              '- [About Us](https://racarena.com.au/about)',
+              '- [Contact](https://racarena.com.au/contact)',
+              '![Banner](https://racarena.com.au/banner.jpg)',
+              '# Upcoming Events',
+              'Perth Wildcats vs Sydney Kings — 2026-12-20 19:00',
+              '© 2026 RAC Arena. All rights reserved.'
+            ].join('\n')
+          };
+        },
+        async flushCache() {}
+      },
+      geminiClient: {
+        async extractActivitiesFromMarkdown({ markdown }) {
+          geminiMarkdowns.push(markdown);
+          return {
+            activities: [
+              {
+                title: 'Perth Wildcats vs Sydney Kings',
+                category: 'sports',
+                start_date: '2026-12-20',
+                start_time: '19:00',
+                venue_name: 'RAC Arena',
+                is_noise: false,
+                confidence: 'high'
+              }
+            ]
+          };
+        }
+      },
+      options: { venue: 'rac-arena', dryRun: false, now: new Date('2026-11-01T10:00:00+08:00') },
+      logger
+    });
+
+    assert.equal(fallbackRun.extractedCount, 1);
+    assert.equal(geminiMarkdowns.length, 1);
+    assert.equal(geminiMarkdowns[0].includes('Skip to content'), false);
+    assert.equal(geminiMarkdowns[0].includes('banner.jpg'), false);
+    assert.equal(geminiMarkdowns[0].includes('All rights reserved'), false);
+    assert.ok(geminiMarkdowns[0].includes('Perth Wildcats vs Sydney Kings — 2026-12-20 19:00'));
+  });
 });
 
 describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {

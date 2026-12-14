@@ -5,7 +5,8 @@ import {
   computeMarkdownContentHash,
   extractMarkdownActivities,
   extractMarkdownActivitiesWithMeta,
-  filterAndNormalizeGeminiActivities
+  filterAndNormalizeGeminiActivities,
+  stripMarkdownBoilerplate
 } from '../src/markdown-activity-extractor.js';
 
 describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
@@ -332,5 +333,79 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     assert.equal(changed.calledGemini, true);
     assert.notEqual(changed.contentHash, first.contentHash);
     assert.equal(changed.activities[0].title, 'Wednesday Badminton');
+  });
+
+  it('Seam 5 (Issue #127): strips nav, footer, image, social/utility link, and repeated boilerplate while preserving schedule content and ticket/detail links', async () => {
+    const rawMarkdown = [
+      '[Skip to content](#main)',
+      '[![Club Logo](https://club.org.au/logo.png)](https://club.org.au/)',
+      '',
+      '- [Home](https://club.org.au/)',
+      '- [About Us](https://club.org.au/about)',
+      '- [Contact](https://club.org.au/contact)',
+      '- [FAQ](https://club.org.au/faq)',
+      '',
+      '[Home](https://club.org.au/) | [About](https://club.org.au/about) | [Privacy](https://club.org.au/privacy)',
+      '',
+      '# Weekly Timetable & Upcoming Shows',
+      '![Hero Banner](https://club.org.au/banner.jpg)',
+      '',
+      '| Day | Class | Time | Cost |',
+      '| --- | --- | --- | --- |',
+      '| Tuesday | Social Badminton | 19:00 - 21:00 | $10 |',
+      '| Thursday | Beginners Badminton | 18:30 - 20:00 | $10 |',
+      '',
+      'Join us for our [Swan Lake Gala](https://club.org.au/whats-on/swan-lake) on Saturday 2026-12-12 at 19:30.',
+      '[Buy Tickets](https://premier.ticketek.com.au/shows/show.aspx?sh=SWANLAKE)',
+      '',
+      'Subscribe to our newsletter for updates and special offers.',
+      'Subscribe to our newsletter for updates and special offers.',
+      '',
+      '### Quick Links',
+      '- [Privacy Policy](https://club.org.au/privacy)',
+      '- [Terms & Conditions](https://club.org.au/terms)',
+      '- [Facebook](https://facebook.com/club)',
+      '- [Instagram](https://instagram.com/club)',
+      '© 2026 Perth Badminton Club. All rights reserved.'
+    ].join('\n');
+
+    const stripped = stripMarkdownBoilerplate(rawMarkdown);
+
+    assert.equal(stripped.includes('Skip to content'), false);
+    assert.equal(stripped.includes('logo.png'), false);
+    assert.equal(stripped.includes('banner.jpg'), false);
+    assert.equal(stripped.includes('[About Us]'), false);
+    assert.equal(stripped.includes('Privacy Policy'), false);
+    assert.equal(stripped.includes('Terms & Conditions'), false);
+    assert.equal(stripped.includes('facebook.com'), false);
+    assert.equal(stripped.includes('All rights reserved'), false);
+
+    // Repeated non-schedule boilerplate appears at most once (or is stripped)
+    const newsletterMatches = stripped.match(/Subscribe to our newsletter/g) || [];
+    assert.ok(newsletterMatches.length <= 1);
+
+    // Schedule/timetable content and ticketing/detail links are preserved
+    assert.ok(stripped.includes('# Weekly Timetable & Upcoming Shows'));
+    assert.ok(stripped.includes('| Tuesday | Social Badminton | 19:00 - 21:00 | $10 |'));
+    assert.ok(stripped.includes('| Thursday | Beginners Badminton | 18:30 - 20:00 | $10 |'));
+    assert.ok(stripped.includes('[Swan Lake Gala](https://club.org.au/whats-on/swan-lake)'));
+    assert.ok(stripped.includes('[Buy Tickets](https://premier.ticketek.com.au/shows/show.aspx?sh=SWANLAKE)'));
+
+    const receivedMarkdown = [];
+    await extractMarkdownActivitiesWithMeta({
+      markdown: rawMarkdown,
+      scrapedUrl,
+      geminiClient: {
+        async extractActivitiesFromMarkdown({ markdown }) {
+          receivedMarkdown.push(markdown);
+          return { activities: [] };
+        }
+      },
+      now
+    });
+
+    assert.equal(receivedMarkdown.length, 1);
+    assert.equal(receivedMarkdown[0], stripped);
+    assert.ok(receivedMarkdown[0].length < rawMarkdown.length);
   });
 });

@@ -5,6 +5,7 @@
  */
 
 import { CANONICAL_CATEGORIES } from './sanitizer.js';
+import { stripMarkdownBoilerplate } from './markdown-activity-extractor.js';
 
 export const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
@@ -14,7 +15,7 @@ export const DEFAULT_GEMINI_SERVICE_TIER = GEMINI_SERVICE_TIER_FLEX;
 export const GEMINI_SERVICE_TIERS = new Set([GEMINI_SERVICE_TIER_FLEX, GEMINI_SERVICE_TIER_STANDARD]);
 export const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
 export const DEFAULT_GEMINI_FLEX_TIMEOUT_MS = 600000;
-export const DEFAULT_MAX_MARKDOWN_CHARS = 30000;
+export const DEFAULT_MAX_MARKDOWN_CHARS = 16000;
 export const DEFAULT_GEMINI_MAX_RETRIES = 2;
 export const DEFAULT_GEMINI_RETRY_BASE_DELAY_MS = 500;
 export const RETRYABLE_GEMINI_HTTP_STATUSES = new Set([429, 503]);
@@ -106,51 +107,83 @@ export const DUPLICATE_REVIEW_RESPONSE_SCHEMA = {
   required: ['verdicts']
 };
 
+function compactValue(value) {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (Array.isArray(value)) {
+    const items = value.map(compactValue).filter(item => item !== undefined);
+    return items.length > 0 ? items : undefined;
+  }
+  if (typeof value === 'object') {
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      const compacted = compactValue(entry);
+      if (compacted !== undefined) {
+        result[key] = compacted;
+      }
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
+  }
+  return value;
+}
+
 function summarizeActivityForDuplicateReview(activity = {}) {
   const description = typeof activity.description === 'string'
     ? activity.description.replace(/\s+/g, ' ').trim().slice(0, 400)
     : null;
 
-  return {
-    id: activity.id || null,
-    title: activity.title || null,
-    description: description || null,
-    category: activity.category || null,
-    subcategory: activity.subcategory || null,
-    schedule: activity.schedule
-      ? {
-          recurrence: activity.schedule.recurrence || 'none',
-          weekday: activity.schedule.weekday || null,
-          start_date: activity.schedule.start_date || null,
-          end_date: activity.schedule.end_date || null,
-          start_time: activity.schedule.start_time || null,
-          end_time: activity.schedule.end_time || null
-        }
-      : null,
+  const scheduleSummary = activity.schedule
+    ? compactValue({
+        weekday: activity.schedule.weekday,
+        start_date: activity.schedule.start_date,
+        end_date: activity.schedule.end_date,
+        start_time: activity.schedule.start_time,
+        end_time: activity.schedule.end_time
+      })
+    : undefined;
+  const schedule = scheduleSummary || (activity.schedule?.recurrence && activity.schedule.recurrence !== 'none')
+    ? {
+        recurrence: activity.schedule.recurrence || 'none',
+        ...(scheduleSummary || {})
+      }
+    : undefined;
+
+  return compactValue({
+    id: activity.id,
+    title: activity.title,
+    description,
+    category: activity.category,
+    subcategory: activity.subcategory,
+    schedule,
     venue: activity.venue
       ? {
-          id: activity.venue.id || null,
-          name: activity.venue.name || null,
-          suburb: activity.venue.suburb || null,
-          address: activity.venue.address || null
+          id: activity.venue.id,
+          name: activity.venue.name,
+          suburb: activity.venue.suburb,
+          address: activity.venue.address
         }
-      : null,
+      : undefined,
     organizer: activity.organizer
       ? {
-          id: activity.organizer.id || null,
-          name: activity.organizer.name || null
+          id: activity.organizer.id,
+          name: activity.organizer.name
         }
-      : null,
+      : undefined,
     cost: activity.cost
       ? {
-          is_free: activity.cost.is_free ?? null,
-          description: activity.cost.description || null
+          is_free: activity.cost.is_free,
+          description: activity.cost.description
         }
-      : null,
-    demographics: activity.demographics || null,
-    source: activity.source || null,
-    source_url: activity.source_url || null
-  };
+      : undefined,
+    demographics: activity.demographics,
+    source: activity.source,
+    source_url: activity.source_url
+  }) || {};
 }
 
 export function buildDuplicatePairId(activityId, candidateId) {
@@ -187,13 +220,27 @@ function buildDuplicateReviewPrompt(pairs = []) {
     '- Provide a concise 1-sentence reason for every pair.',
     '',
     'Pairs JSON:',
-    JSON.stringify(serializedPairs, null, 2)
+    JSON.stringify(serializedPairs)
   ].join('\n');
 }
 
-function buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst }) {
-  const truncated = markdown.length > DEFAULT_MAX_MARKDOWN_CHARS
-    ? markdown.slice(0, DEFAULT_MAX_MARKDOWN_CHARS)
+function normalizeMaxMarkdownChars(value) {
+  return Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : DEFAULT_MAX_MARKDOWN_CHARS;
+}
+
+function buildExtractionPrompt({
+  markdown,
+  sourceUrl,
+  organizerName,
+  venueName,
+  todayAwst,
+  maxMarkdownChars = DEFAULT_MAX_MARKDOWN_CHARS
+}) {
+  const effectiveCap = normalizeMaxMarkdownChars(maxMarkdownChars);
+  const truncated = markdown.length > effectiveCap
+    ? markdown.slice(0, effectiveCap)
     : markdown;
 
   return [
@@ -242,6 +289,7 @@ export function createGeminiFlashClient({
   fallbackToStandard = false,
   fetchFn = globalThis.fetch,
   timeoutMs,
+  maxMarkdownChars = DEFAULT_MAX_MARKDOWN_CHARS,
   maxRetries = DEFAULT_GEMINI_MAX_RETRIES,
   retryBaseDelayMs = DEFAULT_GEMINI_RETRY_BASE_DELAY_MS,
   sleepFn = defaultSleep,
@@ -261,6 +309,7 @@ export function createGeminiFlashClient({
     ? DEFAULT_GEMINI_FLEX_TIMEOUT_MS
     : DEFAULT_GEMINI_TIMEOUT_MS;
   const effectiveTimeoutMs = explicitTimeoutMs ?? defaultTimeoutForTier;
+  const effectiveMaxMarkdownChars = normalizeMaxMarkdownChars(maxMarkdownChars);
   const effectiveMaxRetries = Number.isFinite(maxRetries) && maxRetries >= 0
     ? Math.floor(maxRetries)
     : DEFAULT_GEMINI_MAX_RETRIES;
@@ -379,14 +428,23 @@ export function createGeminiFlashClient({
     sourceUrl = '',
     organizerName = '',
     venueName = '',
-    todayAwst = ''
+    todayAwst = '',
+    maxMarkdownChars: callMaxMarkdownChars
   } = {}) {
-    if (typeof markdown !== 'string' || !markdown.trim()) {
+    const cleanedMarkdown = stripMarkdownBoilerplate(markdown);
+    if (!cleanedMarkdown) {
       return { activities: [] };
     }
 
     const parsed = await generateStructuredJson({
-      prompt: buildExtractionPrompt({ markdown, sourceUrl, organizerName, venueName, todayAwst }),
+      prompt: buildExtractionPrompt({
+        markdown: cleanedMarkdown,
+        sourceUrl,
+        organizerName,
+        venueName,
+        todayAwst,
+        maxMarkdownChars: callMaxMarkdownChars ?? effectiveMaxMarkdownChars
+      }),
       responseSchema: ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
       contextLabel: sourceUrl || 'unknown'
     });
@@ -412,6 +470,7 @@ export function createGeminiFlashClient({
     model: cleanModel,
     serviceTier: effectiveServiceTier,
     timeoutMs: effectiveTimeoutMs,
+    maxMarkdownChars: effectiveMaxMarkdownChars,
     fallbackToStandard: effectiveFallbackToStandard,
     extractActivitiesFromMarkdown,
     reviewDuplicateActivityPairs
@@ -444,12 +503,14 @@ function parseOptionalBoolean(value) {
 export function createGeminiFlashClientFromEnv(env = process.env, overrides = {}) {
   const envTimeoutMs = parseOptionalNonNegativeNumber(env?.GEMINI_TIMEOUT_MS);
   const envFallback = parseOptionalBoolean(env?.GEMINI_FLEX_FALLBACK_TO_STANDARD);
+  const envMaxMarkdownChars = parseOptionalNonNegativeNumber(env?.GEMINI_MAX_MARKDOWN_CHARS);
   return createGeminiFlashClient({
     apiKey: env?.GEMINI_API_KEY,
     model: env?.GEMINI_FLASH_MODEL || DEFAULT_GEMINI_FLASH_MODEL,
     serviceTier: env?.GEMINI_SERVICE_TIER || DEFAULT_GEMINI_SERVICE_TIER,
     ...(envFallback !== undefined ? { fallbackToStandard: envFallback } : {}),
     ...(envTimeoutMs !== undefined ? { timeoutMs: envTimeoutMs } : {}),
+    ...(envMaxMarkdownChars !== undefined && envMaxMarkdownChars > 0 ? { maxMarkdownChars: envMaxMarkdownChars } : {}),
     ...overrides
   });
 }
