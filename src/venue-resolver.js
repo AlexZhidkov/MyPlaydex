@@ -5,9 +5,15 @@
  */
 
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
-import { matchOrganizerCandidate, matchVenueByNameOnly } from './entity-matcher.js';
+import {
+  matchOrganizerCandidate,
+  matchVenueByNameOnly,
+  reconcileListingWithCatalog,
+  stripVenueSubSpace
+} from './entity-matcher.js';
 import { encodeGeohash } from './geohash.js';
 import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
+import { sanitizeActivity } from './sanitizer.js';
 
 export const PERTH_CENTROID = { lat: -31.9505, lng: 115.8605 };
 export const MAX_PERTH_RADIUS_KM = 85;
@@ -253,6 +259,182 @@ function matchPerthCentroidFromText(text = '') {
   return null;
 }
 
+function buildHomeVenueRecord({ id = null, name, coordinates, geohash = null, google_place_id = null }) {
+  return {
+    id,
+    name,
+    coordinates,
+    ...(geohash ? { geohash } : {}),
+    ...(google_place_id ? { google_place_id } : {})
+  };
+}
+
+/**
+ * Resolves a parent Organizer's home Venue from explicit `organizer.venue` fields,
+ * `organizer.google_place_id`, exact `organizer.name` catalog match, or
+ * `google_place_id`-only fallback coordinates.
+ *
+ * @param {object | null | undefined} organizer
+ * @param {Array<object>} [venuesCatalog=[]]
+ * @returns {object | null}
+ */
+function resolveOrganizerHomeVenue(organizer, venuesCatalog = []) {
+  if (!organizer || typeof organizer !== 'object') return null;
+
+  const venue = organizer.venue && typeof organizer.venue === 'object' ? organizer.venue : null;
+  const id = (typeof venue?.id === 'string' && venue.id.trim())
+    || (typeof organizer.venue_id === 'string' && organizer.venue_id.trim())
+    || null;
+  const name = (typeof venue?.name === 'string' && venue.name.trim())
+    || (typeof organizer.venue_name === 'string' && organizer.venue_name.trim())
+    || '';
+  const coords = venue?.coordinates || organizer.coordinates || null;
+  const orgPlaceId = typeof organizer.google_place_id === 'string' ? organizer.google_place_id.trim() : '';
+
+  if (id && name && isValidCoords(coords)) {
+    return buildHomeVenueRecord({
+      id,
+      name,
+      coordinates: coords,
+      geohash: venue?.geohash,
+      google_place_id: venue?.google_place_id || orgPlaceId || null
+    });
+  }
+
+  if (orgPlaceId && Array.isArray(venuesCatalog) && venuesCatalog.length > 0) {
+    const placeMatch = venuesCatalog.find(
+      (v) => v?.google_place_id === orgPlaceId && isValidCoords(v.coordinates)
+    );
+    if (placeMatch) {
+      return buildHomeVenueRecord(placeMatch);
+    }
+  }
+
+  const orgName = typeof organizer.name === 'string' ? organizer.name.trim() : '';
+  if (orgName && Array.isArray(venuesCatalog) && venuesCatalog.length > 0) {
+    const nameMatch = matchVenueByNameOnly(orgName, venuesCatalog);
+    if (nameMatch.status === 'matched' && isValidCoords(nameMatch.candidate?.coordinates)) {
+      return buildHomeVenueRecord(nameMatch.candidate);
+    }
+  }
+
+  if (orgPlaceId && orgName && isValidCoords(coords)) {
+    return buildHomeVenueRecord({
+      id: null,
+      name: orgName,
+      coordinates: coords,
+      geohash: organizer.geohash,
+      google_place_id: orgPlaceId
+    });
+  }
+
+  return null;
+}
+
+function resolveExplicitCoordinatesOrOutOfRegion(raw = {}) {
+  const { hasExplicit, coords: explicitCoords } = extractRawCoordinates(raw);
+  if (hasExplicit) {
+    return explicitCoords && isWithinPerthRadius(explicitCoords)
+      ? resolvedVenueResult(explicitCoords)
+      : { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
+  }
+
+  if (detectOutOfRegionLocation(raw).outOfRegion) {
+    return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
+  }
+
+  return null;
+}
+
+function resolvedVenueOverrideResult(candidate, fallbackReviewReason = null) {
+  const { geohash, venueOverride } = buildVenueOverride(candidate);
+  return resolvedVenueResult(candidate.coordinates, {
+    geohash,
+    venueOverride,
+    fallbackReviewReason
+  });
+}
+
+function buildCombinedLocationText(raw = {}) {
+  return [
+    raw.location_text,
+    raw.address,
+    raw.suburb,
+    raw.venue?.address,
+    raw.venue_name,
+    raw.venue?.name,
+    raw.description,
+    raw.title
+  ].filter(Boolean).join(' ');
+}
+
+function buildVenueOverride(candidate, fallbackGeohash = null) {
+  const geohash = candidate.geohash || fallbackGeohash || encodeGeohash(candidate.coordinates.lat, candidate.coordinates.lng, 9);
+  return {
+    geohash,
+    venueOverride: {
+      id: candidate.id ?? null,
+      name: candidate.name,
+      coordinates: candidate.coordinates,
+      geohash,
+      google_place_id: candidate.google_place_id || null
+    }
+  };
+}
+
+function resolveCatalogVenueMatch(raw, venuesCatalog, suppliedFallback) {
+  const venueName = String(raw.venue_name || raw.venue?.name || '').trim();
+  if (!venueName) return null;
+
+  const nameMatch = matchVenueByNameOnly(venueName, venuesCatalog);
+  if (!nameMatch.candidate || !nameMatch.candidate.coordinates) {
+    return null;
+  }
+
+  if (!isWithinPerthRadius(nameMatch.candidate.coordinates)) {
+    return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
+  }
+
+  if (!isNameOnlyVenueMatchGeographicallyConsistent(nameMatch.candidate.coordinates, raw, suppliedFallback)) {
+    return null;
+  }
+
+  const { geohash, venueOverride } = buildVenueOverride(nameMatch.candidate);
+  return resolvedVenueResult(nameMatch.candidate.coordinates, {
+    geohash,
+    venueOverride,
+    fallbackReviewReason: nameMatch.status === 'uncertain' ? 'uncertain_venue_match' : null
+  });
+}
+
+function resolveCentroidFallback(raw, { suppliedFallback = null, parentOrganizer = null, organizersCatalog = [] } = {}) {
+  const centroid = matchPerthCentroidFromText(buildCombinedLocationText(raw));
+  if (centroid) {
+    return resolvedVenueResult(
+      { lat: centroid.lat, lng: centroid.lng },
+      { fallbackReviewReason: 'unmatched_venue' }
+    );
+  }
+
+  if (suppliedFallback && isWithinPerthRadius(suppliedFallback)) {
+    return resolvedVenueResult(
+      { lat: suppliedFallback.lat, lng: suppliedFallback.lng },
+      { fallbackReviewReason: 'unmatched_venue' }
+    );
+  }
+
+  const organizerName = raw.organizer?.name || raw.organizer_name || '';
+  const matchedOrg = parentOrganizer || (organizerName
+    ? matchOrganizerCandidate({ name: organizerName }, organizersCatalog).candidate
+    : null);
+  const orgCoords = matchedOrg?.coordinates || matchedOrg?.venue?.coordinates || null;
+  if (orgCoords && isWithinPerthRadius(orgCoords)) {
+    return resolvedVenueResult(orgCoords, { fallbackReviewReason: 'unmatched_venue' });
+  }
+
+  return null;
+}
+
 /**
  * Resolves an Activity's Venue metadata and Greater Perth coordinates via the 4-step chain:
  * 1. Explicit coordinates within Greater Perth
@@ -272,78 +454,24 @@ export function resolveActivityVenueAndCoordinates(raw = {}, options = {}) {
     fallbackCentroid = null
   } = options;
 
-  // Step 1: Explicit coordinates within Greater Perth
-  const { hasExplicit, coords: explicitCoords } = extractRawCoordinates(raw);
-  if (hasExplicit) {
-    return explicitCoords && isWithinPerthRadius(explicitCoords)
-      ? resolvedVenueResult(explicitCoords)
-      : { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
-  }
-
-  if (detectOutOfRegionLocation(raw).outOfRegion) {
-    return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
+  // Step 1: Explicit coordinates within Greater Perth & out-of-Region structured fields
+  const explicitOrOutOfRegion = resolveExplicitCoordinatesOrOutOfRegion(raw);
+  if (explicitOrOutOfRegion) {
+    return explicitOrOutOfRegion;
   }
 
   const suppliedFallback = raw.fallbackCentroid || raw.fallback_centroid || fallbackCentroid;
 
   // Step 2: Normalized Venue name/slug lookup against /venues catalog
-  const venueName = raw.venue_name || raw.venue?.name || '';
-  const nameMatch = matchVenueByNameOnly(venueName, venuesCatalog);
-  if (nameMatch.candidate && nameMatch.candidate.coordinates) {
-    if (!isWithinPerthRadius(nameMatch.candidate.coordinates)) {
-      return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
-    }
-    if (isNameOnlyVenueMatchGeographicallyConsistent(nameMatch.candidate.coordinates, raw, suppliedFallback)) {
-      const resolvedGeohash = nameMatch.candidate.geohash ||
-        encodeGeohash(nameMatch.candidate.coordinates.lat, nameMatch.candidate.coordinates.lng, 9);
-      return resolvedVenueResult(nameMatch.candidate.coordinates, {
-        geohash: resolvedGeohash,
-        venueOverride: {
-          id: nameMatch.candidate.id,
-          name: nameMatch.candidate.name,
-          coordinates: nameMatch.candidate.coordinates,
-          geohash: resolvedGeohash,
-          google_place_id: nameMatch.candidate.google_place_id || null
-        },
-        fallbackReviewReason: nameMatch.status === 'uncertain' ? 'uncertain_venue_match' : null
-      });
-    }
+  const catalogMatch = resolveCatalogVenueMatch(raw, venuesCatalog, suppliedFallback);
+  if (catalogMatch) {
+    return catalogMatch;
   }
 
-  // Step 3: Greater Perth suburb/postcode centroid lookup
-  const combinedText = [
-    raw.location_text,
-    raw.address,
-    raw.suburb,
-    raw.venue?.address,
-    raw.venue_name,
-    raw.venue?.name,
-    raw.description,
-    raw.title
-  ].filter(Boolean).join(' ');
-  const centroid = matchPerthCentroidFromText(combinedText);
-  if (centroid) {
-    return resolvedVenueResult(
-      { lat: centroid.lat, lng: centroid.lng },
-      { fallbackReviewReason: 'unmatched_venue' }
-    );
-  }
-
-  // Step 4: Supplied fallback centroid (e.g. LGA centroid) or Organizer centroid
-  if (suppliedFallback && isWithinPerthRadius(suppliedFallback)) {
-    return resolvedVenueResult(
-      { lat: suppliedFallback.lat, lng: suppliedFallback.lng },
-      { fallbackReviewReason: 'unmatched_venue' }
-    );
-  }
-
-  const organizerName = raw.organizer?.name || raw.organizer_name || '';
-  const matchedOrg = parentOrganizer || (organizerName
-    ? matchOrganizerCandidate({ name: organizerName }, organizersCatalog).candidate
-    : null);
-  const orgCoords = matchedOrg?.coordinates || matchedOrg?.venue?.coordinates || null;
-  if (orgCoords && isWithinPerthRadius(orgCoords)) {
-    return resolvedVenueResult(orgCoords, { fallbackReviewReason: 'unmatched_venue' });
+  // Step 3 & 4: Greater Perth suburb/postcode centroid or supplied/Organizer centroid fallback
+  const fallbackMatch = resolveCentroidFallback(raw, { suppliedFallback, parentOrganizer, organizersCatalog });
+  if (fallbackMatch) {
+    return fallbackMatch;
   }
 
   return { outOfArea: true, outOfRegionReason: 'unresolved' };
@@ -378,4 +506,150 @@ export function applyVenueResolution(reconciled, resolved, sanitizedVenue = null
     }
   }
   return reconciled;
+}
+
+/**
+ * Creates a stateful Venue resolver scoped to a single ingestion run.
+ *
+ * @param {object} [params={}]
+ * @param {Array<object>} [params.venuesCatalog=[]]
+ * @param {Array<object>} [params.organizersCatalog=[]]
+ * @param {{ lookupVenue: Function } | null} [params.placesVenueLookup=null]
+ * @returns {{ resolveActivity: Function, getCreatedVenues: Function }}
+ */
+export function createVenueResolver({
+  venuesCatalog = [],
+  organizersCatalog = [],
+  placesVenueLookup = null
+} = {}) {
+  const internalVenuesCatalog = Array.isArray(venuesCatalog) ? [...venuesCatalog] : [];
+  const internalOrganizersCatalog = Array.isArray(organizersCatalog) ? [...organizersCatalog] : [];
+  const createdVenuesById = new Map();
+
+  async function resolveActivity(rawActivity = {}, options = {}) {
+    const {
+      parentOrganizer = null,
+      fallbackCentroid = null,
+      sanitizeOptions = {}
+    } = options;
+
+    // Step 1: Explicit coordinates within Greater Perth & out-of-Region structured fields
+    let resolved = resolveExplicitCoordinatesOrOutOfRegion(rawActivity);
+    if (resolved?.outOfArea) {
+      return { status: 'out_of_region', reason: 'explicit_out_of_region', activity: null };
+    }
+
+    const suppliedFallback = rawActivity.fallbackCentroid || rawActivity.fallback_centroid || fallbackCentroid;
+    const rawVenueName = String(rawActivity.venue_name || rawActivity.venue?.name || '').trim();
+    let matchedHomeVenue = null;
+
+    // Step 2: Normalized Venue name/slug lookup against /venues catalog
+    if (!resolved) {
+      const catalogMatch = resolveCatalogVenueMatch(rawActivity, internalVenuesCatalog, suppliedFallback);
+      if (catalogMatch?.outOfArea) {
+        return { status: 'out_of_region', reason: 'explicit_out_of_region', activity: null };
+      }
+      if (catalogMatch) {
+        resolved = catalogMatch;
+      }
+    }
+
+    // Step 2b: Organizer home-Venue matching when parentOrganizer is supplied
+    if (!resolved && parentOrganizer) {
+      const homeVenue = resolveOrganizerHomeVenue(parentOrganizer, internalVenuesCatalog);
+      const matchesHomeVenueName = Boolean(
+        homeVenue &&
+        (!rawVenueName || stripVenueSubSpace(rawVenueName).toLowerCase() === stripVenueSubSpace(homeVenue.name).toLowerCase())
+      );
+      if (
+        matchesHomeVenueName &&
+        isWithinPerthRadius(homeVenue.coordinates) &&
+        isNameOnlyVenueMatchGeographicallyConsistent(homeVenue.coordinates, rawActivity, suppliedFallback)
+      ) {
+        resolved = resolvedVenueOverrideResult(homeVenue);
+        matchedHomeVenue = homeVenue;
+      }
+    }
+
+    // Step 3 & 4: Greater Perth suburb/postcode centroid or supplied/Organizer centroid fallback
+    if (!resolved) {
+      resolved = resolveCentroidFallback(rawActivity, {
+        suppliedFallback,
+        parentOrganizer,
+        organizersCatalog: internalOrganizersCatalog
+      });
+    }
+
+    // Step 5: Optional ADR 0020 Google Places lookup for unmatched Venues
+    if (
+      rawVenueName &&
+      placesVenueLookup?.lookupVenue &&
+      (!resolved || resolved.fallbackReviewReason === 'unmatched_venue')
+    ) {
+      const lookupResult = await placesVenueLookup.lookupVenue({
+        venueName: rawVenueName,
+        address: rawActivity.venue_address || rawActivity.address || rawActivity.venue?.address || '',
+        suburb: rawActivity.suburb || '',
+        title: rawActivity.title || '',
+        venuesCatalog: internalVenuesCatalog
+      });
+      if (lookupResult?.status === 'out_of_region') {
+        return { status: 'out_of_region', reason: 'explicit_out_of_region', activity: null };
+      }
+      if (lookupResult?.venue && isWithinPerthRadius(lookupResult.venue.coordinates)) {
+        const foundVenue = lookupResult.venue;
+        if (!internalVenuesCatalog.some(v => v && v.id === foundVenue.id)) {
+          internalVenuesCatalog.push(foundVenue);
+        }
+        if (lookupResult.isNew && foundVenue.id) {
+          createdVenuesById.set(foundVenue.id, foundVenue);
+        }
+        resolved = resolvedVenueOverrideResult(foundVenue);
+      }
+    }
+
+    if (!resolved) {
+      return { status: 'unresolved', reason: 'unresolved_coordinates', activity: null };
+    }
+
+    const hasExplicitOrganizer = Boolean(rawActivity.organizer || rawActivity.organizer_name);
+    const itemForSanitization = {
+      ...rawActivity,
+      coordinates: resolved.coordinates,
+      geohash: resolved.geohash,
+      ...(resolved.venueOverride ? { venue_name: resolved.venueOverride.name } : {}),
+      ...(!hasExplicitOrganizer && parentOrganizer
+        ? { organizer: { id: parentOrganizer.id, name: parentOrganizer.name } }
+        : {})
+    };
+
+    const sanitized = sanitizeActivity(itemForSanitization, sanitizeOptions);
+    const reconcileVenuesCatalog = matchedHomeVenue?.id && !internalVenuesCatalog.some(v => v && v.id === matchedHomeVenue.id)
+      ? [...internalVenuesCatalog, matchedHomeVenue]
+      : internalVenuesCatalog;
+    const reconcileOrganizersCatalog = parentOrganizer?.id && !internalOrganizersCatalog.some(o => o && o.id === parentOrganizer.id)
+      ? [...internalOrganizersCatalog, parentOrganizer]
+      : internalOrganizersCatalog;
+    const reconciled = reconcileListingWithCatalog(
+      sanitized,
+      { venuesCatalog: reconcileVenuesCatalog, organizersCatalog: reconcileOrganizersCatalog },
+      'activity'
+    );
+    applyVenueResolution(reconciled, resolved, sanitized.venue);
+    if (
+      resolved.venueOverride &&
+      !resolved.fallbackReviewReason &&
+      (reconciled.review_reason === 'unmatched_venue' || reconciled.review_reason === 'uncertain_venue_match')
+    ) {
+      reconciled.needs_review = false;
+      reconciled.review_reason = null;
+    }
+
+    return { status: 'resolved', activity: reconciled };
+  }
+
+  return {
+    resolveActivity,
+    getCreatedVenues: () => [...createdVenuesById.values()]
+  };
 }

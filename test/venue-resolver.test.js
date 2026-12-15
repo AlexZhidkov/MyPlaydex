@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { detectOutOfRegionLocation, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import {
+  createVenueResolver,
+  detectOutOfRegionLocation,
+  resolveActivityVenueAndCoordinates
+} from '../src/venue-resolver.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 test('Step 1: resolves explicit coordinates within Greater Perth and rejects out-of-area coordinates', () => {
@@ -240,4 +244,433 @@ test('Step 2 guard: rejects name-only /venues match when conflicting with suburb
   assert.equal(closeFallback.outOfArea, false);
   assert.equal(closeFallback.venueOverride?.id, 'venue_main_street_piazza_qd66d1');
   assert.equal(closeFallback.fallbackReviewReason, null);
+});
+
+test('createVenueResolver Slice 1: resolves explicit Greater Perth coordinates, rejects out-of-Region, and reports unresolved', async () => {
+  const resolver = createVenueResolver();
+
+  const resolved = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_explicit_1',
+    title: 'Perth Basketball',
+    organizer_name: 'Perth Hoops',
+    coordinates: { lat: -31.9505, lng: 115.8605 }
+  });
+  assert.equal(resolved.status, 'resolved');
+  assert.deepEqual(resolved.activity.venue.coordinates, { lat: -31.9505, lng: 115.8605 });
+  assert.equal(resolved.activity.venue.geohash.length, 9);
+  assert.deepEqual(resolver.getCreatedVenues(), []);
+
+  const outOfRegionCoords = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_sydney_coords',
+    title: 'Sydney Basketball',
+    coordinates: { lat: -33.8688, lng: 151.2093 }
+  });
+  assert.deepEqual(outOfRegionCoords, {
+    status: 'out_of_region',
+    reason: 'explicit_out_of_region',
+    activity: null
+  });
+
+  const outOfRegionText = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_bunbury_text',
+    title: 'Bunbury Netball',
+    address: 'Ocean Dr, Bunbury WA 6230'
+  });
+  assert.deepEqual(outOfRegionText, {
+    status: 'out_of_region',
+    reason: 'explicit_out_of_region',
+    activity: null
+  });
+
+  const unresolved = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_unresolved',
+    title: 'Mystery Session',
+    venue_name: 'Mystery Hall'
+  });
+  assert.deepEqual(unresolved, {
+    status: 'unresolved',
+    reason: 'unresolved_coordinates',
+    activity: null
+  });
+});
+
+test('createVenueResolver Slice 2: resolves catalog sub-space match, geographic consistency guard, centroids, and atomic review flags', async () => {
+  const venuesCatalog = [
+    {
+      id: 'venue_bendat_qd66hx',
+      name: 'Bendat Basketball Centre',
+      coordinates: { lat: -31.9412, lng: 115.7924 },
+      geohash: 'qd66hx123',
+      google_place_id: 'ChIJ_bendat'
+    },
+    {
+      id: 'venue_lords_subiaco',
+      name: 'Lords Recreation Centre Subiaco',
+      coordinates: { lat: -31.9463, lng: 115.8234 },
+      geohash: 'qd66hx456',
+      google_place_id: 'ChIJ_lords'
+    },
+    {
+      id: 'venue_main_street_piazza_qd66d1',
+      name: 'Main Street Piazza',
+      coordinates: { lat: -31.8942, lng: 115.7571 },
+      geohash: 'qd66d1gdz'
+    }
+  ];
+  const organizersCatalog = [
+    {
+      id: 'org_perth_club',
+      name: 'Perth Rowing Club',
+      coordinates: { lat: -31.9753, lng: 115.8978 }
+    }
+  ];
+
+  const resolver = createVenueResolver({ venuesCatalog, organizersCatalog });
+
+  // Sub-space qualifier stripped and matched cleanly
+  const subSpaceMatch = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_subspace',
+    title: 'Hoops Night',
+    organizer_name: 'Perth Rowing Club',
+    venue_name: 'Bendat Basketball Centre - Court 2'
+  });
+  assert.equal(subSpaceMatch.status, 'resolved');
+  assert.equal(subSpaceMatch.activity.venue.id, 'venue_bendat_qd66hx');
+  assert.equal(subSpaceMatch.activity.venue.name, 'Bendat Basketball Centre');
+  assert.equal(subSpaceMatch.activity.venue.google_place_id, 'ChIJ_bendat');
+  assert.equal(subSpaceMatch.activity.needs_review, false);
+  assert.equal(subSpaceMatch.activity.review_reason, null);
+
+  // Uncertain catalog match preserves uncertain_venue_match post-reconciliation
+  const uncertainMatch = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_uncertain',
+    title: 'Swim Session',
+    organizer_name: 'Perth Rowing Club',
+    venue_name: 'Lords Recreation Centre'
+  });
+  assert.equal(uncertainMatch.status, 'resolved');
+  assert.equal(uncertainMatch.activity.venue.id, 'venue_lords_subiaco');
+  assert.equal(uncertainMatch.activity.needs_review, true);
+  assert.equal(uncertainMatch.activity.review_reason, 'uncertain_venue_match');
+
+  // Geographic consistency guard rejects conflicting suburb and falls back to suburb centroid + unmatched_venue
+  const ellenbrook = getSuburbByPostcodeOrName('Ellenbrook');
+  const guardedFallback = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_guarded',
+      title: 'Twilight Market',
+      description: 'Festive magic in Ellenbrook.',
+      venue_name: 'Main Street Piazza',
+      organizer_name: 'Perth Rowing Club'
+    },
+    { fallbackCentroid: { lat: -31.8906, lng: 116.0028 } }
+  );
+  assert.equal(guardedFallback.status, 'resolved');
+  assert.deepEqual(guardedFallback.activity.venue.coordinates, { lat: ellenbrook.lat, lng: ellenbrook.lng });
+  assert.equal(guardedFallback.activity.venue.id, null);
+  assert.equal(guardedFallback.activity.needs_review, true);
+  assert.equal(guardedFallback.activity.review_reason, 'unmatched_venue');
+
+  // Fallback centroid when no suburb in text
+  const lgaCentroid = { lat: -31.8942, lng: 115.7571 };
+  const fromFallback = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_lga',
+      title: 'Craft Workshop',
+      venue_name: 'Community Room B',
+      organizer_name: 'Perth Rowing Club'
+    },
+    { fallbackCentroid: lgaCentroid }
+  );
+  assert.equal(fromFallback.status, 'resolved');
+  assert.deepEqual(fromFallback.activity.venue.coordinates, lgaCentroid);
+  assert.equal(fromFallback.activity.venue.id, null);
+  assert.equal(fromFallback.activity.review_reason, 'unmatched_venue');
+
+  // Organizer centroid fallback when no suburb or fallbackCentroid
+  const fromOrgCentroid = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_org_centroid',
+    title: 'Learn to Row',
+    venue_name: 'Boat Shed',
+    organizer_name: 'Perth Rowing Club'
+  });
+  assert.equal(fromOrgCentroid.status, 'resolved');
+  assert.deepEqual(fromOrgCentroid.activity.venue.coordinates, { lat: -31.9753, lng: 115.8978 });
+  assert.equal(fromOrgCentroid.activity.venue.id, null);
+  assert.equal(fromOrgCentroid.activity.review_reason, 'unmatched_venue');
+});
+
+test('createVenueResolver Slice 3: resolves Organizer home-Venue when parentOrganizer is supplied without overriding explicit different Venues', async () => {
+  const venuesCatalog = [
+    {
+      id: 'venue_place_matched',
+      name: 'Fremantle Leisure Centre',
+      coordinates: { lat: -32.0544, lng: 115.7517 },
+      geohash: 'qd6611111',
+      google_place_id: 'ChIJ_fremantle_lc'
+    },
+    {
+      id: 'venue_name_matched',
+      name: 'Wembley Golf Course',
+      coordinates: { lat: -31.9267, lng: 115.7889 },
+      geohash: 'qd6622222',
+      google_place_id: 'ChIJ_wembley_golf'
+    },
+    {
+      id: 'venue_other_hall',
+      name: 'Subiaco Community Hall',
+      coordinates: { lat: -31.948, lng: 115.826 },
+      geohash: 'qd6633333'
+    }
+  ];
+
+  const resolver = createVenueResolver({ venuesCatalog });
+
+  // 1. Explicit organizer.venue even when not present in venuesCatalog
+  const explicitOrgVenue = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_home_explicit',
+      title: 'Evening Karate'
+    },
+    {
+      parentOrganizer: {
+        id: 'org_karate',
+        name: 'Perth Karate Dojo',
+        venue: {
+          id: 'venue_dojo_external',
+          name: 'Perth Karate Dojo Hall',
+          coordinates: { lat: -31.94, lng: 115.85 },
+          geohash: 'qd6644444',
+          google_place_id: 'ChIJ_dojo_ext'
+        }
+      }
+    }
+  );
+  assert.equal(explicitOrgVenue.status, 'resolved');
+  assert.equal(explicitOrgVenue.activity.venue.id, 'venue_dojo_external');
+  assert.equal(explicitOrgVenue.activity.venue.name, 'Perth Karate Dojo Hall');
+  assert.equal(explicitOrgVenue.activity.venue.google_place_id, 'ChIJ_dojo_ext');
+  assert.equal(explicitOrgVenue.activity.organizer.id, 'org_karate');
+  assert.equal(explicitOrgVenue.activity.needs_review, false);
+  assert.equal(explicitOrgVenue.activity.review_reason, null);
+
+  // 2. organizer.google_place_id matching a catalog Venue
+  const placeIdHome = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_home_placeid',
+      title: 'Lap Swimming'
+    },
+    {
+      parentOrganizer: {
+        id: 'org_swim',
+        name: 'Fremantle Swim Club',
+        google_place_id: 'ChIJ_fremantle_lc'
+      }
+    }
+  );
+  assert.equal(placeIdHome.status, 'resolved');
+  assert.equal(placeIdHome.activity.venue.id, 'venue_place_matched');
+  assert.equal(placeIdHome.activity.venue.name, 'Fremantle Leisure Centre');
+  assert.equal(placeIdHome.activity.needs_review, false);
+
+  // 3. Exact organizer.name matching a catalog Venue
+  const nameHome = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_home_name',
+      title: 'Social Nine Holes'
+    },
+    {
+      parentOrganizer: {
+        id: 'org_golf',
+        name: 'Wembley Golf Course'
+      }
+    }
+  );
+  assert.equal(nameHome.status, 'resolved');
+  assert.equal(nameHome.activity.venue.id, 'venue_name_matched');
+  assert.equal(nameHome.activity.venue.name, 'Wembley Golf Course');
+  assert.equal(nameHome.activity.needs_review, false);
+
+  // 4. organizer.google_place_id-only fallback (no matching catalog Venue) -> id: null, no unmatched_venue flag
+  const placeOnlyHome = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_home_place_only',
+      title: 'Gymnastics Open Day'
+    },
+    {
+      parentOrganizer: {
+        id: 'org_gym',
+        name: 'Leederville Gymnastics',
+        google_place_id: 'ChIJ_gym_unlisted',
+        coordinates: { lat: -31.936, lng: 115.841 }
+      }
+    }
+  );
+  assert.equal(placeOnlyHome.status, 'resolved');
+  assert.equal(placeOnlyHome.activity.venue.id, null);
+  assert.equal(placeOnlyHome.activity.venue.name, 'Leederville Gymnastics');
+  assert.equal(placeOnlyHome.activity.venue.google_place_id, 'ChIJ_gym_unlisted');
+  assert.equal(placeOnlyHome.activity.needs_review, false);
+  assert.equal(placeOnlyHome.activity.review_reason, null);
+
+  // 5. Activity explicitly naming a different Venue is NOT overridden by parentOrganizer home-Venue
+  const explicitDifferentVenue = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_explicit_diff',
+      title: 'Away Workshop',
+      venue_name: 'Subiaco Community Hall'
+    },
+    {
+      parentOrganizer: {
+        id: 'org_swim',
+        name: 'Fremantle Swim Club',
+        google_place_id: 'ChIJ_fremantle_lc'
+      }
+    }
+  );
+  assert.equal(explicitDifferentVenue.status, 'resolved');
+  assert.equal(explicitDifferentVenue.activity.venue.id, 'venue_other_hall');
+  assert.equal(explicitDifferentVenue.activity.venue.name, 'Subiaco Community Hall');
+
+  // 6. Sub-space suffix on home-Venue name matches parentOrganizer.venue and inherits organizer.google_place_id
+  const subSpaceHomeVenue = await resolver.resolveActivity(
+    {
+      source: 'test_src',
+      source_id: 'act_home_subspace',
+      title: 'Morning Kata',
+      venue_name: 'Perth Karate Dojo Hall - Studio 2'
+    },
+    {
+      parentOrganizer: {
+        id: 'org_karate',
+        name: 'Perth Karate Dojo',
+        google_place_id: 'ChIJ_org_place_fallback',
+        venue: {
+          id: 'venue_dojo_external',
+          name: 'Perth Karate Dojo Hall',
+          coordinates: { lat: -31.94, lng: 115.85 }
+        }
+      }
+    }
+  );
+  assert.equal(subSpaceHomeVenue.status, 'resolved');
+  assert.equal(subSpaceHomeVenue.activity.venue.id, 'venue_dojo_external');
+  assert.equal(subSpaceHomeVenue.activity.venue.google_place_id, 'ChIJ_org_place_fallback');
+});
+
+test('createVenueResolver Slice 4: optional Google Places lookup tracks created Venues, reuses them in-run without mutating caller catalog, and handles out_of_region', async () => {
+  const existingVenue = {
+    id: 'venue_existing_dojo',
+    name: 'Existing Dojo',
+    coordinates: { lat: -31.951, lng: 115.861 },
+    geohash: 'qd66h1234',
+    google_place_id: 'ChIJ_existing_dojo'
+  };
+  const callerVenuesCatalog = [existingVenue];
+
+  const createdPlaceVenue = {
+    id: 'venue_ati_joondalup_qd66y1',
+    name: 'ATI Martial Arts Joondalup',
+    coordinates: { lat: -31.745, lng: 115.766 },
+    geohash: 'qd66y1abc',
+    google_place_id: 'ChIJ_ati_joondalup',
+    needs_review: true,
+    review_reason: 'crawler_created'
+  };
+
+  let lookupCalls = [];
+  const placesVenueLookup = {
+    async lookupVenue(args) {
+      lookupCalls.push(args);
+      if (args.venueName.includes('ATI Joondalup')) {
+        return { status: 'created', venue: createdPlaceVenue, isNew: true };
+      }
+      if (args.venueName.includes('Shogun Martial Arts Academy')) {
+        return { status: 'matched_existing', venue: existingVenue, isNew: false };
+      }
+      if (args.venueName.includes('Interstate Gym')) {
+        return { status: 'out_of_region', venue: null, isNew: false };
+      }
+      return { status: 'miss', venue: null, isNew: false };
+    }
+  };
+
+  const resolver = createVenueResolver({
+    venuesCatalog: callerVenuesCatalog,
+    placesVenueLookup
+  });
+
+  // 1. First unmatched Venue triggers Places lookup and creates a new Venue
+  const firstAti = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_ati_1',
+    title: 'Taekwondo Kids',
+    venue_name: 'ATI Joondalup - Floor 1',
+    suburb: 'Joondalup',
+    organizer_name: 'ATI Martial Arts'
+  });
+  assert.equal(firstAti.status, 'resolved');
+  assert.equal(firstAti.activity.venue.id, 'venue_ati_joondalup_qd66y1');
+  assert.equal(firstAti.activity.venue.name, 'ATI Martial Arts Joondalup');
+  assert.equal(firstAti.activity.venue.google_place_id, 'ChIJ_ati_joondalup');
+  assert.notEqual(firstAti.activity.review_reason, 'unmatched_venue');
+  assert.equal(lookupCalls.length, 1);
+  assert.equal(callerVenuesCatalog.length, 1, 'caller venuesCatalog must not be mutated');
+  assert.deepEqual(resolver.getCreatedVenues(), [createdPlaceVenue]);
+
+  // 2. Second Activity referencing the newly created Venue reuses it from internal catalog without another Places call
+  const secondAti = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_ati_2',
+    title: 'Taekwondo Adults',
+    venue_name: 'ATI Martial Arts Joondalup - Floor 2',
+    suburb: 'Joondalup',
+    organizer_name: 'ATI Martial Arts'
+  });
+  assert.equal(secondAti.status, 'resolved');
+  assert.equal(secondAti.activity.venue.id, 'venue_ati_joondalup_qd66y1');
+  assert.equal(lookupCalls.length, 1, 'second Activity should reuse created Venue without calling Places again');
+
+  // 3. Places matched_existing (isNew: false) resolves Venue without adding to getCreatedVenues()
+  const matchedExisting = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_existing_alias',
+    title: 'Karate Class',
+    venue_name: 'Shogun Martial Arts Academy',
+    suburb: 'Perth',
+    organizer_name: 'Perth Karate'
+  });
+  assert.equal(matchedExisting.status, 'resolved');
+  assert.equal(matchedExisting.activity.venue.id, 'venue_existing_dojo');
+  assert.equal(lookupCalls.length, 2);
+  assert.deepEqual(resolver.getCreatedVenues(), [createdPlaceVenue]);
+
+  // 4. Places out_of_region drops the Activity as out_of_region
+  const outOfRegion = await resolver.resolveActivity({
+    source: 'test_src',
+    source_id: 'act_interstate_places',
+    title: 'Guest Seminar',
+    venue_name: 'Interstate Gym',
+    organizer_name: 'Guest Club'
+  });
+  assert.deepEqual(outOfRegion, {
+    status: 'out_of_region',
+    reason: 'explicit_out_of_region',
+    activity: null
+  });
+  assert.equal(lookupCalls.length, 3);
 });
