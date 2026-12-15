@@ -146,9 +146,9 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
     };
 
     const geminiClient = {
-      async extractActivitiesFromMarkdown(payload) {
-        geminiCalls.push(payload);
-        if (payload.sourceUrl === pdfSeedUrl) {
+      async generateStructuredJson({ contextLabel, prompt }) {
+        geminiCalls.push({ sourceUrl: contextLabel, prompt });
+        if (contextLabel === pdfSeedUrl) {
           return {
             activities: [
               {
@@ -315,7 +315,7 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
     };
 
     const geminiClient = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         return {
           activities: [
             {

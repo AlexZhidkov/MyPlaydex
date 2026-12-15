@@ -703,12 +703,13 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
     options: { dryRun: true },
     geminiClient: {
       model: 'gemini-2.5-flash-lite',
-      async reviewDuplicateActivityPairs({ pairs }) {
+      async generateStructuredJson({ prompt }) {
+        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
         assert.equal(pairs.length, 1);
         return {
           verdicts: [
             {
-              pair_id: pairs[0].pairId,
+              pair_id: pairs[0].pair_id,
               verdict: 'duplicate',
               confidence: 'high',
               reason: 'Same Tuesday evening session at Loftus.'
@@ -736,7 +737,7 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
     options: { dryRun: false, noLlm: true },
     geminiClient: {
       model: 'gemini-3.1-flash-lite',
-      async reviewDuplicateActivityPairs() {
+      async generateStructuredJson() {
         llmCalled = true;
         return { verdicts: [] };
       }
@@ -753,11 +754,12 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
     options: { dryRun: false },
     geminiClient: {
       model: 'gemini-2.5-flash-lite',
-      async reviewDuplicateActivityPairs({ pairs }) {
+      async generateStructuredJson({ prompt }) {
+        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
         return {
           verdicts: [
             {
-              pair_id: pairs[0].pairId,
+              pair_id: pairs[0].pair_id,
               verdict: 'distinct',
               confidence: 'medium',
               reason: 'Different sport/activity despite same venue.'

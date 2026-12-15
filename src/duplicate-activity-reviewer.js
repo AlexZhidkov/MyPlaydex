@@ -13,9 +13,148 @@ import {
   isSuppressedDuplicatePair,
   mergeClusterPair
 } from './activity-deduplicator.js';
-import { buildDuplicatePairId, classifyGeminiError } from './gemini-flash-client.js';
+import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
 export const DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE = 10;
+
+export const DUPLICATE_REVIEW_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    verdicts: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          pair_id: { type: 'STRING' },
+          verdict: { type: 'STRING', enum: ['duplicate', 'distinct'] },
+          confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
+          reason: { type: 'STRING' }
+        },
+        required: ['pair_id', 'verdict', 'confidence', 'reason']
+      }
+    }
+  },
+  required: ['verdicts']
+};
+
+function compactValue(value) {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed ? trimmed : undefined;
+  }
+  if (Array.isArray(value)) {
+    const items = value.map(compactValue).filter(item => item !== undefined);
+    return items.length > 0 ? items : undefined;
+  }
+  if (typeof value === 'object') {
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      const compacted = compactValue(entry);
+      if (compacted !== undefined) {
+        result[key] = compacted;
+      }
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
+  }
+  return value;
+}
+
+export function summarizeActivityForDuplicateReview(activity = {}) {
+  const description = typeof activity.description === 'string'
+    ? activity.description.replace(/\s+/g, ' ').trim().slice(0, 400)
+    : null;
+
+  const scheduleSummary = activity.schedule
+    ? compactValue({
+        weekday: activity.schedule.weekday,
+        start_date: activity.schedule.start_date,
+        end_date: activity.schedule.end_date,
+        start_time: activity.schedule.start_time,
+        end_time: activity.schedule.end_time
+      })
+    : undefined;
+  const schedule = scheduleSummary || (activity.schedule?.recurrence && activity.schedule.recurrence !== 'none')
+    ? {
+        recurrence: activity.schedule.recurrence || 'none',
+        ...(scheduleSummary || {})
+      }
+    : undefined;
+
+  return compactValue({
+    id: activity.id,
+    title: activity.title,
+    description,
+    category: activity.category,
+    subcategory: activity.subcategory,
+    schedule,
+    venue: activity.venue
+      ? {
+          id: activity.venue.id,
+          name: activity.venue.name,
+          suburb: activity.venue.suburb,
+          address: activity.venue.address
+        }
+      : undefined,
+    organizer: activity.organizer
+      ? {
+          id: activity.organizer.id,
+          name: activity.organizer.name
+        }
+      : undefined,
+    cost: activity.cost
+      ? {
+          is_free: activity.cost.is_free,
+          description: activity.cost.description
+        }
+      : undefined,
+    demographics: activity.demographics,
+    source: activity.source,
+    source_url: activity.source_url
+  }) || {};
+}
+
+export function buildDuplicatePairId(activityId, candidateId) {
+  return `${activityId}::${candidateId}`;
+}
+
+export const DUPLICATE_REVIEW_SYSTEM_INSTRUCTION = [
+  'You are reviewing borderline duplicate Activity pairs for MyPlaydex (an amateur sports, fitness, cultural, and community activity discovery platform in Greater Perth, Western Australia).',
+  'Evaluate ONLY the stored Firestore fields provided in the user message. Do not assume or invent external page details.',
+  '',
+  'Rubric:',
+  '- Return verdict "duplicate" for:',
+  '  * Cross-source matches of the same Activity (e.g., listed on Eventbrite, Humanitix, Meetup, Facebook, council, venue, or organizer website).',
+  '  * The same event cross-posted or scraped under different Organizer records (e.g., identical specific title, date, and Venue/Online or shared base URL with differing tracking parameters).',
+  '  * Minor title, punctuation, or time/end-time wording variance for the same session at the same Venue.',
+  '  * A dated occurrence of the same weekly recurring Activity at the same Venue and time.',
+  '- Return verdict "distinct" for:',
+  '  * Different Venues, branches, campuses, or suburbs (e.g., different branch names or location-specific timetable URLs such as /timetables/joondalup vs /timetables/claremont), even when the title, schedule, or parent organization is the same.',
+  '  * Different skill levels (e.g., Beginner vs Intermediate/Advanced).',
+  '  * Different age groups (e.g., Kids/Juniors vs Adults/Seniors).',
+  '  * Different gender divisions (e.g., Men\'s vs Women\'s vs Mixed).',
+  '  * Concurrent multi-room, multi-court, or separate-class sessions at the same Venue.',
+  '  * Distinct dates of a multi-date series or separate sessions.',
+  '- Confidence tiers:',
+  '  * "high" or "medium": Stored fields clearly support "duplicate" or "distinct".',
+  '  * "low": Stored fields are sparse, truncated, or ambiguous so a human Admin should inspect the external links.',
+  '- Provide a concise 1-sentence reason for every pair.'
+].join('\n');
+
+function buildDuplicateReviewPrompt(pairs = []) {
+  const serializedPairs = pairs.map((pair, idx) => ({
+    pair_id: pair.pairId || buildDuplicatePairId(pair.activity?.id || idx, pair.candidate?.id || idx),
+    activity_a: summarizeActivityForDuplicateReview(pair.activity),
+    activity_b: summarizeActivityForDuplicateReview(pair.candidate)
+  }));
+
+  return [
+    'Pairs JSON:',
+    JSON.stringify(serializedPairs)
+  ].join('\n');
+}
 
 function hasExistingDuplicateReview(doc, candidate, activityId, candidateId) {
   return (
@@ -280,59 +419,86 @@ export async function reviewBorderlineDuplicatePairs({
   }
 
   const errors = [];
-  let circuitBreakerTripped = false;
-  let circuitBreakerReason = null;
+  const initialBreaker = geminiClient?.getCircuitBreakerState?.();
+  let circuitBreakerTripped = Boolean(initialBreaker?.tripped);
+  let circuitBreakerReason = initialBreaker?.reason ?? null;
 
-  for (const batch of chunkPairs(eligiblePairs, batchSize)) {
-    let response;
-    try {
-      response = await geminiClient.reviewDuplicateActivityPairs({ pairs: batch });
-      stats.batches += 1;
-    } catch (err) {
-      stats.failedBatches += 1;
-      const classification = classifyGeminiError(err);
-      errors.push({ message: err?.message || String(err), ...classification });
-      logger?.warn?.(
-        `[Dedupe LLM] Batch review failed (${classification.reason}): ${err?.message || err}`
-      );
-      if (classification.tripCircuitBreaker) {
+  if (!circuitBreakerTripped) {
+    for (const batch of chunkPairs(eligiblePairs, batchSize)) {
+      const currentBreaker = geminiClient?.getCircuitBreakerState?.();
+      if (currentBreaker?.tripped) {
         circuitBreakerTripped = true;
-        circuitBreakerReason = classification.reason;
-        logger?.warn?.(
-          `[Dedupe LLM] Tripping circuit breaker (${classification.reason}); skipping remaining batches.`
-        );
+        circuitBreakerReason = currentBreaker.reason ?? circuitBreakerReason;
         break;
       }
-      continue;
-    }
 
-    const verdictsByPairId = new Map(
-      (Array.isArray(response?.verdicts) ? response.verdicts : [])
-        .filter(v => v && typeof v.pair_id === 'string')
-        .map(v => [v.pair_id, v])
-    );
+      let response;
+      try {
+        response = await geminiClient.generateStructuredJson({
+          systemInstruction: DUPLICATE_REVIEW_SYSTEM_INSTRUCTION,
+          prompt: buildDuplicateReviewPrompt(batch),
+          responseSchema: DUPLICATE_REVIEW_RESPONSE_SCHEMA,
+          contextLabel: `duplicate-review (${batch.length} pairs)`
+        });
+        stats.batches += 1;
+      } catch (err) {
+        if (err?.code === GEMINI_CIRCUIT_OPEN_CODE) {
+          circuitBreakerTripped = true;
+          circuitBreakerReason = err.circuitBreakerReason || geminiClient?.getCircuitBreakerState?.()?.reason || circuitBreakerReason;
+          break;
+        }
 
-    const reviewedAt = now();
+        stats.failedBatches += 1;
+        const breakerAfterErr = geminiClient?.getCircuitBreakerState?.();
+        const tripped = Boolean(breakerAfterErr?.tripped || err?.circuitBreakerTripped);
+        const reason = breakerAfterErr?.reason || err?.circuitBreakerReason || 'transient_error';
+        errors.push({
+          message: err?.message || String(err),
+          status: err?.status ?? null,
+          tripCircuitBreaker: tripped,
+          reason
+        });
+        logger?.warn?.(
+          `[Dedupe LLM] Batch review failed (${reason}): ${err?.message || err}`
+        );
+        if (tripped) {
+          circuitBreakerTripped = true;
+          circuitBreakerReason = reason;
+          logger?.warn?.(
+            `[Dedupe LLM] Circuit breaker active (${reason}); skipping remaining batches.`
+          );
+          break;
+        }
+        continue;
+      }
 
-    for (const pair of batch) {
-      const activityId = resolveLiveId(pair.activityId);
-      const candidateId = resolveLiveId(pair.candidateId);
-      if (!activityId || !candidateId || activityId === candidateId) continue;
+      const verdictsByPairId = new Map(
+        (Array.isArray(response?.verdicts) ? response.verdicts : [])
+          .filter(v => v && typeof v.pair_id === 'string')
+          .map(v => [v.pair_id, v])
+      );
 
-      const doc = state.catalogById.get(activityId);
-      const candidate = state.catalogById.get(candidateId);
-      if (!doc || !candidate) continue;
+      const reviewedAt = now();
 
-      const verdictObj = verdictsByPairId.get(pair.pairId);
-      const verdict = verdictObj?.verdict;
-      const confidence = verdictObj?.confidence;
-      const reason = typeof verdictObj?.reason === 'string' ? verdictObj.reason.trim() : '';
+      for (const pair of batch) {
+        const activityId = resolveLiveId(pair.activityId);
+        const candidateId = resolveLiveId(pair.candidateId);
+        if (!activityId || !candidateId || activityId === candidateId) continue;
 
-      if (
-        (verdict !== 'duplicate' && verdict !== 'distinct') ||
-        (confidence !== 'high' && confidence !== 'medium' && confidence !== 'low')
-      ) {
-        stats.noVerdict += 1;
+        const doc = state.catalogById.get(activityId);
+        const candidate = state.catalogById.get(candidateId);
+        if (!doc || !candidate) continue;
+
+        const verdictObj = verdictsByPairId.get(pair.pairId);
+        const verdict = verdictObj?.verdict;
+        const confidence = verdictObj?.confidence;
+        const reason = typeof verdictObj?.reason === 'string' ? verdictObj.reason.trim() : '';
+
+        if (
+          (verdict !== 'duplicate' && verdict !== 'distinct') ||
+          (confidence !== 'high' && confidence !== 'medium' && confidence !== 'low')
+        ) {
+          stats.noVerdict += 1;
         pairResults.push(buildPairResult({ pairId: pair.pairId, doc, candidate, action: 'no_verdict' }));
         continue;
       }
@@ -369,6 +535,7 @@ export async function reviewBorderlineDuplicatePairs({
         }));
       }
     }
+  }
   }
 
   const finalClusters = [...baseClusters, ...state.llmClusters];
@@ -451,7 +618,7 @@ export async function reviewIngestionBorderlineDuplicates({
   const activeClient =
     !noLlm &&
     geminiClient &&
-    typeof geminiClient.reviewDuplicateActivityPairs === 'function'
+    typeof geminiClient.generateStructuredJson === 'function'
       ? geminiClient
       : null;
 

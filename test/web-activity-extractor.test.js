@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
+  ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION,
+  DEFAULT_MAX_MARKDOWN_CHARS,
   buildDeterministicSourceId,
   computeMarkdownContentHash,
   createWebActivityExtractor,
@@ -41,7 +44,7 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
 
   it('Seam 2: emits weekly recurrence (no start_date) for undated classes and discrete dated schedules for dated Activities, preserving confidence/start_time flags', async () => {
     const mockGeminiClient = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         return {
           activities: [
             {
@@ -181,7 +184,7 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
 
     const forwardedCalls = [];
     const mockGeminiClient = {
-      async extractActivitiesFromMarkdown(params) {
+      async generateStructuredJson(params) {
         forwardedCalls.push(params);
         return {
           activities: [
@@ -210,7 +213,7 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     });
 
     assert.equal(forwardedCalls.length, 1);
-    assert.equal(forwardedCalls[0].venueName, 'RAC Arena');
+    assert.ok(forwardedCalls[0].prompt.includes('Venue: RAC Arena'));
     assert.equal(extracted.length, 1);
     assert.equal(extracted[0].source, 'venue_website');
     assert.equal(extracted[0].source_url, 'https://www.ticketmaster.com.au/event/12345');
@@ -239,7 +242,7 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     let geminiCalls = 0;
     let currentTitle = 'Tuesday Badminton';
     const mockGeminiClient = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         geminiCalls += 1;
         return {
           activities: [
@@ -398,8 +401,8 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
       markdown: rawMarkdown,
       scrapedUrl,
       geminiClient: {
-        async extractActivitiesFromMarkdown({ markdown }) {
-          receivedMarkdown.push(markdown);
+        async generateStructuredJson({ prompt }) {
+          receivedMarkdown.push(prompt.split('\nMarkdown:\n')[1]);
           return { activities: [] };
         }
       },
@@ -462,13 +465,17 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     assert.equal(venueItems[0]._detailUrl, 'https://perthconcerthall.com.au/shows/summer');
   });
 
-  it('Seam 7: createWebActivityExtractor short-circuits on JSON-LD, supports custom fallback hooks, and trips per-run Gemini circuit breaker', async () => {
+  it('Seam 7: createWebActivityExtractor short-circuits on JSON-LD, supports custom fallback hooks, and skips when Gemini circuit breaker trips', async () => {
     let geminiCalls = 0;
+    let breaker = { tripped: false, reason: null, status: null };
     const extractor = createWebActivityExtractor({
       now,
       logger: { warn() {} },
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        getCircuitBreakerState() {
+          return { ...breaker };
+        },
+        async generateStructuredJson() {
           geminiCalls += 1;
           if (geminiCalls === 1) {
             return {
@@ -482,8 +489,11 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
               }]
             };
           }
+          breaker = { tripped: true, reason: 'quota_exceeded', status: 429 };
           const err = new Error('Gemini API HTTP 429: RESOURCE_EXHAUSTED');
           err.status = 429;
+          err.circuitBreakerTripped = true;
+          err.circuitBreakerReason = 'quota_exceeded';
           throw err;
         }
       }
@@ -538,5 +548,53 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
       llmCircuitBreakerTripped: true,
       llmCircuitBreakerReason: 'quota_exceeded'
     });
+  });
+
+  it('Seam 8 (Issues #61, #127, #128): owns extraction schema, stable systemInstruction, and maxMarkdownChars truncation', async () => {
+    const ticketUrlProp = ACTIVITY_EXTRACTION_RESPONSE_SCHEMA.properties.activities.items.properties.ticket_url;
+    assert.deepEqual(ticketUrlProp, { type: 'STRING', nullable: true });
+    assert.equal(ACTIVITY_EXTRACTION_RESPONSE_SCHEMA.properties.activities.items.required.includes('ticket_url'), false);
+    assert.equal(DEFAULT_MAX_MARKDOWN_CHARS, 16000);
+
+    const requests = [];
+    const mockClient = {
+      async generateStructuredJson(req) {
+        requests.push(req);
+        return { activities: [] };
+      }
+    };
+
+    const scheduleLine = 'Tuesday Badminton 19:00 - 21:00 at Loftus Recreation Centre';
+    await extractMarkdownActivitiesWithMeta({
+      markdown: `${scheduleLine}\n${'x'.repeat(25000)}`,
+      scrapedUrl: 'https://club-a.org.au/timetable',
+      organizer: { name: 'Perth Badminton Club' },
+      venueName: 'Loftus Recreation Centre',
+      geminiClient: mockClient,
+      now
+    });
+
+    await extractMarkdownActivitiesWithMeta({
+      markdown: `${scheduleLine}\n${'y'.repeat(1200)}`,
+      scrapedUrl: 'https://club-b.org.au/yoga',
+      maxMarkdownChars: 500,
+      geminiClient: mockClient,
+      now
+    });
+
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].systemInstruction, ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION);
+    assert.equal(requests[1].systemInstruction, ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION);
+    assert.match(requests[0].systemInstruction, /Extract scheduled, in-person Activities/);
+    assert.match(requests[0].systemInstruction, /ticket_url/);
+
+    assert.ok(requests[0].prompt.includes('Organizer: Perth Badminton Club'));
+    assert.ok(requests[0].prompt.includes('Venue: Loftus Recreation Centre'));
+    assert.equal(requests[0].prompt.includes('Rules:'), false);
+    assert.equal(requests[0].prompt.split('\nMarkdown:\n')[1].length, DEFAULT_MAX_MARKDOWN_CHARS);
+
+    assert.equal(requests[1].prompt.includes('Organizer:'), false);
+    assert.equal(requests[1].prompt.includes('Venue:'), false);
+    assert.equal(requests[1].prompt.split('\nMarkdown:\n')[1].length, 500);
   });
 });

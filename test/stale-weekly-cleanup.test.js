@@ -289,7 +289,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
     };
 
     const geminiClient = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         return {
           activities: [
             {
@@ -439,7 +439,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async scrape() { throw new Error('HTTP 503 Service Unavailable'); }
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown() { return { activities: [] }; }
+        async generateStructuredJson() { return { activities: [] }; }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'err.json')),
       dnsLookup: okDnsLookup,
@@ -456,7 +456,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async scrape() { return { markdown: 'Empty PDF page' }; }
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown() { return { activities: [] }; }
+        async generateStructuredJson() { return { activities: [] }; }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'empty.json')),
       dnsLookup: okDnsLookup,
@@ -473,7 +473,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async scrape() { return { markdown: '# Timetable\nAqua 9am' }; }
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown() { throw new Error('Gemini 429 rate limit'); }
+        async generateStructuredJson() { throw new Error('Gemini 429 rate limit'); }
       },
       cacheStore: createFileCacheStore(path.join(tmpDir, 'llm-err.json')),
       dnsLookup: okDnsLookup,
@@ -490,7 +490,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
         async scrape() { return { markdown: '# Timetable\nNew Zumba Wednesday 10am' }; }
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           return {
             activities: [
               {

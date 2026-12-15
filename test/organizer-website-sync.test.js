@@ -451,8 +451,12 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     };
 
     const geminiClient = {
-      async extractActivitiesFromMarkdown(payload) {
-        geminiCalls.push(payload);
+      async generateStructuredJson({ prompt, contextLabel }) {
+        geminiCalls.push({
+          markdown: prompt.split('\nMarkdown:\n')[1] || '',
+          contextLabel,
+          prompt
+        });
         return {
           activities: [
             {
@@ -557,7 +561,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
 
     // Only /timetable (0 JSON-LD) should invoke Gemini; /events (1 JSON-LD) must NOT invoke Gemini
     assert.equal(geminiCalls.length, 1);
-    assert.equal(geminiCalls[0].sourceUrl, 'https://badminton.org.au/timetable');
+    assert.equal(geminiCalls[0].contextLabel, 'https://badminton.org.au/timetable');
     assert.equal(summary.llmFallbackCalls, 1);
     assert.equal(summary.upsertedCount, 6);
 
@@ -1302,7 +1306,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers, venues }),
       firecrawlClient,
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           return {
             activities: [{
               title: 'Tuesday Social Tennis',
@@ -1433,7 +1437,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       }),
       firecrawlClient,
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           return { activities: [] };
         }
       },
@@ -1482,7 +1486,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: createMemoryAdapter({ organizers: organizers.slice(0, 2), venues }),
       firecrawlClient,
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           transientCalls += 1;
           if (transientCalls === 1) {
             const err = new Error('Gemini Flash HTTP 503: Service Unavailable');
@@ -1522,14 +1526,21 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     for (const authStatus of [401, 403]) {
       const authCache = createFileCacheStore(path.join(tmpDir, `auth-${authStatus}-cache.json`));
       let authCalls = 0;
+      let authBreaker = false;
       const authSummary = await runOrganizerWebsiteSync({
         adapter: createMemoryAdapter({ organizers, venues }),
         firecrawlClient,
         geminiClient: {
-          async extractActivitiesFromMarkdown() {
+          getCircuitBreakerState() {
+            return { tripped: authBreaker, reason: authBreaker ? 'auth_error' : null, status: authBreaker ? authStatus : null };
+          },
+          async generateStructuredJson() {
             authCalls += 1;
+            authBreaker = true;
             const err = new Error(`Gemini Flash HTTP ${authStatus}: Unauthorized`);
             err.status = authStatus;
+            err.circuitBreakerTripped = true;
+            err.circuitBreakerReason = 'auth_error';
             throw err;
           }
         },
@@ -1759,8 +1770,8 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter,
       firecrawlClient,
       geminiClient: {
-        async extractActivitiesFromMarkdown({ markdown }) {
-          seenMarkdown.push(markdown);
+        async generateStructuredJson({ prompt }) {
+          seenMarkdown.push(prompt.split('\nMarkdown:\n')[1] || '');
           return {
             activities: [{
               title: 'Social Badminton',
@@ -2461,7 +2472,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         async flushCache() {}
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           return {
             activities: [
               {
@@ -2562,8 +2573,8 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     };
 
     const geminiClient = {
-      async extractActivitiesFromMarkdown({ sourceUrl }) {
-        if (sourceUrl.includes('competitiveboxing')) {
+      async generateStructuredJson({ contextLabel }) {
+        if (contextLabel.includes('competitiveboxing')) {
           return {
             activities: [
               {
@@ -2661,7 +2672,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     };
 
     const orgGeminiClient = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         return {
           activities: [
             {
@@ -2735,7 +2746,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       adapter: pdfAdapter,
       firecrawlClient,
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           return {
             activities: [
               {
@@ -2831,7 +2842,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     };
 
     const geminiClient = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         geminiCalls += 1;
         return {
           activities: [
@@ -2978,8 +2989,8 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         async flushCache() {}
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown({ markdown }) {
-          geminiMarkdowns.push(markdown);
+        async generateStructuredJson({ prompt }) {
+          geminiMarkdowns.push(prompt.split('\nMarkdown:\n')[1] || '');
           return { activities: [] };
         }
       },
@@ -3015,8 +3026,8 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         async flushCache() {}
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown({ markdown }) {
-          geminiMarkdowns.push(markdown);
+        async generateStructuredJson({ prompt }) {
+          geminiMarkdowns.push(prompt.split('\nMarkdown:\n')[1] || '');
           return {
             activities: [
               {
@@ -3043,5 +3054,52 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(geminiMarkdowns[0].includes('hero.jpg'), false);
     assert.equal(geminiMarkdowns[0].includes('All rights reserved'), false);
     assert.ok(geminiMarkdowns[0].includes('Tuesday Social Row — Every Tuesday 06:00 - 07:30 at Kings Park'));
+  });
+
+  it('main honors --no-llm for Markdown extraction even when GEMINI_API_KEY is set', async () => {
+    const adapter = createMemoryAdapter({
+      organizers: [
+        {
+          id: 'org_nollm',
+          name: 'No LLM Club',
+          website: 'https://nollm-club.org.au/',
+          needs_review: false,
+          review_reason: null
+        }
+      ],
+      venues: []
+    });
+
+    let geminiFetchCalls = 0;
+    const summary = await main(
+      ['--dry-run', '--no-llm', '--max-domains=1'],
+      { GEMINI_API_KEY: 'test-key' },
+      {
+        adapter,
+        logger: { log() {}, warn() {}, error() {} },
+        dnsLookup: okDnsLookup,
+        cacheStore: { async read() { return null; }, async write() {}, async flush() {} },
+        fetchFn: async () => {
+          geminiFetchCalls += 1;
+          throw new Error('Gemini fetch must not be called when --no-llm is passed');
+        },
+        firecrawlClient: {
+          async checkHealth() { return { ok: true }; },
+          async map() { return ['https://nollm-club.org.au/classes']; },
+          async scrape(url) {
+            return {
+              url,
+              html: '<html><body><h1>Classes</h1></body></html>',
+              markdown: '# Classes\nEvery Tuesday 7pm',
+              links: []
+            };
+          }
+        }
+      }
+    );
+
+    assert.equal(summary.llmEnabled, false);
+    assert.equal(summary.llmCalls, 0);
+    assert.equal(geminiFetchCalls, 0);
   });
 });

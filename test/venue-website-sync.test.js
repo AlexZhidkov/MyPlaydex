@@ -291,8 +291,11 @@ describe('Major-Venue Calendar Sync (Issue #62)', () => {
     const geminiCalls = [];
 
     const fakeGemini = {
-      async extractActivitiesFromMarkdown(params) {
-        geminiCalls.push(params);
+      async generateStructuredJson({ prompt }) {
+        geminiCalls.push({
+          markdown: prompt.split('\nMarkdown:\n')[1] || '',
+          prompt
+        });
         return {
           activities: [
             {
@@ -349,8 +352,8 @@ describe('Major-Venue Calendar Sync (Issue #62)', () => {
     });
 
     assert.equal(geminiCalls.length, 1);
-    assert.equal(geminiCalls[0].venueName, 'Perth Convention and Exhibition Centre');
-    assert.equal(geminiCalls[0].organizerName, '');
+    assert.ok(geminiCalls[0].prompt.includes('Venue: Perth Convention and Exhibition Centre'));
+    assert.equal(geminiCalls[0].prompt.includes('Organizer:'), false);
     assert.equal(summary.llmFallbackCalls, 1);
     assert.equal(summary.extractedCount, 1);
     assert.equal(summary.upsertedCount, 1);
@@ -769,8 +772,8 @@ describe('Major-Venue Calendar Sync (Issue #62)', () => {
         async flushCache() {}
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown({ markdown }) {
-          geminiMarkdowns.push(markdown);
+        async generateStructuredJson({ prompt }) {
+          geminiMarkdowns.push(prompt.split('\nMarkdown:\n')[1] || '');
           return { activities: [] };
         }
       },
@@ -805,8 +808,8 @@ describe('Major-Venue Calendar Sync (Issue #62)', () => {
         async flushCache() {}
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown({ markdown }) {
-          geminiMarkdowns.push(markdown);
+        async generateStructuredJson({ prompt }) {
+          geminiMarkdowns.push(prompt.split('\nMarkdown:\n')[1] || '');
           return {
             activities: [
               {
@@ -1230,7 +1233,7 @@ describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {
     };
 
     const fakeGemini = {
-      async extractActivitiesFromMarkdown() {
+      async generateStructuredJson() {
         geminiCalls += 1;
         return {
           activities: [
@@ -1421,15 +1424,22 @@ describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {
       }
     });
 
+    let breakerTripped = false;
     const summary = await runVenueWebsiteSync({
       adapter: createMemoryAdapter(),
       firecrawlClient: rawFallbackClient,
       seeds: [racSeed, crownSeed],
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        getCircuitBreakerState() {
+          return { tripped: breakerTripped, reason: breakerTripped ? 'quota_exceeded' : null, status: breakerTripped ? 429 : null };
+        },
+        async generateStructuredJson() {
           geminiCalls += 1;
+          breakerTripped = true;
           const err = new Error('Gemini API HTTP 429: RESOURCE_EXHAUSTED');
           err.status = 429;
+          err.circuitBreakerTripped = true;
+          err.circuitBreakerReason = 'quota_exceeded';
           throw err;
         }
       },
@@ -1442,5 +1452,37 @@ describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {
     assert.equal(summary.llmCircuitBreakerReason, 'quota_exceeded');
     assert.equal(summary.rawHttpFallbackCalls, 1);
     assert.equal(summary.rawHttpFallbackSuccesses, 1);
+  });
+
+  it('main honors --no-llm for Markdown extraction even when GEMINI_API_KEY is set', async () => {
+    let geminiFetchCalls = 0;
+    const summary = await main(
+      ['--dry-run', '--no-llm', '--venue=rac-arena'],
+      { GEMINI_API_KEY: 'test-key' },
+      {
+        adapter: createMemoryAdapter(),
+        logger: { log() {}, warn() {}, error() {} },
+        cacheStore: { async read() { return null; }, async write() {}, async flush() {} },
+        detailCacheStore: { async read() { return null; }, async write() {}, async flush() {} },
+        fetchFn: async () => {
+          geminiFetchCalls += 1;
+          throw new Error('Gemini fetch must not be called when --no-llm is passed');
+        },
+        firecrawlClient: {
+          async checkHealth() { return { ok: true }; },
+          async scrape(url) {
+            return {
+              url,
+              html: '<html><body><h1>What\'s On</h1></body></html>',
+              markdown: '# Upcoming Shows\nDec 15 7pm',
+              links: []
+            };
+          }
+        }
+      }
+    );
+
+    assert.equal(summary.llmFallbackCalls, 0);
+    assert.equal(geminiFetchCalls, 0);
   });
 });

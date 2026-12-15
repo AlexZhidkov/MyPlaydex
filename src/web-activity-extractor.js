@@ -13,12 +13,97 @@ import {
   parseActivityCost,
   resolvePerthCoordinates
 } from './crawlers/eventbrite-parser.js';
-import { classifyGeminiError } from './gemini-flash-client.js';
-import { normalizeSport, parseSchedule } from './sanitizer.js';
+import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
+import { CANONICAL_CATEGORIES, normalizeSport, parseSchedule } from './sanitizer.js';
 
 export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
 export const DEFAULT_WEBSITE_SOURCE = 'organizer_website';
 export const MARKDOWN_CACHE_KEY_PREFIX = 'markdown_extraction|';
+export const DEFAULT_MAX_MARKDOWN_CHARS = 16000;
+
+export const ACTIVITY_EXTRACTION_RESPONSE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    activities: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          title: { type: 'STRING' },
+          description: { type: 'STRING', nullable: true },
+          category: { type: 'STRING', enum: [...CANONICAL_CATEGORIES] },
+          weekday: {
+            type: 'STRING',
+            nullable: true,
+            enum: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+          },
+          start_date: { type: 'STRING', nullable: true },
+          end_date: { type: 'STRING', nullable: true },
+          start_time: { type: 'STRING', nullable: true },
+          end_time: { type: 'STRING', nullable: true },
+          venue_name: { type: 'STRING', nullable: true },
+          address: { type: 'STRING', nullable: true },
+          cost_description: { type: 'STRING', nullable: true },
+          is_free: { type: 'BOOLEAN', nullable: true },
+          ticket_url: { type: 'STRING', nullable: true },
+          detail_url: { type: 'STRING', nullable: true },
+          is_noise: { type: 'BOOLEAN' },
+          noise_reason: { type: 'STRING', nullable: true },
+          confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] }
+        },
+        required: ['title', 'is_noise', 'confidence']
+      }
+    }
+  },
+  required: ['activities']
+};
+
+export const ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION = [
+  'Extract scheduled, in-person Activities (social sports, fitness classes, cultural performances, family activities, workshops, community gatherings) in Greater Perth, Western Australia from the scraped Markdown provided in the user message.',
+  '',
+  'Rules:',
+  '- Only extract real, scheduled in-person activities with either an explicit calendar date (start_date as YYYY-MM-DD) OR a recurring weekly weekday (weekday as Sunday..Saturday with start_date null).',
+  '- For undated recurring weekly timetable classes, set weekday (e.g. "Tuesday") and leave start_date and end_date as null.',
+  '- For multi-row weekly timetables (tables or grouped-by-day class schedules), emit one separate activity entry per class session row with its specific weekday, start_time, end_time, and facility-level venue_name.',
+  '- Set venue_name to the building or facility name only (e.g. "ATI Martial Arts Joondalup" rather than "ATI Martial Arts Joondalup - Floor 1" or "Room B1, Kalamunda Christian School"); omit room, floor, mat, studio, or court suffixes from venue_name and put them in description if helpful. Never put a class title into venue_name.',
+  '- For dated Activities, set start_date (and end_date if multi-day) as YYYY-MM-DD in AWST.',
+  '- For multi-performance runs (multiple dates or session times on a show page), emit one separate dated activity entry per discrete performance date/time.',
+  '- Format start_time and end_time as 24-hour HH:mm when known, or null if missing.',
+  '- When the page includes a direct ticketing or booking checkout URL for an Activity (e.g. Ticketek, Ticketmaster, Moshtix, Eventbrite, Humanitix, Oztix, TryBooking), set ticket_url to that exact URL; otherwise set ticket_url to null.',
+  '- When an index listing links to a show detail page without a direct ticketing URL, set detail_url to that show detail URL; otherwise set detail_url to null.',
+  '- Mark is_noise: true (or omit) for AGMs, committee notices, job ads, volunteer recruitment, generic "contact us for private lessons" enquiries, or news articles without a scheduled session.',
+  '- Set confidence to "high", "medium", or "low" based on how clearly the schedule and venue are stated.'
+].join('\n');
+
+function normalizeMaxMarkdownChars(value) {
+  return Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : DEFAULT_MAX_MARKDOWN_CHARS;
+}
+
+function buildExtractionPrompt({
+  markdown,
+  sourceUrl,
+  organizerName,
+  venueName,
+  todayAwst,
+  maxMarkdownChars = DEFAULT_MAX_MARKDOWN_CHARS
+}) {
+  const effectiveCap = normalizeMaxMarkdownChars(maxMarkdownChars);
+  const truncated = markdown.length > effectiveCap
+    ? markdown.slice(0, effectiveCap)
+    : markdown;
+
+  return [
+    `Today (AWST): ${todayAwst || 'unknown'}`,
+    `Source URL: ${sourceUrl || 'unknown'}`,
+    organizerName ? `Organizer: ${organizerName}` : null,
+    venueName ? `Venue: ${venueName}` : null,
+    '',
+    'Markdown:',
+    truncated
+  ].filter(line => line !== null).join('\n');
+}
 
 const HAS_SCHEDULE_CUE_REGEX = /\b(?:mon(?:day)?|tue(?:sday)?|wed(?:nesday)?|thu(?:rsday)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|\d{1,2}:\d{2}|\d{1,2}\s*(?:am|pm)|20\d{2}|ticket|tickets|book\s+now|register)\b/i;
 const SKIP_LINK_LINE_REGEX = /^\s*(?:[-*•]\s*)?\[(?:skip\s+to\s+(?:main\s+)?content|skip\s+navigation|back\s+to\s+top|top\s+of\s+page|jump\s+to\s+content)\]\([^)]*\)\s*$/i;
@@ -478,12 +563,19 @@ export async function extractMarkdownActivitiesWithMeta({
   refresh = false,
   force = false,
   writeCache = true,
+  maxMarkdownChars = DEFAULT_MAX_MARKDOWN_CHARS,
   now = new Date(),
   logger = console,
   throwOnError = false
 } = {}) {
   const cleanedMarkdown = stripMarkdownBoilerplate(markdown);
-  if (!geminiClient || typeof cleanedMarkdown !== 'string' || !cleanedMarkdown.trim() || !scrapedUrl) {
+  if (
+    !geminiClient
+    || typeof geminiClient.generateStructuredJson !== 'function'
+    || typeof cleanedMarkdown !== 'string'
+    || !cleanedMarkdown.trim()
+    || !scrapedUrl
+  ) {
     return {
       activities: [],
       cacheHit: false,
@@ -525,12 +617,18 @@ export async function extractMarkdownActivitiesWithMeta({
   }
 
   try {
-    const response = await geminiClient.extractActivitiesFromMarkdown({
-      markdown: cleanedMarkdown,
-      sourceUrl: scrapedUrl,
-      organizerName: organizer?.name || '',
-      venueName,
-      todayAwst
+    const response = await geminiClient.generateStructuredJson({
+      systemInstruction: ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION,
+      prompt: buildExtractionPrompt({
+        markdown: cleanedMarkdown,
+        sourceUrl: scrapedUrl,
+        organizerName: organizer?.name || '',
+        venueName,
+        todayAwst,
+        maxMarkdownChars
+      }),
+      responseSchema: ACTIVITY_EXTRACTION_RESPONSE_SCHEMA,
+      contextLabel: scrapedUrl || 'unknown'
     });
     const rawActivities = Array.isArray(response?.activities) ? response.activities : [];
 
@@ -802,14 +900,21 @@ export function createWebActivityExtractor({
   refresh = false,
   force = false,
   writeCache = true,
+  maxMarkdownChars = DEFAULT_MAX_MARKDOWN_CHARS,
   logger = console,
   logPrefix = '[Web Activity Extractor]'
 } = {}) {
   let llmFallbackCalls = 0;
   let llmSkippedUnchanged = 0;
   let llmFailures = 0;
-  let llmCircuitBreakerTripped = false;
-  let llmCircuitBreakerReason = null;
+
+  function readBreakerState() {
+    const state = geminiClient?.getCircuitBreakerState?.();
+    return {
+      tripped: Boolean(state?.tripped),
+      reason: state?.reason ?? null
+    };
+  }
 
   async function extractFromPage({
     html = '',
@@ -858,7 +963,7 @@ export function createWebActivityExtractor({
       };
     }
 
-    if (llmCircuitBreakerTripped) {
+    if (readBreakerState().tripped) {
       return {
         activities: jsonLdActivities,
         jsonLdActivities,
@@ -887,6 +992,7 @@ export function createWebActivityExtractor({
         refresh,
         force,
         writeCache: effectiveWriteCache,
+        maxMarkdownChars,
         now,
         logger,
         throwOnError: true
@@ -915,14 +1021,23 @@ export function createWebActivityExtractor({
         llmSkippedDueToCircuitBreaker: false
       };
     } catch (err) {
+      if (err?.code === GEMINI_CIRCUIT_OPEN_CODE) {
+        return {
+          activities: jsonLdActivities,
+          jsonLdActivities,
+          usedLlm: false,
+          cacheHit: false,
+          calledGemini: false,
+          llmFailed: false,
+          llmSkippedDueToCircuitBreaker: true
+        };
+      }
+
       llmFallbackCalls += 1;
       llmFailures += 1;
-      const classification = classifyGeminiError(err);
-      if (classification.tripCircuitBreaker && !llmCircuitBreakerTripped) {
-        llmCircuitBreakerTripped = true;
-        llmCircuitBreakerReason = classification.reason;
+      if (err?.circuitBreakerTripped || readBreakerState().tripped) {
         logger?.warn?.(
-          `${logPrefix} Tripping per-run Gemini Flash circuit breaker (${classification.reason}, HTTP ${classification.status}); skipping further LLM calls for this run.`
+          `${logPrefix} Gemini Flash circuit breaker active (${readBreakerState().reason || err?.circuitBreakerReason || 'unknown'}); skipping further LLM calls for this run.`
         );
       }
 
@@ -941,12 +1056,13 @@ export function createWebActivityExtractor({
   return {
     extractFromPage,
     getStats() {
+      const breaker = readBreakerState();
       return {
         llmFallbackCalls,
         llmSkippedUnchanged,
         llmFailures,
-        llmCircuitBreakerTripped,
-        llmCircuitBreakerReason
+        llmCircuitBreakerTripped: breaker.tripped,
+        llmCircuitBreakerReason: breaker.reason
       };
     }
   };

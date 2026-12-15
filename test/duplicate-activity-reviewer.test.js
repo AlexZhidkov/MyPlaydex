@@ -3,11 +3,14 @@ import { describe, it } from 'node:test';
 import { planActivityDeduplication } from '../src/activity-deduplicator.js';
 import { runCrawlerHarness } from '../src/crawler-runner.js';
 import {
+  DUPLICATE_REVIEW_RESPONSE_SCHEMA,
+  DUPLICATE_REVIEW_SYSTEM_INSTRUCTION,
+  buildDuplicatePairId,
   reviewBorderlineDuplicatePairs,
   reviewIngestionBorderlineDuplicates
 } from '../src/duplicate-activity-reviewer.js';
 import { runFacebookSync } from '../src/facebook-sync.js';
-import { buildDuplicatePairId } from '../src/gemini-flash-client.js';
+import { createGeminiFlashClient } from '../src/gemini-flash-client.js';
 import { runOrganizerWebsiteSync } from '../src/organizer-website-sync.js';
 import { runVenueWebsiteSync } from '../src/venue-website-sync.js';
 
@@ -172,7 +175,8 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
 
     const geminiClient = {
       model: 'gemini-2.5-flash-lite',
-      async reviewDuplicateActivityPairs({ pairs }) {
+      async generateStructuredJson({ prompt }) {
+        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
         assert.equal(pairs.length, 5);
         return {
           verdicts: [
@@ -285,7 +289,8 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
       activities,
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs({ pairs }) {
+        async generateStructuredJson({ prompt }) {
+          const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
           batchSizes.push(pairs.length);
           return { verdicts: [] };
         }
@@ -303,7 +308,8 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
       activities,
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs({ pairs }) {
+        async generateStructuredJson({ prompt }) {
+          const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
           recheckSizes.push(pairs.length);
           return { verdicts: [] };
         }
@@ -321,7 +327,7 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
       activities,
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           transientCalls += 1;
           if (transientCalls === 1) {
             const err = new Error('Gemini Flash HTTP 503: Unavailable');
@@ -339,18 +345,19 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
     assert.equal(transientRes.llmReview.stats.failedBatches, 1);
 
     let authCalls = 0;
+    const authClient = createGeminiFlashClient({
+      apiKey: 'test-key',
+      sleepFn: async () => {},
+      logger: { log() {}, warn() {}, error() {} },
+      fetchFn: async () => {
+        authCalls += 1;
+        return { ok: false, status: 401, async text() { return 'Unauthorized'; } };
+      }
+    });
     const authRes = await reviewBorderlineDuplicatePairs({
       plan: basePlan,
       activities,
-      geminiClient: {
-        model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
-          authCalls += 1;
-          const err = new Error('Gemini Flash HTTP 401: Unauthorized');
-          err.status = 401;
-          throw err;
-        }
-      },
+      geminiClient: authClient,
       recheck: true,
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -359,24 +366,101 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
     assert.equal(authRes.llmReview.circuitBreakerReason, 'auth_error');
 
     let quotaCalls = 0;
+    const quotaClient = createGeminiFlashClient({
+      apiKey: 'test-key',
+      maxRetries: 0,
+      sleepFn: async () => {},
+      logger: { log() {}, warn() {}, error() {} },
+      fetchFn: async () => {
+        quotaCalls += 1;
+        return { ok: false, status: 429, async text() { return 'Quota exceeded'; } };
+      }
+    });
     const quotaRes = await reviewBorderlineDuplicatePairs({
       plan: basePlan,
       activities,
-      geminiClient: {
-        model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
-          quotaCalls += 1;
-          const err = new Error('Gemini Flash HTTP 429: Quota exceeded');
-          err.status = 429;
-          throw err;
-        }
-      },
+      geminiClient: quotaClient,
       recheck: true,
       logger: { log() {}, warn() {}, error() {} }
     });
     assert.equal(quotaCalls, 1);
     assert.equal(quotaRes.llmReview.circuitBreakerTripped, true);
     assert.equal(quotaRes.llmReview.circuitBreakerReason, 'quota_exceeded');
+
+    // Cross-batch persistence: a second call with the already-tripped client must make 0 fetch calls
+    const secondPass = await reviewBorderlineDuplicatePairs({
+      plan: basePlan,
+      activities,
+      geminiClient: quotaClient,
+      recheck: true,
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(quotaCalls, 1);
+    assert.equal(secondPass.llmReview.circuitBreakerTripped, true);
+    assert.equal(secondPass.llmReview.circuitBreakerReason, 'quota_exceeded');
+  });
+
+  it('Seam 5 (Issues #127, #128): owns duplicate-review schema, stable systemInstruction, and compact pair serialization', async () => {
+    assert.deepEqual(DUPLICATE_REVIEW_RESPONSE_SCHEMA.properties.verdicts.items.properties.verdict.enum, ['duplicate', 'distinct']);
+    assert.deepEqual(DUPLICATE_REVIEW_RESPONSE_SCHEMA.properties.verdicts.items.properties.confidence.enum, ['high', 'medium', 'low']);
+
+    const requests = [];
+    const mockClient = {
+      model: 'gemini-3.1-flash-lite',
+      async generateStructuredJson(req) {
+        requests.push(req);
+        return { verdicts: [] };
+      }
+    };
+
+    const a1 = makeActivity({
+      id: 'act_1',
+      title: 'Tuesday Badminton',
+      description: '   ',
+      subcategory: '',
+      schedule: { recurrence: 'weekly', weekday: 'Tuesday', start_date: null, end_date: '', start_time: '19:00', end_time: null },
+      venue: { id: null, name: 'Loftus Rec Centre', suburb: 'Leederville', address: '' },
+      organizer: { id: null, name: '' },
+      cost: { is_free: false, description: '' },
+      demographics: { age_groups: [], skill_levels: [] }
+    });
+    const a2 = makeActivity({
+      id: 'act_2',
+      title: 'Tuesday Badminton Social',
+      schedule: {},
+      venue: null,
+      organizer: null,
+      cost: { is_free: null, description: null },
+      demographics: null
+    });
+
+    await reviewBorderlineDuplicatePairs({
+      plan: {
+        borderlinePairs: [{ activityId: 'act_1', candidateId: 'act_2' }],
+        activitiesToUpdate: [],
+        activityIdsToDelete: [],
+        clusters: [],
+        stats: {}
+      },
+      activities: [a1, a2],
+      geminiClient: mockClient,
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].systemInstruction, DUPLICATE_REVIEW_SYSTEM_INSTRUCTION);
+    assert.match(requests[0].systemInstruction, /You are reviewing borderline duplicate Activity pairs/);
+    assert.match(requests[0].systemInstruction, /Rubric:/);
+    assert.ok(requests[0].prompt.startsWith('Pairs JSON:\n'));
+    const jsonSection = requests[0].prompt.slice('Pairs JSON:\n'.length);
+    assert.equal(jsonSection.includes('\n'), false);
+    const [pair] = JSON.parse(jsonSection);
+    assert.equal(pair.pair_id, 'act_1::act_2');
+    assert.equal('description' in pair.activity_a, false);
+    assert.equal('organizer' in pair.activity_a, false);
+    assert.equal('demographics' in pair.activity_a, false);
+    assert.deepEqual(pair.activity_a.venue, { name: 'Loftus Rec Centre', suburb: 'Leederville' });
+    assert.equal('venue' in pair.activity_b, false);
   });
 });
 
@@ -409,7 +493,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       existingIds: ['humanitix_scarb'],
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           return {
             verdicts: [{
               pair_id: pairId,
@@ -462,7 +546,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       existingIds: ['eb_existing'],
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           return {
             verdicts: [{
               pair_id: pairId,
@@ -510,7 +594,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       existingIds: ['fb_persisted'],
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           return {
             verdicts: [{
               pair_id: pairId,
@@ -548,7 +632,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       existingIds: ['act_a'],
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           return {
             verdicts: [{
               pair_id: pairId,
@@ -571,7 +655,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
     assert.equal(result.llmReview.stats.flaggedForAdmin, 1);
   });
 
-  it('no-ops cleanly on null client, noLlm: true, client lacking reviewDuplicateActivityPairs, or API error', async () => {
+  it('no-ops cleanly on null client, noLlm: true, client lacking generateStructuredJson, or API error', async () => {
     const existing = makeActivity({ id: 'act_1' });
     const incoming = makeActivity({
       id: 'act_2',
@@ -595,7 +679,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       activitiesToUpsert: [incoming],
       catalog: [existing, incoming],
       geminiClient: {
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           called += 1;
           return { verdicts: [] };
         }
@@ -609,7 +693,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
     const resExtractionOnly = await reviewIngestionBorderlineDuplicates({
       activitiesToUpsert: [incoming],
       catalog: [existing, incoming],
-      geminiClient: { async extractActivitiesFromMarkdown() { return []; } },
+      geminiClient: { model: 'gemini-3.1-flash-lite' },
       logger: silentLogger
     });
     assert.equal(resExtractionOnly.activitiesToUpsert[0].review_reason, 'possible_duplicate');
@@ -619,7 +703,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       catalog: [existing, incoming],
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs() {
+        async generateStructuredJson() {
           const err = new Error('HTTP 503 Unavailable');
           err.status = 503;
           throw err;
@@ -692,7 +776,7 @@ describe('Inline LLM duplicate review integration across sync pipelines', () => 
         skipUrlVerification: true,
         geminiClient: {
           model: 'gemini-3.1-flash-lite',
-          async reviewDuplicateActivityPairs() {
+          async generateStructuredJson() {
             return {
               verdicts: [{
                 pair_id: pairId,
@@ -728,7 +812,7 @@ describe('Inline LLM duplicate review integration across sync pipelines', () => 
         skipUrlVerification: true,
         noLlm: true,
         geminiClient: {
-          async reviewDuplicateActivityPairs() {
+          async generateStructuredJson() {
             throw new Error('Should not be called when noLlm is true');
           }
         },
@@ -786,11 +870,12 @@ describe('Inline LLM duplicate review integration across sync pipelines', () => 
       },
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs({ pairs }) {
+        async generateStructuredJson({ prompt }) {
+          const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
           reviewCalls += 1;
           return {
             verdicts: pairs.map(p => ({
-              pair_id: p.pairId,
+              pair_id: p.pair_id,
               verdict: 'distinct',
               confidence: 'high',
               reason: 'Different shows.'
@@ -871,27 +956,28 @@ describe('Inline LLM duplicate review integration across sync pipelines', () => 
       },
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async extractActivitiesFromMarkdown() {
-          return {
-            activities: [{
-              title: 'Tuesday Pickleball Social',
-              category: 'sports',
-              weekday: 'Tuesday',
-              start_date: null,
-              end_date: null,
-              start_time: '19:45',
-              end_time: '21:15',
-              venue_name: 'Loftus Recreation Centre',
-              is_noise: false,
-              confidence: 'high'
-            }]
-          };
-        },
-        async reviewDuplicateActivityPairs({ pairs }) {
+        async generateStructuredJson({ systemInstruction, prompt }) {
+          if (systemInstruction?.includes('Extract scheduled, in-person Activities')) {
+            return {
+              activities: [{
+                title: 'Tuesday Pickleball Social',
+                category: 'sports',
+                weekday: 'Tuesday',
+                start_date: null,
+                end_date: null,
+                start_time: '19:45',
+                end_time: '21:15',
+                venue_name: 'Loftus Recreation Centre',
+                is_noise: false,
+                confidence: 'high'
+              }]
+            };
+          }
+          const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
           reviewCalls += 1;
           return {
             verdicts: pairs.map(p => ({
-              pair_id: p.pairId,
+              pair_id: p.pair_id,
               verdict: 'distinct',
               confidence: 'high',
               reason: 'Badminton vs Pickleball.'
@@ -964,11 +1050,12 @@ describe('Inline LLM duplicate review integration across sync pipelines', () => 
       fetchFn: async () => ({ ok: true, status: 200, text: async () => html }),
       geminiClient: {
         model: 'gemini-3.1-flash-lite',
-        async reviewDuplicateActivityPairs({ pairs }) {
+        async generateStructuredJson({ prompt }) {
+          const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
           reviewCalls += 1;
           return {
             verdicts: pairs.map(p => ({
-              pair_id: p.pairId,
+              pair_id: p.pair_id,
               verdict: 'distinct',
               confidence: 'high',
               reason: 'Basketball vs Netball.'

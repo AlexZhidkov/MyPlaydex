@@ -187,10 +187,11 @@ describe('createActivityIngestionCommitter', () => {
 
     const geminiClient = {
       model: 'gemini-test',
-      async reviewDuplicateActivityPairs({ pairs }) {
+      async generateStructuredJson({ prompt }) {
+        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
         return {
           verdicts: pairs.map(p => ({
-            pair_id: p.pairId,
+            pair_id: p.pair_id,
             verdict: 'duplicate',
             confidence: 'high',
             reason: 'Same Sunday pickleball session at Kings Park'

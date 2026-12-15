@@ -17,8 +17,7 @@ import {
   resolveDetailPageUrl
 } from '../src/venue-detail-fanout.js';
 import { extractVenueJsonLdActivities } from '../src/venue-website-sync.js';
-import { filterAndNormalizeGeminiActivities } from '../src/web-activity-extractor.js';
-import { ACTIVITY_EXTRACTION_RESPONSE_SCHEMA } from '../src/gemini-flash-client.js';
+import { ACTIVITY_EXTRACTION_RESPONSE_SCHEMA, filterAndNormalizeGeminiActivities } from '../src/web-activity-extractor.js';
 
 describe('Venue Detail Fan-Out (Issue #63)', () => {
   const crownSeed = {
@@ -346,7 +345,7 @@ describe('Venue Detail Fan-Out (Issue #63)', () => {
         }
       },
       geminiClient: {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           return {
             activities: [
               {
@@ -416,7 +415,7 @@ describe('Venue Detail Fan-Out (Issue #63)', () => {
         }
       };
       const geminiClient = {
-        async extractActivitiesFromMarkdown() {
+        async generateStructuredJson() {
           geminiCount += 1;
           return {
             activities: [
