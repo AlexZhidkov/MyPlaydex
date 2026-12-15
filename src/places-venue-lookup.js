@@ -316,8 +316,8 @@ export function createPlacesVenueLookup({
     const cacheKey = buildLookupCacheKey(cleanedName, suburb);
     const nowMs = getNowMs();
 
-    if (cacheStore && typeof cacheStore.get === 'function') {
-      const cached = await cacheStore.get(cacheKey);
+    if (cacheStore) {
+      const cached = await cacheStore.read(cacheKey);
       if (cached && typeof cached.checkedAt === 'number' && (nowMs - cached.checkedAt) < effectiveTtl) {
         stats.cacheHits += 1;
         if (cached.outOfRegion) {
@@ -416,8 +416,8 @@ export function createPlacesVenueLookup({
 
     const matchedPlace = best?.place || null;
     const isOutOfRegion = !matchedPlace && Boolean(outOfRegionMatch);
-    if (cacheStore && typeof cacheStore.set === 'function') {
-      await cacheStore.set(cacheKey, {
+    if (cacheStore) {
+      await cacheStore.write(cacheKey, {
         checkedAt: nowMs,
         query: textQuery,
         ...(isOutOfRegion ? { outOfRegion: true } : {}),
@@ -456,7 +456,11 @@ export function createPlacesVenueLookup({
   return {
     lookupVenue,
     getStats: () => ({ ...stats }),
-    flushCache: () => cacheStore?.flush?.()
+    async flushCache() {
+      if (cacheStore) {
+        await cacheStore.flush();
+      }
+    }
   };
 }
 
