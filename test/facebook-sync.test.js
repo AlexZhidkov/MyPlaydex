@@ -18,7 +18,7 @@ import {
   parseCliArgs,
   runFacebookSync
 } from '../src/facebook-sync.js';
-import { createFileCacheStore } from '../src/places-sync.js';
+import { createFileCacheStore } from '../src/file-cache.js';
 import { deriveFacebookEventsTabUrl } from '../src/url-utils.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 

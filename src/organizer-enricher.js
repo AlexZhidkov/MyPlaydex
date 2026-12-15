@@ -7,12 +7,10 @@
 
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveCliLogger } from './crawler-reporter.js';
+import { withCliRuntime } from './cli-runtime.js';
 import { DEFAULT_FACEBOOK_CACHE_PATH, isCachedFacebookNonEntity } from './facebook-sync.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { loadDotEnv } from './places-sync.js';
 import {
   isFacebookUrl,
   isGenericDirectoryFallbackUrl,
@@ -672,60 +670,52 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
  * @returns {Promise<object>} Enrichment summary report
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
-
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('organizer-enricher.log', argv, options, env);
-
-  logger.log?.(
-    `[Organizer Enricher] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh}, force: ${parsedArgs.force}, firecrawl: ${parsedArgs.firecrawlUrl ? 'enabled' : 'disabled'})`
-  );
-
-  let adapter = options.adapter;
-  let effectiveDryRun = parsedArgs.dryRun;
-
-  if (!adapter) {
-    const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-      requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-      useAdc: parsedArgs.useAdc,
-      projectId: parsedArgs.project
-    });
-    effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-    adapter = createFirestoreAdapter({
-      db: firestoreEnv.db,
-      dryRun: effectiveDryRun
-    });
-  }
-
-  const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_ORGANIZER_ENRICH_CACHE_PATH, { flushEvery: 25 });
-  const facebookCacheStore = options.facebookCacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH);
-  const firecrawlClient = options.firecrawlClient !== undefined
-    ? options.firecrawlClient
-    : (parsedArgs.firecrawlUrl
-        ? createFirecrawlClientFromEnv(env, {
-            baseUrl: parsedArgs.firecrawlUrl,
-            fetchFn: options.fetchFn,
-            logger
-          })
-        : null);
-
-  return runOrganizerEnricher({
-    adapter,
-    fetchFn: options.fetchFn,
-    cacheStore,
-    facebookCacheStore,
-    firecrawlClient,
-    options: {
-      organizer: parsedArgs.organizer,
-      limit: parsedArgs.limit,
-      dryRun: effectiveDryRun,
-      refresh: parsedArgs.refresh,
-      force: parsedArgs.force
+  return withCliRuntime(
+    {
+      logFile: 'organizer-enricher.log',
+      argv,
+      env,
+      options,
+      needsFirestore: true,
+      needsGemini: false,
+      defaultDryRun: false
     },
-    logger
-  });
+    async ({ logger, adapter, effectiveDryRun }) => {
+      const parsedArgs = parseCliArgs(argv, env);
+
+      logger.log?.(
+        `[Organizer Enricher] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh}, force: ${parsedArgs.force}, firecrawl: ${parsedArgs.firecrawlUrl ? 'enabled' : 'disabled'})`
+      );
+
+      const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_ORGANIZER_ENRICH_CACHE_PATH, { flushEvery: 25 });
+      const facebookCacheStore = options.facebookCacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH);
+      const firecrawlClient = options.firecrawlClient !== undefined
+        ? options.firecrawlClient
+        : (parsedArgs.firecrawlUrl
+            ? createFirecrawlClientFromEnv(env, {
+                baseUrl: parsedArgs.firecrawlUrl,
+                fetchFn: options.fetchFn,
+                logger
+              })
+            : null);
+
+      return runOrganizerEnricher({
+        adapter,
+        fetchFn: options.fetchFn,
+        cacheStore,
+        facebookCacheStore,
+        firecrawlClient,
+        options: {
+          organizer: parsedArgs.organizer,
+          limit: parsedArgs.limit,
+          dryRun: effectiveDryRun,
+          refresh: parsedArgs.refresh,
+          force: parsedArgs.force
+        },
+        logger
+      });
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

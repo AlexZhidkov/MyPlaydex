@@ -7,9 +7,8 @@
  */
 
 import { pathToFileURL } from 'node:url';
+import { withCliRuntime } from './cli-runtime.js';
 import { resolveCliLogger } from './crawler-reporter.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { loadDotEnv } from './places-sync.js';
 import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { detectOutOfRegionLocation } from './venue-resolver.js';
 
@@ -247,60 +246,61 @@ export async function runUnmatchedVenueAudit({
  * @returns {Promise<object>}
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  await loadDotEnv();
-  const logger = options.logger || console;
-  const parsedArgs = parseCliArgs(argv, env);
+  return withCliRuntime(
+    {
+      logFile: 'unmatched-venue-audit.log',
+      argv,
+      env,
+      options: {
+        ...options,
+        ...(options.logger === undefined ? { logger: console } : {})
+      },
+      needsFirestore: true,
+      needsGemini: false
+    },
+    async ({ logger, firestoreEnv, adapter, effectiveDryRun }) => {
+      const parsedArgs = parseCliArgs(argv, env);
 
-  const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-    requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-    useAdc: parsedArgs.useAdc,
-    projectId: parsedArgs.project
-  });
+      if (firestoreEnv && !firestoreEnv.db) {
+        logger.warn?.('[Unmatched Venue Audit] Firestore credentials are not configured; 0 Activities will be scanned.');
+      } else if (effectiveDryRun) {
+        logger.log?.('[Unmatched Venue Audit] Running in DRY-RUN mode (no Firestore records will be deleted).');
+      } else {
+        logger.log?.(`[Unmatched Venue Audit] Connected to Firestore project: ${firestoreEnv?.projectId || parsedArgs.project} (APPLY mode).`);
+      }
 
-  const effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
+      const placesVenueLookup = options.placesVenueLookup !== undefined
+        ? options.placesVenueLookup
+        : createPlacesVenueLookupFromEnv(env, {
+            maxLookupsPerRun: parsedArgs.maxLookups,
+            logger
+          });
 
-  if (!firestoreEnv.db) {
-    logger.warn?.('[Unmatched Venue Audit] Firestore credentials are not configured; 0 Activities will be scanned.');
-  } else if (effectiveDryRun) {
-    logger.log?.('[Unmatched Venue Audit] Running in DRY-RUN mode (no Firestore records will be deleted).');
-  } else {
-    logger.log?.(`[Unmatched Venue Audit] Connected to Firestore project: ${firestoreEnv.projectId} (APPLY mode).`);
-  }
+      if (!placesVenueLookup) {
+        logger.warn?.('[Unmatched Venue Audit] GOOGLE_PLACES_API_KEY is unset; only structured regional WA checks will run.');
+      }
 
-  const placesVenueLookup = options.placesVenueLookup !== undefined
-    ? options.placesVenueLookup
-    : createPlacesVenueLookupFromEnv(env, {
-        maxLookupsPerRun: parsedArgs.maxLookups,
+      const summary = await runUnmatchedVenueAudit({
+        adapter,
+        placesVenueLookup,
+        dryRun: effectiveDryRun,
+        source: parsedArgs.source,
         logger
       });
 
-  if (!placesVenueLookup) {
-    logger.warn?.('[Unmatched Venue Audit] GOOGLE_PLACES_API_KEY is unset; only structured regional WA checks will run.');
-  }
+      logger.log?.(formatAuditReport(summary));
 
-  const summary = await runUnmatchedVenueAudit({
-    adapter,
-    placesVenueLookup,
-    dryRun: effectiveDryRun,
-    source: parsedArgs.source,
-    logger
-  });
+      if ((summary.deleteResult?.failed ?? 0) > 0) {
+        const firstError = summary.deleteResult.errors?.[0];
+        throw new Error(
+          `Audit cleanup failed with ${summary.deleteResult.failed} failed Firestore deletions` +
+          (firstError ? `: ${firstError.message}` : '')
+        );
+      }
 
-  logger.log?.(formatAuditReport(summary));
-
-  if ((summary.deleteResult?.failed ?? 0) > 0) {
-    const firstError = summary.deleteResult.errors?.[0];
-    throw new Error(
-      `Audit cleanup failed with ${summary.deleteResult.failed} failed Firestore deletions` +
-      (firstError ? `: ${firstError.message}` : '')
-    );
-  }
-
-  return summary;
+      return summary;
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

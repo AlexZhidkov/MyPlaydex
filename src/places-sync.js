@@ -4,17 +4,15 @@
  * using cost-controlled Pro-tier fields, spatial de-overlapping, and local caching.
  */
 
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import { DEFAULT_LOG_DIR, resolveCliLogger } from './crawler-reporter.js';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { createFileCacheStore } from './file-cache.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
+import { createFirestoreAdapter } from './firestore-adapter.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import { normalizeSubcategories, sanitizeOrganizer, sanitizeVenue } from './sanitizer.js';
-
-export { createFileCacheStore };
 
 export const DEFAULT_PLACES_LOG_PATH = path.resolve(DEFAULT_LOG_DIR, 'places-sync.log');
 export const PLACES_NEARBY_SEARCH_URL = 'https://places.googleapis.com/v1/places:searchNearby';
@@ -368,32 +366,19 @@ export async function runPlacesSync({
  * @param {string} flag
  * @returns {string | undefined}
  */
-function getArgValue(argv, flag) {
-  const prefix = `--${flag}=`;
-  const match = argv.find(a => a.startsWith(prefix));
-  return match ? match.slice(prefix.length) : undefined;
-}
-
-/**
- * Parses CLI arguments for the Google Places sync CLI.
- *
- * @param {Array<string>} [argv=process.argv.slice(2)]
- * @param {object} [env=process.env]
- * @returns {object}
- */
 export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  const suburb = getArgValue(argv, 'suburb');
-  const rawEntity = getArgValue(argv, 'entity') || 'all';
+  const suburb = getCliFlagValue(argv, 'suburb');
+  const rawEntity = getCliFlagValue(argv, 'entity') || 'all';
   const entity = ['all', 'venues', 'organizers'].includes(rawEntity) ? rawEntity : 'all';
 
   const dryRun = argv.includes('--dry-run');
   const refresh = argv.includes('--refresh');
 
-  const rawLimit = getArgValue(argv, 'limit');
+  const rawLimit = getCliFlagValue(argv, 'limit');
   const limit = rawLimit ? parseInt(rawLimit, 10) : undefined;
 
   const useAdc = argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
-  const project = getArgValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex';
+  const project = getCliFlagValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex';
 
   return {
     suburb,
@@ -413,99 +398,49 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
  * @param {string} [envFilePath]
  * @param {object} [targetEnv=process.env]
  */
-export async function loadDotEnv(envFilePath = path.resolve(process.cwd(), '.env'), targetEnv = process.env) {
-  let content;
-  try {
-    content = await fs.readFile(envFilePath, 'utf8');
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      return;
-    }
-    throw err;
-  }
-
-  for (const rawLine of content.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) {
-      continue;
-    }
-
-    const eqIndex = line.indexOf('=');
-    if (eqIndex <= 0) {
-      continue;
-    }
-
-    const key = line.slice(0, eqIndex).trim();
-    if (!key) {
-      continue;
-    }
-
-    let value = line.slice(eqIndex + 1).trim();
-    if (
-      value.length >= 2 &&
-      ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))
-    ) {
-      value = value.slice(1, -1);
-    }
-
-    if (targetEnv[key] === undefined || targetEnv[key] === '') {
-      targetEnv[key] = value;
-    }
-  }
-}
-
-/**
- * Main entry point for the local Google Places sync CLI.
- *
- * @param {Array<string>} [argv=process.argv.slice(2)]
- * @param {object} [env=process.env]
- * @param {object} [options={}]
- * @returns {Promise<object>} Sync summary report
- */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
+  const args = Array.isArray(argv) ? argv : [];
+  const isDryRunArg = args.includes('--dry-run');
 
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('places-sync.log', argv, options, env);
-  logger.log?.(`[Places Sync] Initializing run (project: ${parsedArgs.project}, entity: ${parsedArgs.entity}, suburb: ${parsedArgs.suburb || 'all'}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh})`);
-  const apiKey = options.apiKey || env.GOOGLE_PLACES_API_KEY || '';
-
-  if (!apiKey && !options.fetchFn) {
-    throw new Error('Missing required environment variable: GOOGLE_PLACES_API_KEY');
-  }
-
-  const firestoreEnv = options.firestoreEnv || (parsedArgs.dryRun
-    ? { db: null, dryRun: true, projectId: parsedArgs.project }
-    : await initFirestoreFromEnv(env, {
-        requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-        useAdc: parsedArgs.useAdc,
-        projectId: parsedArgs.project
-      }));
-
-  const effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
-
-  const cacheStore = options.cacheStore || createFileCacheStore(undefined, { flushEvery: 25 });
-
-  return runPlacesSync({
-    adapter,
-    fetchFn: options.fetchFn,
-    apiKey,
-    cacheStore,
-    options: {
-      suburb: parsedArgs.suburb,
-      entity: parsedArgs.entity,
-      dryRun: effectiveDryRun,
-      refresh: parsedArgs.refresh,
-      limit: parsedArgs.limit
+  return withCliRuntime(
+    {
+      logFile: 'places-sync.log',
+      argv: args,
+      env,
+      options,
+      needsFirestore: !isDryRunArg,
+      needsGemini: false,
+      defaultDryRun: false
     },
-    logger
-  });
+    async ({ logger, adapter: runtimeAdapter, effectiveDryRun: runtimeDryRun }) => {
+      const parsedArgs = parseCliArgs(args, env);
+      logger.log?.(`[Places Sync] Initializing run (project: ${parsedArgs.project}, entity: ${parsedArgs.entity}, suburb: ${parsedArgs.suburb || 'all'}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh})`);
+      const apiKey = options.apiKey || env.GOOGLE_PLACES_API_KEY || '';
+
+      if (!apiKey && !options.fetchFn) {
+        throw new Error('Missing required environment variable: GOOGLE_PLACES_API_KEY');
+      }
+
+      const effectiveDryRun = isDryRunArg || runtimeDryRun;
+      const adapter = runtimeAdapter || createFirestoreAdapter({ db: null, dryRun: true });
+      const cacheStore = options.cacheStore || createFileCacheStore(undefined, { flushEvery: 25 });
+
+      return runPlacesSync({
+        adapter,
+        fetchFn: options.fetchFn,
+        apiKey,
+        cacheStore,
+        options: {
+          suburb: parsedArgs.suburb,
+          entity: parsedArgs.entity,
+          dryRun: effectiveDryRun,
+          refresh: parsedArgs.refresh,
+          limit: parsedArgs.limit
+        },
+        logger
+      });
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

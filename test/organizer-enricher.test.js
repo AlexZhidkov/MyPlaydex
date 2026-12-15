@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createFileCacheStore } from '../src/places-sync.js';
+import { createFileCacheStore } from '../src/file-cache.js';
 import { resolveOrganizerFacebookUrl } from '../src/url-utils.js';
 import {
   extractFacebookUrlFromFirecrawlResult,

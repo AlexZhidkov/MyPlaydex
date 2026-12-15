@@ -24,10 +24,7 @@ import {
 import { resolveCliLogger } from './crawler-reporter.js';
 import { runDripSyncPersistence } from './crawler-runner.js';
 import { createFileCacheStore } from './file-cache.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
-import { parseGeminiCliArgs } from './gemini-cli-options.js';
-import { loadDotEnv } from './places-sync.js';
+import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 
 export const DEFAULT_HUMANITIX_CACHE_PATH = path.resolve(process.cwd(), '.scratch/humanitix-sync-cache.json');
 export const HUMANITIX_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -37,35 +34,22 @@ export const DEFAULT_DELAY_MS = 3500;
 
 const defaultSleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
-function getArgValue(argv, flag) {
-  const prefix = `--${flag}=`;
-  const match = argv.find(a => a.startsWith(prefix));
-  return match ? match.slice(prefix.length) : undefined;
-}
-
 function parseIntArg(rawValue, fallback, min = 0) {
   if (rawValue === undefined) return fallback;
   const parsed = parseInt(rawValue, 10);
   return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
 }
 
-/**
- * Parses CLI arguments for the local Humanitix sync CLI.
- *
- * @param {Array<string>} [argv=process.argv.slice(2)]
- * @param {object} [env=process.env]
- * @returns {object}
- */
 export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   return {
     dryRun: argv.includes('--dry-run'),
     refresh: argv.includes('--refresh'),
-    maxFetches: parseIntArg(getArgValue(argv, 'max-fetches'), DEFAULT_MAX_FETCHES, 0),
-    maxPages: parseIntArg(getArgValue(argv, 'max-pages'), DEFAULT_MAX_PAGES, 1),
-    delayMs: parseIntArg(getArgValue(argv, 'delay-ms'), DEFAULT_DELAY_MS, 0),
+    maxFetches: parseIntArg(getCliFlagValue(argv, 'max-fetches'), DEFAULT_MAX_FETCHES, 0),
+    maxPages: parseIntArg(getCliFlagValue(argv, 'max-pages'), DEFAULT_MAX_PAGES, 1),
+    delayMs: parseIntArg(getCliFlagValue(argv, 'delay-ms'), DEFAULT_DELAY_MS, 0),
     useAdc: argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC),
     noLlm: argv.includes('--no-llm'),
-    project: getArgValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex'
+    project: getCliFlagValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex'
   };
 }
 
@@ -386,54 +370,41 @@ export async function runHumanitixSync({
  * @returns {Promise<object>}
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
+  return withCliRuntime(
+    {
+      logFile: 'humanitix-sync.log',
+      argv,
+      env,
+      options,
+      needsFirestore: true,
+      needsGemini: true,
+      defaultDryRun: false
+    },
+    async ({ logger, adapter, effectiveDryRun, geminiClient }) => {
+      const parsedArgs = parseCliArgs(argv, env);
+      logger.log?.(`[Humanitix Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh}, max-fetches: ${parsedArgs.maxFetches}, max-pages: ${parsedArgs.maxPages}, delay-ms: ${parsedArgs.delayMs})`);
+      const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_HUMANITIX_CACHE_PATH, { flushEvery: 10 });
 
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('humanitix-sync.log', argv, options, env);
-
-  logger.log?.(`[Humanitix Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh}, max-fetches: ${parsedArgs.maxFetches}, max-pages: ${parsedArgs.maxPages}, delay-ms: ${parsedArgs.delayMs})`);
-
-  const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-    requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-    useAdc: parsedArgs.useAdc,
-    projectId: parsedArgs.project
-  });
-
-  const effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
-
-  const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_HUMANITIX_CACHE_PATH, { flushEvery: 10 });
-  const geminiClient = options.geminiClient !== undefined
-    ? options.geminiClient
-    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(argv), fetchFn: options.fetchFn, logger }));
-
-  try {
-    return await runHumanitixSync({
-      adapter,
-      fetchFn: options.fetchFn,
-      cacheStore,
-      geminiClient,
-      sleepFn: options.sleepFn,
-      randomFn: options.randomFn,
-      options: {
-        dryRun: effectiveDryRun,
-        refresh: parsedArgs.refresh,
-        noLlm: parsedArgs.noLlm,
-        maxFetches: parsedArgs.maxFetches,
-        maxPages: parsedArgs.maxPages,
-        delayMs: parsedArgs.delayMs,
-        now: options.now
-      },
-      logger
-    });
-  } finally {
-    await firestoreEnv?.db?.terminate?.();
-  }
+      return runHumanitixSync({
+        adapter,
+        fetchFn: options.fetchFn,
+        cacheStore,
+        geminiClient,
+        sleepFn: options.sleepFn,
+        randomFn: options.randomFn,
+        options: {
+          dryRun: effectiveDryRun,
+          refresh: parsedArgs.refresh,
+          noLlm: parsedArgs.noLlm,
+          maxFetches: parsedArgs.maxFetches,
+          maxPages: parsedArgs.maxPages,
+          delayMs: parsedArgs.delayMs,
+          now: options.now
+        },
+        logger
+      });
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

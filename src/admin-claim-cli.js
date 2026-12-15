@@ -4,7 +4,7 @@
  */
 
 import { pathToFileURL } from 'node:url';
-import { loadDotEnv } from './places-sync.js';
+import { loadDotEnv } from './cli-runtime.js';
 
 const VALID_ACTIONS = ['grant', 'revoke', 'inspect'];
 

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
-import { resolveCliLogger } from './crawler-reporter.js';
+import { withCliRuntime } from './cli-runtime.js';
 import {
   extractJsonLdActivities,
   parseActivityCost
@@ -18,9 +18,6 @@ import {
 import { matchVenueByNameOnly, matchVenueCandidate } from './entity-matcher.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv, isFirecrawlHealthOk } from './firecrawl-client.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
-import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { encodeGeohash } from './geohash.js';
 import { MAJOR_VENUE_SEEDS, findMajorVenueSeed } from './major-venue-seeds.js';
 import {
@@ -35,7 +32,6 @@ import {
   expandVenueActivitiesWithDetailFanOut,
   isDirectTicketingUrl
 } from './venue-detail-fanout.js';
-import { loadDotEnv } from './places-sync.js';
 import {
   CANONICAL_CATEGORIES,
   extractCanonicalEntities,
@@ -523,6 +519,7 @@ export async function runVenueWebsiteSync({
     refresh,
     force,
     writeCache: !dryRun,
+    ...(options.maxMarkdownChars !== undefined ? { maxMarkdownChars: options.maxMarkdownChars } : {}),
     logger,
     logPrefix: '[Venue Website Sync]'
   });
@@ -690,75 +687,66 @@ export async function runVenueWebsiteSync({
  * @returns {Promise<object>}
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
+  return withCliRuntime(
+    {
+      logFile: 'venue-website-sync.log',
+      argv,
+      env,
+      options,
+      needsGemini: true,
+      needsFirestore: () => {
+        if (options.firecrawlClient !== undefined) {
+          return Boolean(options.firecrawlClient);
+        }
+        return Boolean(parseCliArgs(argv, env).firecrawlUrl);
+      }
+    },
+    async ({ logger, adapter, effectiveDryRun, geminiClient, flags }) => {
+      const parsedArgs = parseCliArgs(argv, env);
+      const sharedCacheStore = options.cacheStore || createFileCacheStore(DEFAULT_VENUE_WEBSITE_CACHE_PATH, { flushEvery: 5 });
+      const detailCacheStore = options.detailCacheStore !== undefined ? options.detailCacheStore : sharedCacheStore;
 
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('venue-website-sync.log', argv, options, env);
+      const firecrawlClient = options.firecrawlClient !== undefined
+        ? options.firecrawlClient
+        : (parsedArgs.firecrawlUrl
+            ? createFirecrawlClientFromEnv(env, {
+                baseUrl: parsedArgs.firecrawlUrl,
+                cacheStore: sharedCacheStore,
+                cacheTtlMs: parsedArgs.venueCooldownMs,
+                fetchFn: options.fetchFn,
+                logger
+              })
+            : null);
 
-  const sharedCacheStore = options.cacheStore || createFileCacheStore(DEFAULT_VENUE_WEBSITE_CACHE_PATH, { flushEvery: 5 });
-  const detailCacheStore = options.detailCacheStore !== undefined ? options.detailCacheStore : sharedCacheStore;
+      if (!firecrawlClient) {
+        return runVenueWebsiteSync({
+          adapter: options.adapter || null,
+          firecrawlClient: null,
+          cacheStore: sharedCacheStore,
+          detailCacheStore,
+          options: {
+            ...parsedArgs,
+            ...(flags.maxMarkdownChars !== undefined ? { maxMarkdownChars: flags.maxMarkdownChars } : {})
+          },
+          logger
+        });
+      }
 
-  const firecrawlClient = options.firecrawlClient !== undefined
-    ? options.firecrawlClient
-    : (parsedArgs.firecrawlUrl
-        ? createFirecrawlClientFromEnv(env, {
-            baseUrl: parsedArgs.firecrawlUrl,
-            cacheStore: sharedCacheStore,
-            cacheTtlMs: parsedArgs.venueCooldownMs,
-            fetchFn: options.fetchFn,
-            logger
-          })
-        : null);
-
-  if (!firecrawlClient) {
-    return runVenueWebsiteSync({
-      adapter: options.adapter || null,
-      firecrawlClient: null,
-      cacheStore: sharedCacheStore,
-      detailCacheStore,
-      options: parsedArgs,
-      logger
-    });
-  }
-
-  let adapter = options.adapter;
-  let effectiveDryRun = parsedArgs.dryRun;
-
-  if (!adapter) {
-    const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-      requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-      useAdc: parsedArgs.useAdc,
-      projectId: parsedArgs.project
-    });
-    effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-    adapter = createFirestoreAdapter({
-      db: firestoreEnv.db,
-      dryRun: effectiveDryRun
-    });
-  }
-
-  const geminiClient = options.geminiClient !== undefined
-    ? options.geminiClient
-    : createGeminiFlashClientFromEnv(env, {
-        ...parseGeminiCliArgs(argv),
-        fetchFn: options.fetchFn,
+      return runVenueWebsiteSync({
+        adapter,
+        firecrawlClient,
+        geminiClient,
+        cacheStore: sharedCacheStore,
+        detailCacheStore,
+        options: {
+          ...parsedArgs,
+          dryRun: effectiveDryRun,
+          ...(flags.maxMarkdownChars !== undefined ? { maxMarkdownChars: flags.maxMarkdownChars } : {})
+        },
         logger
       });
-
-  return runVenueWebsiteSync({
-    adapter,
-    firecrawlClient,
-    geminiClient,
-    cacheStore: sharedCacheStore,
-    detailCacheStore,
-    options: {
-      ...parsedArgs,
-      dryRun: effectiveDryRun
-    },
-    logger
-  });
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -18,8 +18,7 @@ import {
   isFacebookRateLimited
 } from './facebook-parser.js';
 import { compactFileCache, createFileCacheStore } from './file-cache.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { loadDotEnv } from './places-sync.js';
+import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import {
   computeActivityExpireAt,
   normalizeSport,
@@ -32,8 +31,6 @@ import {
 } from './url-utils.js';
 import { createVenueResolver } from './venue-resolver.js';
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
-import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
-import { parseGeminiCliArgs } from './gemini-cli-options.js';
 
 export { extractFacebookEvents };
 
@@ -111,40 +108,27 @@ export async function cleanFacebookCache(cachePath = DEFAULT_FACEBOOK_CACHE_PATH
   };
 }
 
-function getArgValue(argv, flag) {
-  const prefix = `--${flag}=`;
-  const match = argv.find(a => a.startsWith(prefix));
-  return match ? match.slice(prefix.length) : undefined;
-}
-
-/**
- * Parses CLI arguments for the Facebook Public Events sync CLI.
- *
- * @param {Array<string>} [argv=process.argv.slice(2)]
- * @param {object} [env=process.env]
- * @returns {object}
- */
 export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
-  const url = getArgValue(argv, 'url');
-  const input = getArgValue(argv, 'input');
-  const organizer = getArgValue(argv, 'organizer');
+  const url = getCliFlagValue(argv, 'url');
+  const input = getCliFlagValue(argv, 'input');
+  const organizer = getCliFlagValue(argv, 'organizer');
   const dryRun = argv.includes('--dry-run');
   const refresh = argv.includes('--refresh');
 
-  const rawLimit = getArgValue(argv, 'limit');
+  const rawLimit = getCliFlagValue(argv, 'limit');
   const limit = rawLimit ? parseInt(rawLimit, 10) : undefined;
 
-  const rawMaxFetches = getArgValue(argv, 'max-fetches');
+  const rawMaxFetches = getCliFlagValue(argv, 'max-fetches');
   const parsedMaxFetches = rawMaxFetches !== undefined ? parseInt(rawMaxFetches, 10) : NaN;
   const maxFetches = Number.isFinite(parsedMaxFetches) && parsedMaxFetches > 0 ? parsedMaxFetches : undefined;
 
-  const rawDelayMs = getArgValue(argv, 'delay-ms');
+  const rawDelayMs = getCliFlagValue(argv, 'delay-ms');
   const parsedDelayMs = rawDelayMs !== undefined ? parseInt(rawDelayMs, 10) : NaN;
   const delayMs = Number.isFinite(parsedDelayMs) && parsedDelayMs >= 0 ? parsedDelayMs : DEFAULT_FETCH_DELAY_MS;
 
   const useAdc = argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
   const noLlm = argv.includes('--no-llm');
-  const project = getArgValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex';
+  const project = getCliFlagValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex';
 
   return {
     url,
@@ -1073,56 +1057,44 @@ export async function runFacebookSync({
  * @returns {Promise<object>} Sync summary report
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
-
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('facebook-sync.log', argv, options, env);
-
-  logger.log?.(`[Facebook Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh})`);
-
-  const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-    requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-    useAdc: parsedArgs.useAdc,
-    projectId: parsedArgs.project
-  });
-
-  const effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
-
-  const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH, { flushEvery: 25 });
-  const geminiClient = options.geminiClient !== undefined
-    ? options.geminiClient
-    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(argv), fetchFn: options.fetchFn, logger }));
-
-  try {
-    return await runFacebookSync({
-      adapter,
-      fetchFn: options.fetchFn,
-      cacheStore,
-      geminiClient,
+  return withCliRuntime(
+    {
+      logFile: 'facebook-sync.log',
+      argv,
       env,
-      options: {
-        url: parsedArgs.url,
-        input: parsedArgs.input,
-        organizer: parsedArgs.organizer,
-        dryRun: effectiveDryRun,
-        refresh: parsedArgs.refresh,
-        noLlm: parsedArgs.noLlm,
-        limit: parsedArgs.limit,
-        maxFetches: parsedArgs.maxFetches,
-        delayMs: parsedArgs.delayMs,
-        now: options.now
-      },
-      logger
-    });
-  } finally {
-    await firestoreEnv?.db?.terminate?.();
-  }
+      options,
+      needsFirestore: true,
+      needsGemini: true,
+      defaultDryRun: false,
+      terminateInjectedFirestore: true
+    },
+    async ({ logger, adapter, effectiveDryRun, geminiClient }) => {
+      const parsedArgs = parseCliArgs(argv, env);
+      logger.log?.(`[Facebook Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh})`);
+      const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH, { flushEvery: 25 });
+
+      return runFacebookSync({
+        adapter,
+        fetchFn: options.fetchFn,
+        cacheStore,
+        geminiClient,
+        env,
+        options: {
+          url: parsedArgs.url,
+          input: parsedArgs.input,
+          organizer: parsedArgs.organizer,
+          dryRun: effectiveDryRun,
+          refresh: parsedArgs.refresh,
+          noLlm: parsedArgs.noLlm,
+          limit: parsedArgs.limit,
+          maxFetches: parsedArgs.maxFetches,
+          delayMs: parsedArgs.delayMs,
+          now: options.now
+        },
+        logger
+      });
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

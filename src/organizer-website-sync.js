@@ -11,7 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { reconcileStaleWeeklyActivities } from './activity-deduplicator.js';
 export { reconcileStaleWeeklyActivities };
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
-import { resolveCliLogger } from './crawler-reporter.js';
+import { withCliRuntime } from './cli-runtime.js';
 import {
   extractJsonLdActivities,
   formatSchemaAddress,
@@ -47,9 +47,6 @@ import {
   isHardDeadDomainError,
   isLocalSidecarUnavailableError
 } from './firecrawl-client.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
-import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import {
   buildOrganizerWebsiteSourceRef,
   createWebActivityExtractor,
@@ -60,7 +57,6 @@ import {
   isSkippedOrganizerDomain
 } from './organizer-website-skip-list.js';
 export { DEFAULT_SKIPPED_ORGANIZER_DOMAINS, isSkippedOrganizerDomain };
-import { loadDotEnv } from './places-sync.js';
 import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import {
@@ -1077,6 +1073,7 @@ export async function runOrganizerWebsiteSync({
     refresh,
     force,
     writeCache: !dryRun,
+    ...(options.maxMarkdownChars !== undefined ? { maxMarkdownChars: options.maxMarkdownChars } : {}),
     logger,
     logPrefix: '[Organizer Website Sync]'
   });
@@ -1411,85 +1408,72 @@ export async function runOrganizerWebsiteSync({
  * @returns {Promise<object>}
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
+  return withCliRuntime(
+    {
+      logFile: 'organizer-website-sync.log',
+      argv,
+      env,
+      options,
+      needsGemini: true,
+      needsFirestore: () => {
+        if (options.firecrawlClient !== undefined) {
+          return Boolean(options.firecrawlClient);
+        }
+        return Boolean(parseCliArgs(argv, env).firecrawlUrl);
+      }
+    },
+    async ({ logger, adapter, effectiveDryRun, geminiClient, flags }) => {
+      const parsedArgs = parseCliArgs(argv, env);
+      const firecrawlClient = options.firecrawlClient !== undefined
+        ? options.firecrawlClient
+        : (parsedArgs.firecrawlUrl
+            ? createFirecrawlClientFromEnv(env, {
+                baseUrl: parsedArgs.firecrawlUrl,
+                fetchFn: options.fetchFn,
+                logger
+              })
+            : null);
 
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('organizer-website-sync.log', argv, options, env);
+      if (!firecrawlClient) {
+        return runOrganizerWebsiteSync({
+          adapter: options.adapter || null,
+          firecrawlClient: null,
+          options: {
+            ...parsedArgs,
+            ...(flags.maxMarkdownChars !== undefined ? { maxMarkdownChars: flags.maxMarkdownChars } : {}),
+            ...(options.now !== undefined ? { now: options.now } : {})
+          },
+          logger
+        });
+      }
 
-  const firecrawlClient = options.firecrawlClient !== undefined
-    ? options.firecrawlClient
-    : (parsedArgs.firecrawlUrl
-        ? createFirecrawlClientFromEnv(env, {
-            baseUrl: parsedArgs.firecrawlUrl,
+      const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_ORGANIZER_WEBSITE_CACHE_PATH, { flushEvery: 10 });
+      const placesVenueLookup = options.placesVenueLookup !== undefined
+        ? options.placesVenueLookup
+        : createPlacesVenueLookupFromEnv(env, {
             fetchFn: options.fetchFn,
             logger
-          })
-        : null);
+          });
+      const rawFetchFn = options.rawFetchFn !== undefined ? options.rawFetchFn : options.fetchFn;
 
-  if (!firecrawlClient) {
-    return runOrganizerWebsiteSync({
-      adapter: options.adapter || null,
-      firecrawlClient: null,
-      options: {
-        ...parsedArgs,
-        ...(options.now !== undefined ? { now: options.now } : {})
-      },
-      logger
-    });
-  }
-
-  let adapter = options.adapter;
-  let effectiveDryRun = parsedArgs.dryRun;
-
-  if (!adapter) {
-    const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-      requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-      useAdc: parsedArgs.useAdc,
-      projectId: parsedArgs.project
-    });
-    effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-    adapter = createFirestoreAdapter({
-      db: firestoreEnv.db,
-      dryRun: effectiveDryRun
-    });
-  }
-
-  const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_ORGANIZER_WEBSITE_CACHE_PATH, { flushEvery: 10 });
-  const geminiClient = options.geminiClient !== undefined
-    ? options.geminiClient
-    : createGeminiFlashClientFromEnv(env, {
-        ...parseGeminiCliArgs(argv),
-        fetchFn: options.fetchFn,
-        ...(options.sleepFn !== undefined ? { sleepFn: options.sleepFn } : {}),
+      return runOrganizerWebsiteSync({
+        adapter,
+        firecrawlClient,
+        geminiClient,
+        placesVenueLookup,
+        cacheStore,
+        ...(options.dnsLookup !== undefined ? { dnsLookup: options.dnsLookup } : {}),
+        ...(rawFetchFn !== undefined ? { fetchFn: rawFetchFn } : {}),
+        options: {
+          ...parsedArgs,
+          dryRun: effectiveDryRun,
+          ...(flags.maxMarkdownChars !== undefined ? { maxMarkdownChars: flags.maxMarkdownChars } : {}),
+          ...(options.now !== undefined ? { now: options.now } : {})
+        },
         logger
       });
-
-  const placesVenueLookup = options.placesVenueLookup !== undefined
-    ? options.placesVenueLookup
-    : createPlacesVenueLookupFromEnv(env, {
-        fetchFn: options.fetchFn,
-        logger
-      });
-
-  const rawFetchFn = options.rawFetchFn !== undefined ? options.rawFetchFn : options.fetchFn;
-
-  return runOrganizerWebsiteSync({
-    adapter,
-    firecrawlClient,
-    geminiClient,
-    placesVenueLookup,
-    cacheStore,
-    ...(options.dnsLookup !== undefined ? { dnsLookup: options.dnsLookup } : {}),
-    ...(rawFetchFn !== undefined ? { fetchFn: rawFetchFn } : {}),
-    options: {
-      ...parsedArgs,
-      dryRun: effectiveDryRun,
-      ...(options.now !== undefined ? { now: options.now } : {})
-    },
-    logger
-  });
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

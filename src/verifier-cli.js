@@ -6,10 +6,10 @@
 
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import { DEFAULT_LOG_DIR, resolveCliLogger } from './crawler-reporter.js';
 import { createUrlVerifier } from './url-verifier.js';
-import { createFirestoreAdapter, initFirestoreFromEnv, resolveCollectionForListingId } from './firestore-adapter.js';
-import { loadDotEnv } from './places-sync.js';
+import { resolveCollectionForListingId } from './firestore-adapter.js';
 
 export const DEFAULT_VERIFIER_LOG_PATH = resolve(DEFAULT_LOG_DIR, 'verifier-cli.log');
 
@@ -205,14 +205,13 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const force = argv.includes('--force');
   const useAdc = argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
 
-  const projectArgMatch = argv.find(a => a.startsWith('--project='));
-  const project = projectArgMatch ? projectArgMatch.split('=')[1] : (env.FIREBASE_PROJECT_ID || 'myplaydex');
+  const project = getCliFlagValue(argv, 'project') || (env.FIREBASE_PROJECT_ID || 'myplaydex');
 
-  const concurrencyArgMatch = argv.find(a => a.startsWith('--concurrency='));
-  const concurrency = concurrencyArgMatch ? parseInt(concurrencyArgMatch.split('=')[1], 10) : undefined;
+  const rawConcurrency = getCliFlagValue(argv, 'concurrency');
+  const concurrency = rawConcurrency !== undefined ? parseInt(rawConcurrency, 10) : undefined;
 
-  const timeoutArgMatch = argv.find(a => a.startsWith('--timeout='));
-  const timeoutMs = timeoutArgMatch ? parseInt(timeoutArgMatch.split('=')[1], 10) : undefined;
+  const rawTimeout = getCliFlagValue(argv, 'timeout');
+  const timeoutMs = rawTimeout !== undefined ? parseInt(rawTimeout, 10) : undefined;
 
   return {
     dryRun: isDryRun,
@@ -234,62 +233,55 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
  * @returns {Promise<object>} Summary report
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
-
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('verifier-cli.log', argv, options, env);
-
-  const isDryRunArg = parsedArgs.dryRun;
-  const targetProject = parsedArgs.project;
-  const useAdc = parsedArgs.useAdc;
-
-  logger.log?.(`[URL Verifier CLI] Initializing verifier (project: ${targetProject}, dry-run: ${isDryRunArg}, only-unverified: ${parsedArgs.onlyUnverified}, force: ${parsedArgs.force})`);
-
-  const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-    requireCredentials: !isDryRunArg && !useAdc,
-    useAdc,
-    projectId: targetProject
-  });
-
-  const effectiveDryRun = isDryRunArg || firestoreEnv.dryRun;
-
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
-
-  if (effectiveDryRun) {
-    logger.log?.('[URL Verifier CLI] Running in DRY-RUN mode (no Firestore writes will be committed).');
-  } else {
-    logger.log?.(`[URL Verifier CLI] Connected to Firestore project: ${firestoreEnv.projectId}`);
-  }
-
-  const summary = await runVerifier({
-    adapter,
-    prober: options.prober,
-    options: {
-      dryRun: effectiveDryRun,
-      onlyUnverified: parsedArgs.onlyUnverified,
-      force: parsedArgs.force,
-      concurrency: parsedArgs.concurrency,
-      timeoutMs: parsedArgs.timeoutMs
+  return withCliRuntime(
+    {
+      logFile: 'verifier-cli.log',
+      argv,
+      env,
+      options,
+      needsFirestore: true,
+      needsGemini: false,
+      defaultDryRun: false
     },
-    logger
-  });
+    async ({ logger, firestoreEnv, adapter, effectiveDryRun }) => {
+      const parsedArgs = parseCliArgs(argv, env);
+      const isDryRunArg = parsedArgs.dryRun;
+      const targetProject = parsedArgs.project;
 
-  logger.log?.('\n--- URL Verification Summary Report ---');
-  logger.log?.(`Total Scanned:       ${summary.scannedCount}`);
-  logger.log?.(`Verified Active:     ${summary.verifiedCount}`);
-  logger.log?.(`Repaired/Recovered:  ${summary.repairedCount}`);
-  logger.log?.(`Unverified Degraded: ${summary.unverifiedCount}`);
-  logger.log?.(`Skipped Unchanged:   ${summary.skippedCount}`);
-  logger.log?.(`Firestore Updated:   ${summary.updatedCount}`);
-  logger.log?.(`Dry-Run Mode:        ${summary.dryRun}`);
-  logger.log?.('---------------------------------------\n');
+      logger.log?.(`[URL Verifier CLI] Initializing verifier (project: ${targetProject}, dry-run: ${isDryRunArg}, only-unverified: ${parsedArgs.onlyUnverified}, force: ${parsedArgs.force})`);
 
-  return summary;
+      if (effectiveDryRun) {
+        logger.log?.('[URL Verifier CLI] Running in DRY-RUN mode (no Firestore writes will be committed).');
+      } else {
+        logger.log?.(`[URL Verifier CLI] Connected to Firestore project: ${firestoreEnv?.projectId || targetProject}`);
+      }
+
+      const summary = await runVerifier({
+        adapter,
+        prober: options.prober,
+        options: {
+          dryRun: effectiveDryRun,
+          onlyUnverified: parsedArgs.onlyUnverified,
+          force: parsedArgs.force,
+          concurrency: parsedArgs.concurrency,
+          timeoutMs: parsedArgs.timeoutMs
+        },
+        logger
+      });
+
+      logger.log?.('\n--- URL Verification Summary Report ---');
+      logger.log?.(`Total Scanned:       ${summary.scannedCount}`);
+      logger.log?.(`Verified Active:     ${summary.verifiedCount}`);
+      logger.log?.(`Repaired/Recovered:  ${summary.repairedCount}`);
+      logger.log?.(`Unverified Degraded: ${summary.unverifiedCount}`);
+      logger.log?.(`Skipped Unchanged:   ${summary.skippedCount}`);
+      logger.log?.(`Firestore Updated:   ${summary.updatedCount}`);
+      logger.log?.(`Dry-Run Mode:        ${summary.dryRun}`);
+      logger.log?.('---------------------------------------\n');
+
+      return summary;
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

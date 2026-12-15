@@ -10,9 +10,8 @@ import { sanitizeListing, resolveListingType, extractCanonicalEntities, hasExpli
 import { reconcileListingWithCatalog } from './entity-matcher.js';
 import { createVenueResolver } from './venue-resolver.js';
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
-import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
-import { parseGeminiCliArgs } from './gemini-cli-options.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
+import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
+import { createFirestoreAdapter } from './firestore-adapter.js';
 import { createUrlVerifier } from './url-verifier.js';
 import { createStirlingCrawler } from './crawlers/stirling-crawler.js';
 import { createVisitPerthCrawler } from './crawlers/visit-perth-crawler.js';
@@ -40,7 +39,6 @@ import {
   resolveCliLogger,
   writeStepSummary
 } from './crawler-reporter.js';
-import { loadDotEnv } from './places-sync.js';
 
 export {
   createFileLogger,
@@ -534,92 +532,81 @@ export async function runDripSyncPersistence({
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
-
-  const args = argv;
-  const logger = resolveCliLogger('crawler-runner.log', argv, options, env);
+  const args = Array.isArray(argv) ? argv : [];
   const isDryRunArg = args.includes('--dry-run');
-  const crawlerArgMatch = args.find(a => a.startsWith('--crawler='));
-  const targetCrawler = crawlerArgMatch ? crawlerArgMatch.split('=')[1] : 'all';
-  const projectArgMatch = args.find(a => a.startsWith('--project='));
-  const targetProject = projectArgMatch ? projectArgMatch.split('=')[1] : (env.FIREBASE_PROJECT_ID || 'myplaydex');
-  const minExpectedArgMatch = args.find(a => a.startsWith('--min-expected=') || a.startsWith('--min-expected-listings='));
-  const minExpectedListings = minExpectedArgMatch ? parseInt(minExpectedArgMatch.split('=')[1], 10) : undefined;
-  const useAdc = args.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
-  const noLlm = args.includes('--no-llm');
-  const concurrencyArgMatch = args.find(a => a.startsWith('--concurrency='));
-  const rawConcurrency = concurrencyArgMatch
-    ? concurrencyArgMatch.split('=')[1]
-    : (env.CRAWLER_CONCURRENCY ?? options.concurrency);
-  const concurrency = resolveCrawlerConcurrency(rawConcurrency);
 
-  logger.log?.(`[Crawler Harness] Initializing run (crawler: ${targetCrawler}, dry-run: ${isDryRunArg}, project: ${targetProject}, concurrency: ${concurrency})`);
+  const { summary, logger } = await withCliRuntime(
+    {
+      logFile: 'crawler-runner.log',
+      argv: args,
+      env,
+      options,
+      defaultDryRun: false,
+      needsFirestore: !isDryRunArg,
+      needsGemini: true
+    },
+    async ({ logger: rtLogger, firestoreEnv, adapter: runtimeAdapter, effectiveDryRun: runtimeDryRun, geminiClient }) => {
+      const targetCrawler = getCliFlagValue(args, 'crawler') || 'all';
+      const targetProject = getCliFlagValue(args, 'project') || (env.FIREBASE_PROJECT_ID || 'myplaydex');
+      const rawMinExpected = getCliFlagValue(args, 'min-expected') ?? getCliFlagValue(args, 'min-expected-listings');
+      const minExpectedListings = rawMinExpected !== undefined ? parseInt(rawMinExpected, 10) : undefined;
+      const noLlm = args.includes('--no-llm');
+      const rawConcurrency = getCliFlagValue(args, 'concurrency') ?? (env.CRAWLER_CONCURRENCY ?? options.concurrency);
+      const concurrency = resolveCrawlerConcurrency(rawConcurrency);
 
-  // Initialize Firestore from environment credentials (enforce key if live run and not using ADC)
-  const firestoreEnv = options.firestoreEnv || (isDryRunArg
-    ? { db: null, dryRun: true, projectId: targetProject }
-    : await initFirestoreFromEnv(env, {
-        requireCredentials: !isDryRunArg && !useAdc,
-        useAdc,
-        projectId: targetProject
-      }));
-  const effectiveDryRun = isDryRunArg || firestoreEnv.dryRun;
+      rtLogger.log?.(`[Crawler Harness] Initializing run (crawler: ${targetCrawler}, dry-run: ${isDryRunArg}, project: ${targetProject}, concurrency: ${concurrency})`);
 
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
+      const effectiveDryRun = isDryRunArg || runtimeDryRun;
+      const adapter = runtimeAdapter || createFirestoreAdapter({ db: null, dryRun: true });
 
-  if (effectiveDryRun) {
-    logger.log?.('[Crawler Harness] Running in DRY-RUN mode (no Firestore writes will be committed).');
-  } else {
-    logger.log?.(`[Crawler Harness] Connected to Firestore project: ${firestoreEnv.projectId}`);
-  }
+      if (effectiveDryRun) {
+        rtLogger.log?.('[Crawler Harness] Running in DRY-RUN mode (no Firestore writes will be committed).');
+      } else {
+        rtLogger.log?.(`[Crawler Harness] Connected to Firestore project: ${firestoreEnv?.projectId || targetProject}`);
+      }
 
-  const normalizedTarget = targetCrawler.toLowerCase();
-  const includeLocal = normalizedTarget === 'local-councils' || args.includes('--include-local');
-  const includeEventbrite = includeLocal || normalizedTarget === 'eventbrite' || args.includes('--include-eventbrite');
-  const includeVisitPerth = includeLocal || normalizedTarget === 'visit_perth' || args.includes('--include-visit-perth');
-  const includeCockburn = includeLocal || normalizedTarget === 'cockburn' || args.includes('--include-cockburn');
-  const includeFremantle = includeLocal || normalizedTarget === 'fremantle' || args.includes('--include-fremantle');
-  const includeDlgsc = includeLocal || normalizedTarget === 'dlgsc' || args.includes('--include-dlgsc');
-  const crawlers = options.crawlers || getDefaultCrawlers({
-    includeLocal,
-    includeEventbrite,
-    includeVisitPerth,
-    includeCockburn,
-    includeFremantle,
-    includeDlgsc
-  });
+      const normalizedTarget = targetCrawler.toLowerCase();
+      const includeLocal = normalizedTarget === 'local-councils' || args.includes('--include-local');
+      const includeEventbrite = includeLocal || normalizedTarget === 'eventbrite' || args.includes('--include-eventbrite');
+      const includeVisitPerth = includeLocal || normalizedTarget === 'visit_perth' || args.includes('--include-visit-perth');
+      const includeCockburn = includeLocal || normalizedTarget === 'cockburn' || args.includes('--include-cockburn');
+      const includeFremantle = includeLocal || normalizedTarget === 'fremantle' || args.includes('--include-fremantle');
+      const includeDlgsc = includeLocal || normalizedTarget === 'dlgsc' || args.includes('--include-dlgsc');
+      const crawlers = options.crawlers || getDefaultCrawlers({
+        includeLocal,
+        includeEventbrite,
+        includeVisitPerth,
+        includeCockburn,
+        includeFremantle,
+        includeDlgsc
+      });
 
-  const geminiClient = options.geminiClient !== undefined
-    ? options.geminiClient
-    : (noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(args), logger }));
+      const runSummary = await runCrawlerHarness({
+        crawlers,
+        adapter,
+        options: {
+          crawler: targetCrawler,
+          minExpectedListings,
+          concurrency,
+          geminiClient,
+          noLlm,
+          logger: rtLogger
+        }
+      });
 
-  const summary = await runCrawlerHarness({
-    crawlers,
-    adapter,
-    options: {
-      crawler: targetCrawler,
-      minExpectedListings,
-      concurrency,
-      geminiClient,
-      noLlm,
-      logger
+      rtLogger.log?.('\n--- Ingestion Summary Report ---');
+      rtLogger.log?.(`Total Crawlers: ${runSummary.totalCrawlers}`);
+      rtLogger.log?.(`Successful:     ${runSummary.successfulCrawlers}`);
+      rtLogger.log?.(`Failed:         ${runSummary.failedCrawlers}`);
+      rtLogger.log?.(`Raw Records:    ${runSummary.totalRaw}`);
+      rtLogger.log?.(`Valid Records:  ${runSummary.totalValid}`);
+      rtLogger.log?.(`Invalid Dropped:${runSummary.totalInvalid}`);
+      rtLogger.log?.(`Total Upserted: ${runSummary.totalUpserted}`);
+      rtLogger.log?.('--------------------------------\n');
+
+      return { summary: runSummary, logger: rtLogger };
     }
-  });
-
-  logger.log?.('\n--- Ingestion Summary Report ---');
-  logger.log?.(`Total Crawlers: ${summary.totalCrawlers}`);
-  logger.log?.(`Successful:     ${summary.successfulCrawlers}`);
-  logger.log?.(`Failed:         ${summary.failedCrawlers}`);
-  logger.log?.(`Raw Records:    ${summary.totalRaw}`);
-  logger.log?.(`Valid Records:  ${summary.totalValid}`);
-  logger.log?.(`Invalid Dropped:${summary.totalInvalid}`);
-  logger.log?.(`Total Upserted: ${summary.totalUpserted}`);
-  logger.log?.('--------------------------------\n');
+  );
 
   if (summary.failedCrawlers > 0) {
     logger.error?.(`[Crawler Harness] Encountered ${summary.failedCrawlers} crawler failure(s).`);

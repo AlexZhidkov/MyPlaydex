@@ -7,12 +7,10 @@
 
 import { pathToFileURL } from 'node:url';
 import { planActivityDeduplication } from './activity-deduplicator.js';
+import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import { resolveCliLogger } from './crawler-reporter.js';
 import { reviewBorderlineDuplicatePairs } from './duplicate-activity-reviewer.js';
-import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { createGeminiFlashClientFromEnv, DEFAULT_GEMINI_FLASH_MODEL } from './gemini-flash-client.js';
-import { parseGeminiCliArgs } from './gemini-cli-options.js';
-import { loadDotEnv } from './places-sync.js';
+import { DEFAULT_GEMINI_FLASH_MODEL } from './gemini-flash-client.js';
 
 /**
  * Parses CLI arguments for the /activities deduplication runner.
@@ -26,16 +24,10 @@ export function parseCliArgs(argv = process.argv.slice(2), env = process.env) {
   const apply = argv.includes('--apply') && !argv.includes('--dry-run');
   const dryRun = !apply;
   const useAdc = argv.includes('--use-adc') || Boolean(env.FIREBASE_USE_ADC);
-
-  const projectArgMatch = argv.find(a => a.startsWith('--project='));
-  const project = projectArgMatch ? projectArgMatch.split('=')[1] : (env.FIREBASE_PROJECT_ID || 'myplaydex');
-
+  const project = getCliFlagValue(argv, 'project') || env.FIREBASE_PROJECT_ID || 'myplaydex';
   const noLlm = argv.includes('--no-llm');
   const recheck = argv.includes('--recheck');
-  const modelArgMatch = argv.find(a => a.startsWith('--model='));
-  const model = (modelArgMatch ? modelArgMatch.slice('--model='.length).trim() : '') ||
-    env.GEMINI_FLASH_MODEL ||
-    DEFAULT_GEMINI_FLASH_MODEL;
+  const model = getCliFlagValue(argv, 'model') || env.GEMINI_FLASH_MODEL || DEFAULT_GEMINI_FLASH_MODEL;
 
   return {
     apply,
@@ -208,66 +200,56 @@ export async function runActivityDeduplication({
  * @returns {Promise<object>} Deduplication summary
  */
 export async function main(argv = process.argv.slice(2), env = process.env, options = {}) {
-  if (env === process.env || options.envFilePath) {
-    await loadDotEnv(options.envFilePath, env);
-  }
-
-  const parsedArgs = parseCliArgs(argv, env);
-  const logger = resolveCliLogger('dedupe-activities-cli.log', argv, options, env);
-
-  logger.log?.(
-    `[Dedupe CLI] Initializing /activities deduplication (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun})`
-  );
-
-  const firestoreEnv = options.firestoreEnv || await initFirestoreFromEnv(env, {
-    requireCredentials: !parsedArgs.dryRun && !parsedArgs.useAdc,
-    useAdc: parsedArgs.useAdc,
-    projectId: parsedArgs.project
-  });
-
-  const effectiveDryRun = parsedArgs.dryRun || firestoreEnv.dryRun;
-
-  const adapter = options.adapter || createFirestoreAdapter({
-    db: firestoreEnv.db,
-    dryRun: effectiveDryRun
-  });
-
-  if (effectiveDryRun) {
-    logger.log?.('[Dedupe CLI] Running in DRY-RUN mode (zero Firestore writes or deletes will be committed).');
-  } else {
-    logger.log?.(`[Dedupe CLI] Connected to Firestore project: ${firestoreEnv.projectId} (APPLY mode).`);
-  }
-
-  const geminiClient = options.geminiClient !== undefined
-    ? options.geminiClient
-    : (parsedArgs.noLlm ? null : createGeminiFlashClientFromEnv(env, { ...parseGeminiCliArgs(argv), model: parsedArgs.model, logger }));
-
-  if (!parsedArgs.noLlm && !geminiClient) {
-    logger.log?.('[Dedupe CLI] GEMINI_API_KEY is unset; skipping LLM duplicate review pass.');
-  }
-
-  const summary = await runActivityDeduplication({
-    adapter,
-    geminiClient,
-    options: {
-      dryRun: effectiveDryRun,
-      noLlm: parsedArgs.noLlm,
-      recheck: parsedArgs.recheck
+  return withCliRuntime(
+    {
+      logFile: 'dedupe-activities-cli.log',
+      argv,
+      env,
+      options,
+      needsFirestore: true,
+      needsGemini: true
     },
-    logger
-  });
+    async ({ logger, firestoreEnv, adapter, effectiveDryRun, geminiClient }) => {
+      const parsedArgs = parseCliArgs(argv, env);
 
-  logger.log?.(formatDeduplicationReport(summary));
+      logger.log?.(
+        `[Dedupe CLI] Initializing /activities deduplication (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun})`
+      );
 
-  if ((summary.commitResult?.failed ?? 0) > 0) {
-    const firstError = summary.commitResult.errors?.[0];
-    throw new Error(
-      `Deduplication failed with ${summary.commitResult.failed} failed Firestore operations` +
-      (firstError ? `: ${firstError.message}` : '')
-    );
-  }
+      if (effectiveDryRun) {
+        logger.log?.('[Dedupe CLI] Running in DRY-RUN mode (zero Firestore writes or deletes will be committed).');
+      } else {
+        logger.log?.(`[Dedupe CLI] Connected to Firestore project: ${firestoreEnv?.projectId || parsedArgs.project} (APPLY mode).`);
+      }
 
-  return summary;
+      if (!parsedArgs.noLlm && !geminiClient) {
+        logger.log?.('[Dedupe CLI] GEMINI_API_KEY is unset; skipping LLM duplicate review pass.');
+      }
+
+      const summary = await runActivityDeduplication({
+        adapter,
+        geminiClient,
+        options: {
+          dryRun: effectiveDryRun,
+          noLlm: parsedArgs.noLlm,
+          recheck: parsedArgs.recheck
+        },
+        logger
+      });
+
+      logger.log?.(formatDeduplicationReport(summary));
+
+      if ((summary.commitResult?.failed ?? 0) > 0) {
+        const firstError = summary.commitResult.errors?.[0];
+        throw new Error(
+          `Deduplication failed with ${summary.commitResult.failed} failed Firestore operations` +
+          (firstError ? `: ${firstError.message}` : '')
+        );
+      }
+
+      return summary;
+    }
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
