@@ -7,7 +7,7 @@ import {
   FREMANTLE_LGA_CENTROID
 } from '../src/crawlers/fremantle-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 const TEST_NOW = new Date('2026-11-25T09:00:00+08:00');
@@ -238,15 +238,12 @@ test('Slice 3: Venue aliasing ("Library" -> "Fremantle Library") and placeholder
   assert.equal(otherItem.address, 'Carrington Street, Hilton WA 6163');
 
   // End-to-end Venue resolution + sanitization
-  const resolution = resolveActivityVenueAndCoordinates(otherItem, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(otherItem, {
     fallbackCentroid: FREMANTLE_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...otherItem, venue: { ...otherItem.venue, coordinates: resolution.coordinates } },
-      resolution
-    )
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.equal(sanitized.id, 'fremantle_202');
   assert.notEqual(sanitized.venue.name, 'Other');
   assert.equal(typeof sanitized.venue.coordinates.lat, 'number');

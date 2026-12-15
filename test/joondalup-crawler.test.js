@@ -7,8 +7,7 @@ import {
   JOONDALUP_ENDPOINT,
   JOONDALUP_LGA_CENTROID
 } from '../src/crawlers/joondalup-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 const TEST_NOW = new Date('2026-11-25T09:00:00+08:00');
@@ -91,16 +90,12 @@ test('Slice 5: City of Joondalup crawler attributes Organizer, recovers titles, 
   assert.equal(truck.is_free, false);
 
   // Venue fallback & sanitization
-  const resolution = resolveActivityVenueAndCoordinates(minecraft, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(minecraft, {
     fallbackCentroid: JOONDALUP_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...minecraft, venue: { ...minecraft.venue, coordinates: resolution.coordinates } },
-      resolution
-    ),
-    TEST_NOW.toISOString()
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.equal(sanitized.id, 'joondalup_whats_on_events_calendar_minecraft_engineers_woodvale');
   assert.equal(sanitized.schedule.recurrence, 'weekly');
   assert.equal(sanitized.schedule.day_of_week, 2);

@@ -5,8 +5,7 @@ import {
   VICTORIA_PARK_CONFIG,
   VICTORIA_PARK_LGA_CENTROID
 } from '../src/crawlers/victoria-park-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
@@ -64,15 +63,12 @@ test('Victoria Park crawler parses RadListView list-text cards, maps Type tags, 
   assert.equal(artwork.venue_name, 'Town of Victoria Park Library');
   assert.equal(artwork.organizer.name, 'Town of Victoria Park');
 
-  const resolution = resolveActivityVenueAndCoordinates(artwork, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(artwork, {
     fallbackCentroid: VICTORIA_PARK_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...artwork, venue: { ...artwork.venue, coordinates: resolution.coordinates } },
-      resolution
-    )
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.equal(sanitized.id, 'victoria_park_101');
   assert.equal(sanitized.organizer.id, 'org_town_of_victoria_park');
 });

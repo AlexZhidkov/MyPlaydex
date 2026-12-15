@@ -5,8 +5,7 @@ import {
   ROCKINGHAM_CONFIG,
   ROCKINGHAM_LGA_CENTROID
 } from '../src/crawlers/rockingham-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
@@ -92,14 +91,12 @@ test('Rockingham crawler parses Kentico/Kendo payload, maps categories and venue
   );
   assert.equal(steamLab.organizer.name, 'City of Rockingham');
 
-  const resolution = resolveActivityVenueAndCoordinates(steamLab, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(steamLab, {
     fallbackCentroid: ROCKINGHAM_LGA_CENTROID
   });
-  const resolvedSteam = applyVenueResolution(
-    { ...steamLab, venue: { ...steamLab.venue, coordinates: resolution.coordinates } },
-    resolution
-  );
-  const sanitizedSteam = sanitizeActivity(resolvedSteam);
+  assert.equal(resolution.status, 'resolved');
+  const sanitizedSteam = resolution.activity;
   assert.equal(sanitizedSteam.id, 'rockingham_steam_lab');
   assert.equal(sanitizedSteam.schedule.start_date, '2026-11-25');
   assert.equal(sanitizedSteam.organizer.id, 'org_city_of_rockingham');

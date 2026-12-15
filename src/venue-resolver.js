@@ -16,9 +16,9 @@ import { PERTH_SUBURBS, getSuburbByPostcodeOrName } from '../public/shared/perth
 import { sanitizeActivity } from './sanitizer.js';
 
 export const PERTH_CENTROID = { lat: -31.9505, lng: 115.8605 };
-export const MAX_PERTH_RADIUS_KM = 85;
-export const NAME_ONLY_SUBURB_MAX_DISTANCE_KM = 8;
-export const NAME_ONLY_FALLBACK_CENTROID_MAX_DISTANCE_KM = 20;
+const MAX_PERTH_RADIUS_KM = 85;
+const NAME_ONLY_SUBURB_MAX_DISTANCE_KM = 8;
+const NAME_ONLY_FALLBACK_CENTROID_MAX_DISTANCE_KM = 20;
 
 const SPECIFIC_PERTH_SUBURB_MATCHERS = (() => {
   const seen = new Set();
@@ -436,56 +436,14 @@ function resolveCentroidFallback(raw, { suppliedFallback = null, parentOrganizer
 }
 
 /**
- * Resolves an Activity's Venue metadata and Greater Perth coordinates via the 4-step chain:
- * 1. Explicit coordinates within Greater Perth
- * 2. Normalized Venue name/slug lookup against `/venues` catalog
- * 3. Greater Perth suburb/postcode centroid lookup
- * 4. Supplied fallback centroid (e.g. LGA centroid) or Organizer centroid
- *
- * @param {object} raw
- * @param {object} [options]
- * @returns {object}
- */
-export function resolveActivityVenueAndCoordinates(raw = {}, options = {}) {
-  const {
-    venuesCatalog = [],
-    organizersCatalog = [],
-    parentOrganizer = null,
-    fallbackCentroid = null
-  } = options;
-
-  // Step 1: Explicit coordinates within Greater Perth & out-of-Region structured fields
-  const explicitOrOutOfRegion = resolveExplicitCoordinatesOrOutOfRegion(raw);
-  if (explicitOrOutOfRegion) {
-    return explicitOrOutOfRegion;
-  }
-
-  const suppliedFallback = raw.fallbackCentroid || raw.fallback_centroid || fallbackCentroid;
-
-  // Step 2: Normalized Venue name/slug lookup against /venues catalog
-  const catalogMatch = resolveCatalogVenueMatch(raw, venuesCatalog, suppliedFallback);
-  if (catalogMatch) {
-    return catalogMatch;
-  }
-
-  // Step 3 & 4: Greater Perth suburb/postcode centroid or supplied/Organizer centroid fallback
-  const fallbackMatch = resolveCentroidFallback(raw, { suppliedFallback, parentOrganizer, organizersCatalog });
-  if (fallbackMatch) {
-    return fallbackMatch;
-  }
-
-  return { outOfArea: true, outOfRegionReason: 'unresolved' };
-}
-
-/**
  * Applies resolved Venue overrides and fallback review flags to a reconciled Activity listing.
  *
  * @param {object} reconciled - Activity after reconcileListingWithCatalog
- * @param {object} resolved - Result from resolveActivityVenueAndCoordinates
+ * @param {object} resolved - Internal resolution result
  * @param {object} [sanitizedVenue] - Original sanitized venue before catalog reconciliation
  * @returns {object}
  */
-export function applyVenueResolution(reconciled, resolved, sanitizedVenue = null) {
+function applyVenueResolution(reconciled, resolved, sanitizedVenue = null) {
   if (!reconciled || !resolved || resolved.outOfArea) {
     return reconciled;
   }

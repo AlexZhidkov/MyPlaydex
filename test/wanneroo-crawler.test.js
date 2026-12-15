@@ -5,8 +5,7 @@ import {
   WANNEROO_CONFIG,
   WANNEROO_LGA_CENTROID
 } from '../src/crawlers/wanneroo-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
@@ -87,14 +86,12 @@ test('Wanneroo crawler parses Kentico/Kendo payload, maps categories and venues,
   assert.equal(market.source_url, 'https://www.wanneroo.wa.gov.au/things-to-do/event-calendar/wanneroo-swap-meet');
   assert.equal(market.organizer.name, 'City of Wanneroo');
 
-  const resolution = resolveActivityVenueAndCoordinates(market, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(market, {
     fallbackCentroid: WANNEROO_LGA_CENTROID
   });
-  const resolvedMarket = applyVenueResolution(
-    { ...market, venue: { ...market.venue, coordinates: resolution.coordinates } },
-    resolution
-  );
-  const sanitizedMarket = sanitizeActivity(resolvedMarket);
+  assert.equal(resolution.status, 'resolved');
+  const sanitizedMarket = resolution.activity;
   assert.equal(sanitizedMarket.id, 'wanneroo_wanneroo_swap_meet');
   assert.equal(sanitizedMarket.schedule.start_date, '2026-11-22');
   assert.equal(sanitizedMarket.organizer.id, 'org_city_of_wanneroo');

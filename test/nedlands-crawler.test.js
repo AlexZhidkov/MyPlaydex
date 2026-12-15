@@ -6,8 +6,7 @@ import {
   NEDLANDS_ENDPOINT,
   NEDLANDS_LGA_CENTROID
 } from '../src/crawlers/nedlands-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
@@ -81,15 +80,12 @@ test('Nedlands crawler parses RadListViewGrid cards, hydrates detail location, f
   assert.equal(tennis.venue_name, 'Nedlands Tennis Club, Bruce Street, Nedlands');
   assert.equal(tennis.organizer.name, 'City of Nedlands');
 
-  const resolution = resolveActivityVenueAndCoordinates(tennis, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(tennis, {
     fallbackCentroid: NEDLANDS_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...tennis, venue: { ...tennis.venue, coordinates: resolution.coordinates } },
-      resolution
-    )
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.equal(sanitized.id, 'nedlands_863');
   assert.equal(sanitized.schedule.start_date, '2026-11-25');
   assert.equal(sanitized.organizer.id, 'org_city_of_nedlands');

@@ -5,8 +5,7 @@ import {
   CAMBRIDGE_CONFIG,
   CAMBRIDGE_LGA_CENTROID
 } from '../src/crawlers/cambridge-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
@@ -68,15 +67,12 @@ test('Cambridge crawler parses OpenCities SSR cards, maps arts category, filters
   assert.equal(art.organizer.name, 'Town of Cambridge');
   assert.equal(art.start_time, '22 Nov 2026');
 
-  const resolution = resolveActivityVenueAndCoordinates(art, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(art, {
     fallbackCentroid: CAMBRIDGE_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...art, venue: { ...art.venue, coordinates: resolution.coordinates } },
-      resolution
-    )
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.ok(sanitized.id.startsWith('cambridge_'));
   assert.equal(sanitized.schedule.start_date, '2026-11-22');
   assert.equal(sanitized.organizer.id, 'org_town_of_cambridge');

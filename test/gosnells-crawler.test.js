@@ -5,8 +5,7 @@ import {
   GOSNELLS_CONFIG,
   GOSNELLS_LGA_CENTROID
 } from '../src/crawlers/gosnells-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 const TEST_NOW = new Date('2026-11-20T08:00:00+08:00');
@@ -81,15 +80,12 @@ test('Gosnells crawler parses OpenCities SSR cards, maps categories, filters civ
   assert.equal(tumbleTots.organizer.name, 'City of Gosnells');
   assert.equal(tumbleTots.start_time, '23 Nov 2026');
 
-  const resolution = resolveActivityVenueAndCoordinates(tumbleTots, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(tumbleTots, {
     fallbackCentroid: GOSNELLS_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...tumbleTots, venue: { ...tumbleTots.venue, coordinates: resolution.coordinates } },
-      resolution
-    )
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.ok(sanitized.id.startsWith('gosnells_'));
   assert.equal(sanitized.schedule.start_date, '2026-11-23');
   assert.equal(sanitized.organizer.id, 'org_city_of_gosnells');

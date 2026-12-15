@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createStirlingCrawler, STIRLING_ENDPOINT, STIRLING_LGA_CENTROID } from '../src/crawlers/stirling-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
-import { resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
 const TEST_NOW = new Date('2026-11-01T08:00:00+08:00');
@@ -112,14 +112,13 @@ test('Seam 3: Stirling Crawler maps non-sports categories, omits hardcoded Scarb
   assert.notEqual(listings[0].address, 'Scarborough WA');
 
   // Shared venue resolver falls back to Stirling LGA centroid when suburb isn't matched
-  const resolved = resolveActivityVenueAndCoordinates(listings[1], {
-    venuesCatalog: [],
-    organizersCatalog: [],
+  const resolver = createVenueResolver();
+  const resolved = await resolver.resolveActivity(listings[1], {
     fallbackCentroid: crawler.fallbackCentroid
   });
-  assert.equal(resolved.outOfArea, false);
+  assert.equal(resolved.status, 'resolved');
   const stirlingSuburb = getSuburbByPostcodeOrName('Stirling');
-  assert.deepEqual(resolved.coordinates, { lat: stirlingSuburb.lat, lng: stirlingSuburb.lng });
+  assert.deepEqual(resolved.activity.venue.coordinates, { lat: stirlingSuburb.lat, lng: stirlingSuburb.lng });
 
   // Second item: Kids & Family -> 'family', fallback Organizer is City of Stirling
   assert.equal(listings[1].category, 'family');
@@ -307,20 +306,15 @@ test('Seam 3: Stirling Crawler parses modern /ksearch/eventresult payload end-to
   assert.equal(auslan.is_free, true);
   assert.equal(auslan.category, 'family');
 
-  // Verify resolveActivityVenueAndCoordinates resolves Suburbs: ['Tuart Hill'] rather than LGA centroid
+  // Verify createVenueResolver resolves Suburbs: ['Tuart Hill'] rather than LGA centroid
   const tuartHillSuburb = getSuburbByPostcodeOrName('Tuart Hill');
-  const resolved = resolveActivityVenueAndCoordinates(auslan, {
-    venuesCatalog: [],
-    organizersCatalog: [],
+  const resolver = createVenueResolver();
+  const resolved = await resolver.resolveActivity(auslan, {
     fallbackCentroid: crawler.fallbackCentroid
   });
-  assert.equal(resolved.outOfArea, false);
-  assert.deepEqual(resolved.coordinates, { lat: tuartHillSuburb.lat, lng: tuartHillSuburb.lng });
-
-  const sanitizedAuslan = sanitizeActivity({
-    ...auslan,
-    coordinates: resolved.coordinates
-  });
+  assert.equal(resolved.status, 'resolved');
+  const sanitizedAuslan = resolved.activity;
+  assert.deepEqual(sanitizedAuslan.venue.coordinates, { lat: tuartHillSuburb.lat, lng: tuartHillSuburb.lng });
   assert.equal(sanitizedAuslan.id, 'stirling_auslan_storytime_stirling_libraries_osborne_term_4');
   assert.equal(sanitizedAuslan.schedule.start_date, '2026-12-11');
   assert.equal(sanitizedAuslan.schedule.start_time, '09:30');

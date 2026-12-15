@@ -5,8 +5,7 @@ import {
   BASSENDEAN_CONFIG,
   BASSENDEAN_LGA_CENTROID
 } from '../src/crawlers/bassendean-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
 
@@ -72,15 +71,12 @@ test('Bassendean crawler parses RadListViewList cards, filters civic noise, and 
   assert.equal(markets.organizer.name, 'Town of Bassendean');
   assert.equal(markets.source_url, 'https://www.bassendean.wa.gov.au/events/bassendean-christmas-markets/1869');
 
-  const resolution = resolveActivityVenueAndCoordinates(markets, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(markets, {
     fallbackCentroid: BASSENDEAN_LGA_CENTROID
   });
-  const sanitized = sanitizeActivity(
-    applyVenueResolution(
-      { ...markets, venue: { ...markets.venue, coordinates: resolution.coordinates } },
-      resolution
-    )
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitized = resolution.activity;
   assert.equal(sanitized.id, 'bassendean_1869');
   assert.equal(sanitized.schedule.start_date, '2026-11-28');
   assert.equal(sanitized.organizer.id, 'org_town_of_bassendean');

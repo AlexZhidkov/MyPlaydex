@@ -7,8 +7,7 @@ import {
   SWAN_ENDPOINT,
   SWAN_LGA_CENTROID
 } from '../src/crawlers/swan-crawler.js';
-import { sanitizeActivity } from '../src/sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from '../src/venue-resolver.js';
+import { createVenueResolver } from '../src/venue-resolver.js';
 
 const TEST_NOW = new Date('2026-11-25T09:00:00+08:00');
 
@@ -107,20 +106,13 @@ test('City of Swan crawler parses Swan card variations, attributes Organizer, an
   assert.equal(hangout.cost_description, 'Free');
 
   // "Multiple locations" resolves via SWAN_LGA_CENTROID and flags Unreviewed Listing
-  const resolution = resolveActivityVenueAndCoordinates(hangout, {
+  const resolver = createVenueResolver();
+  const resolution = await resolver.resolveActivity(hangout, {
     fallbackCentroid: SWAN_LGA_CENTROID
   });
-  assert.equal(resolution.outOfArea, false);
-  assert.deepEqual(resolution.coordinates, SWAN_LGA_CENTROID);
-  assert.equal(resolution.fallbackReviewReason, 'unmatched_venue');
-
-  const sanitizedHangout = applyVenueResolution(
-    sanitizeActivity(
-      { ...hangout, venue: { ...hangout.venue, coordinates: resolution.coordinates } },
-      TEST_NOW.toISOString()
-    ),
-    resolution
-  );
+  assert.equal(resolution.status, 'resolved');
+  const sanitizedHangout = resolution.activity;
+  assert.deepEqual(sanitizedHangout.venue.coordinates, SWAN_LGA_CENTROID);
   assert.equal(sanitizedHangout.id, 'swan_99123');
   assert.equal(sanitizedHangout.needs_review, true);
   assert.equal(sanitizedHangout.review_reason, 'unmatched_venue');
