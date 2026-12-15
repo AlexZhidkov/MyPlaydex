@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sanitizeListing, resolveListingType, extractCanonicalEntities, hasExplicitOrganizerName } from './sanitizer.js';
 import { reconcileListingWithCatalog } from './entity-matcher.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from './venue-resolver.js';
+import { createVenueResolver } from './venue-resolver.js';
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { parseGeminiCliArgs } from './gemini-cli-options.js';
@@ -111,6 +111,7 @@ function createResultRecord({
 async function executeCrawler({
   crawler,
   urlVerifier,
+  venueResolver,
   venuesCatalog,
   organizersCatalog,
   committer,
@@ -159,29 +160,23 @@ async function executeCrawler({
         if (listingType === 'venue') {
           continue;
         }
-        let resolvedVenue = null;
-        let itemForSanitization = item;
         if (listingType === 'activity') {
-          resolvedVenue = resolveActivityVenueAndCoordinates(item, {
-            venuesCatalog,
-            organizersCatalog,
-            fallbackCentroid: item.fallbackCentroid || item.fallback_centroid || crawler.fallbackCentroid || options.fallbackCentroid || null
-          });
-          if (resolvedVenue.outOfArea && resolvedVenue.outOfRegionReason === 'explicit_out_of_region') {
+          const fallbackCentroid = item.fallbackCentroid || item.fallback_centroid || crawler.fallbackCentroid || options.fallbackCentroid || null;
+          const resolution = await venueResolver.resolveActivity(item, { fallbackCentroid });
+          if (resolution.status === 'out_of_region') {
             continue;
           }
-          if (!resolvedVenue.outOfArea) {
-            itemForSanitization = {
-              ...item,
-              coordinates: resolvedVenue.coordinates,
-              geohash: resolvedVenue.geohash,
-              ...(resolvedVenue.venueOverride ? { venue_name: resolvedVenue.venueOverride.name } : {})
-            };
+          if (resolution.status === 'unresolved' || !resolution.activity) {
+            invalidItems.push({ item, error: 'Missing valid coordinates: venue coordinates { lat, lng } are required' });
+            continue;
           }
+          validItems.push(resolution.activity);
+          validEntries.push({ raw: item, listingType });
+        } else {
+          const sanitized = sanitizeListing(item);
+          validItems.push(sanitized);
+          validEntries.push({ raw: item, listingType });
         }
-        const sanitized = sanitizeListing(itemForSanitization);
-        validItems.push(sanitized);
-        validEntries.push({ raw: item, listingType, resolvedVenue, sanitizedVenue: sanitized.venue });
       } catch (err) {
         invalidItems.push({ item, error: err.message });
       }
@@ -192,45 +187,36 @@ async function executeCrawler({
         ? validItems
         : await urlVerifier.verifyListings(validItems);
 
-      const reconciledItems = [];
+      const activityItems = [];
+      const nonActivityItems = [];
       const canonicalEntitiesByActivityId = new Map();
       for (let idx = 0; idx < verifiedItems.length; idx++) {
         const verifiedItem = verifiedItems[idx];
         const entry = validEntries[idx];
-        const reconciled = reconcileListingWithCatalog(
-          verifiedItem,
-          { venuesCatalog, organizersCatalog },
-          entry?.listingType || 'activity'
-        );
 
         if (entry?.listingType === 'activity') {
-          applyVenueResolution(reconciled, entry.resolvedVenue, entry.sanitizedVenue);
-          const entities = extractCanonicalEntities(reconciled, entry.raw);
+          const entities = extractCanonicalEntities(verifiedItem, entry.raw);
           if (!hasExplicitOrganizerName(entry.raw)) {
             entities.organizer = null;
-            reconciled.needs_review = true;
-            reconciled.review_reason = 'unmatched_organizer';
-          } else if (reconciled.review_reason === 'unmatched_organizer' && entities.organizer) {
+            verifiedItem.needs_review = true;
+            verifiedItem.review_reason = 'unmatched_organizer';
+          } else if (verifiedItem.review_reason === 'unmatched_organizer' && entities.organizer) {
             entities.organizer.needs_review = true;
             entities.organizer.review_reason = 'crawler_created';
-          } else if (reconciled.review_reason === 'uncertain_organizer_match') {
+          } else if (verifiedItem.review_reason === 'uncertain_organizer_match') {
             entities.organizer = null;
           }
-          if (reconciled.id) {
-            canonicalEntitiesByActivityId.set(reconciled.id, entities);
+          if (verifiedItem.id) {
+            canonicalEntitiesByActivityId.set(verifiedItem.id, entities);
           }
-        }
-
-        reconciledItems.push(reconciled);
-      }
-
-      const activityItems = [];
-      const nonActivityItems = [];
-      for (const item of reconciledItems) {
-        if (resolveListingType(item) === 'activity') {
-          activityItems.push(item);
+          activityItems.push(verifiedItem);
         } else {
-          nonActivityItems.push(item);
+          const reconciled = reconcileListingWithCatalog(
+            verifiedItem,
+            { venuesCatalog, organizersCatalog },
+            entry?.listingType || 'organizer'
+          );
+          nonActivityItems.push(reconciled);
         }
       }
 
@@ -332,6 +318,11 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   const activitiesCatalog = Array.isArray(options.existingActivities)
     ? options.existingActivities.map(a => ({ ...a }))
     : (typeof adapter?.scanActivities === 'function' ? await adapter.scanActivities() : []);
+  const venueResolver = createVenueResolver({
+    venuesCatalog,
+    organizersCatalog,
+    placesVenueLookup: options.placesVenueLookup || null
+  });
   const committer = createActivityIngestionCommitter({
     activitiesCatalog,
     adapter,
@@ -350,6 +341,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
         results[idx] = await executeCrawler({
           crawler: activeCrawlers[idx],
           urlVerifier,
+          venueResolver,
           venuesCatalog,
           organizersCatalog,
           committer,
@@ -359,6 +351,11 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
       }
     });
     await Promise.all(workers);
+
+    const createdVenues = venueResolver.getCreatedVenues();
+    if (createdVenues.length > 0 && typeof adapter?.batchUpsertVenues === 'function') {
+      await adapter.batchUpsertVenues(createdVenues);
+    }
   }
 
   let totalRaw = 0;

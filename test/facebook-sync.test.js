@@ -3278,4 +3278,206 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
     const brokenCheckpointDay7 = cacheMap.get('drip_checkpoint|https://www.facebook.com/brokenbase');
     assert.equal(brokenCheckpointDay7?.consecutiveErrors, 2);
   });
+
+  it('Issue #133: resolves parent Organizer home-Venue, avoids 1-hop home-Venue bleed, keeps Places opt-in, and persists created Venues', async () => {
+    const now = new Date('2026-12-01T00:00:00Z');
+    const venuesCatalog = [
+      {
+        id: 'venue_subiaco_tennis_1',
+        name: 'Subiaco Tennis Centre',
+        coordinates: { lat: -31.9462, lng: 115.8234 },
+        geohash: 'qd66hx111',
+        google_place_id: 'ChIJ_subi_tennis'
+      }
+    ];
+
+    const orgHtml = `
+      <html><head>
+        <script type="application/ld+json">[
+          {
+            "@type": "Event",
+            "url": "https://www.facebook.com/events/3001/",
+            "name": "Social Tennis Morning",
+            "startDate": "2026-12-20T09:00:00+08:00"
+          },
+          {
+            "@type": "Event",
+            "url": "https://www.facebook.com/events/3002/",
+            "name": "Court 4 Doubles",
+            "startDate": "2026-12-21T18:00:00+08:00",
+            "location": { "@type": "Place", "name": "Subiaco Tennis Centre - Court 4" }
+          },
+          {
+            "@type": "Event",
+            "url": "https://www.facebook.com/events/3003/",
+            "name": "Away Match at Perth Arena",
+            "startDate": "2026-12-22T18:00:00+08:00",
+            "location": { "@type": "Place", "name": "Perth Arena" }
+          }
+        ]</script>
+      </head></html>
+    `;
+
+    const oneHopHtml = `
+      <html><head>
+        <script type="application/ld+json">{
+          "@type": "Event",
+          "url": "https://www.facebook.com/events/3004/",
+          "name": "Related Club Social",
+          "startDate": "2026-12-23T18:00:00+08:00",
+          "location": { "@type": "Place", "name": "Unlisted Community Hall" }
+        }</script>
+      </head></html>
+    `;
+
+    const orgHtmlWithRelated = orgHtml.replace(
+      '</body>',
+      ''
+    ).replace(
+      '</html>',
+      `<script>{"event_suggested_events":[{"id":"3004"}]}</script></html>`
+    );
+
+    const makeAdapter = () => {
+      const upsertedVenues = [];
+      return {
+        upsertedVenues,
+        async scanVenues() {
+          return venuesCatalog;
+        },
+        async scanOrganizers() {
+          return [
+            {
+              id: 'org_subiaco_tennis',
+              name: 'Subiaco Tennis Club',
+              google_place_id: 'ChIJ_subi_tennis',
+              coordinates: { lat: -31.9462, lng: 115.8234 },
+              contact: { facebook: 'https://www.facebook.com/subiacotennis' }
+            }
+          ];
+        },
+        async batchUpsertActivities(activities) {
+          return { upserted: activities.length };
+        },
+        async batchUpsertVenues(venues) {
+          upsertedVenues.push(...venues);
+          return { upserted: venues.length };
+        }
+      };
+    };
+
+    const fetchFn = async (url) => {
+      if (url.includes('/events/3004')) {
+        return { ok: true, status: 200, text: async () => oneHopHtml };
+      }
+      if (url.includes('/events/3001')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<html><script type="application/ld+json">{"@type":"Event","url":"https://www.facebook.com/events/3001/","name":"Social Tennis Morning","startDate":"2026-12-20T09:00:00+08:00"}</script><script>{"event_suggested_events":[{"id":"3004"}]}</script></html>`
+        };
+      }
+      if (url.includes('/events/3002')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<html><script type="application/ld+json">{"@type":"Event","url":"https://www.facebook.com/events/3002/","name":"Court 4 Doubles","startDate":"2026-12-21T18:00:00+08:00","location":{"@type":"Place","name":"Subiaco Tennis Centre - Court 4"}}</script></html>`
+        };
+      }
+      if (url.includes('/events/3003')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => `<html><script type="application/ld+json">{"@type":"Event","url":"https://www.facebook.com/events/3003/","name":"Away Match at Perth Arena","startDate":"2026-12-22T18:00:00+08:00","location":{"@type":"Place","name":"Perth Arena"}}</script></html>`
+        };
+      }
+      return { ok: true, status: 200, text: async () => orgHtmlWithRelated };
+    };
+
+    // Run 1: Default (Places lookup disabled)
+    const defaultAdapter = makeAdapter();
+    const defaultResult = await runFacebookSync({
+      adapter: defaultAdapter,
+      fetchFn,
+      cacheStore: { read: async () => null, write: async () => {} },
+      options: {
+        url: 'https://www.facebook.com/subiacotennis/events',
+        organizer: 'org_subiaco_tennis',
+        now
+      },
+      logger: { log: () => {}, warn: () => {} }
+    });
+
+    assert.equal(defaultAdapter.upsertedVenues.length, 0);
+
+    const ev3001 = defaultResult.activities.find(a => a.id === 'facebook_3001');
+    assert.ok(ev3001);
+    assert.equal(ev3001.venue.id, 'venue_subiaco_tennis_1');
+    assert.equal(ev3001.venue.name, 'Subiaco Tennis Centre');
+    assert.equal(ev3001.venue.google_place_id, 'ChIJ_subi_tennis');
+    assert.equal(ev3001.needs_review, false);
+    assert.equal(ev3001.review_reason, null);
+
+    const ev3002 = defaultResult.activities.find(a => a.id === 'facebook_3002');
+    assert.ok(ev3002);
+    assert.equal(ev3002.venue.id, 'venue_subiaco_tennis_1');
+    assert.equal(ev3002.needs_review, false);
+
+    // Explicit different Venue name must NOT be overridden by parent Organizer home-Venue
+    const ev3003 = defaultResult.activities.find(a => a.id === 'facebook_3003');
+    assert.ok(ev3003);
+    assert.equal(ev3003.venue.id, null);
+    assert.equal(ev3003.venue.name, 'Perth Arena');
+    assert.equal(ev3003.needs_review, true);
+    assert.equal(ev3003.review_reason, 'unmatched_venue');
+
+    // 1-hop related Activity must NOT inherit parent Organizer home-Venue and has no coords -> filtered_out_of_area
+    assert.equal(defaultResult.activities.some(a => a.id === 'facebook_3004'), false);
+
+    // Run 2: Opt-in placesVenueLookup
+    const placesAdapter = makeAdapter();
+    let placesCalls = 0;
+    const placesVenueLookup = {
+      async lookupVenue({ venueName }) {
+        placesCalls += 1;
+        if (venueName === 'Perth Arena') {
+          return {
+            status: 'found',
+            isNew: true,
+            venue: {
+              id: 'venue_perth_arena_places',
+              name: 'RAC Arena',
+              coordinates: { lat: -31.9484, lng: 115.8520 },
+              geohash: 'qd66hx888',
+              google_place_id: 'ChIJ_rac_arena'
+            }
+          };
+        }
+        return { status: 'not_found', isNew: false, venue: null };
+      }
+    };
+
+    const placesResult = await runFacebookSync({
+      adapter: placesAdapter,
+      fetchFn,
+      cacheStore: { read: async () => null, write: async () => {} },
+      options: {
+        url: 'https://www.facebook.com/subiacotennis/events',
+        organizer: 'org_subiaco_tennis',
+        placesVenueLookup,
+        now
+      },
+      logger: { log: () => {}, warn: () => {} }
+    });
+
+    assert.ok(placesCalls >= 1);
+    assert.equal(venuesCatalog.length, 1, 'Caller venuesCatalog must not be mutated');
+    assert.equal(placesAdapter.upsertedVenues.length, 1);
+    assert.equal(placesAdapter.upsertedVenues[0].id, 'venue_perth_arena_places');
+
+    const placesEv3003 = placesResult.activities.find(a => a.id === 'facebook_3003');
+    assert.equal(placesEv3003.venue.id, 'venue_perth_arena_places');
+    assert.equal(placesEv3003.venue.google_place_id, 'ChIJ_rac_arena');
+    assert.equal(placesEv3003.needs_review, false);
+  });
 });

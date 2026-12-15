@@ -2171,5 +2171,197 @@ test('Issue #121: main respects --concurrency flag and CRAWLER_CONCURRENCY env w
   assert.equal(summarySingle.results[0].crawlerName, 'vincent');
 });
 
+test('Issue #133: runCrawlerHarness resolves via createVenueResolver, keeps Places opt-in, and preserves out-of-Region, invalid-item, URL verification, and Organizer extraction', async () => {
+  const existingVenues = [
+    {
+      id: 'venue_perth_town_hall_qd66hx',
+      name: 'Perth Town Hall',
+      coordinates: { lat: -31.9547, lng: 115.8606 },
+      geohash: 'qd66hx999',
+      google_place_id: 'ChIJPTH'
+    }
+  ];
+
+  const makeHarnessFixtures = () => {
+    const writtenDocs = new Map();
+    const upsertedVenues = [];
+    const adapter = {
+      async scanVenues() {
+        return existingVenues;
+      },
+      async scanOrganizers() {
+        return [];
+      },
+      async scanActivities() {
+        return [];
+      },
+      async batchUpsertListings(listings) {
+        for (const item of listings) {
+          const col = item.id?.startsWith('org_') ? 'organizers' : 'activities';
+          writtenDocs.set(`${col}/${item.id}`, item);
+        }
+        return { upserted: listings.length };
+      },
+      async batchUpsertOrganizers(organizers) {
+        for (const org of organizers) {
+          if (org?.id) writtenDocs.set(`organizers/${org.id}`, org);
+        }
+        return { upserted: organizers.length };
+      },
+      async batchUpsertVenues(venues) {
+        upsertedVenues.push(...venues);
+        return { upserted: venues.length };
+      }
+    };
+
+    const mockFetch = async (url) => {
+      if (url.includes('unreachable')) {
+        return { ok: false, status: 404, url, body: null };
+      }
+      return { ok: true, status: 200, url, body: null };
+    };
+
+    const crawler = {
+      name: 'stirling',
+      async fetchListings() {
+        return [
+          // 1. Out-of-Region (skipped, not counted as invalid)
+          {
+            source: 'stirling',
+            source_id: 'out_of_region',
+            title: 'Bunbury Soccer',
+            sport: 'soccer',
+            venue_name: 'Bunbury Oval',
+            address: 'Bunbury WA 6230',
+            organizer: { name: 'Bunbury FC' },
+            external_url: 'https://stirling.wa.gov.au/bunbury'
+          },
+          // 2. Unresolved coordinates (counted as invalid)
+          {
+            source: 'stirling',
+            source_id: 'unresolved_coords',
+            title: 'Mystery Session',
+            sport: 'tennis',
+            venue_name: '',
+            organizer: { name: 'Mystery Club' },
+            external_url: 'https://stirling.wa.gov.au/mystery'
+          },
+          // 3. Valid Activity matching catalog Venue with reachable URL
+          {
+            source: 'stirling',
+            source_id: 'valid_reachable',
+            title: 'Town Hall Badminton',
+            sport: 'badminton',
+            venue_name: 'Perth Town Hall',
+            organizer: { name: 'City Badminton Club' },
+            external_url: 'https://stirling.wa.gov.au/badminton'
+          },
+          // 4. Unmatched Venue name (triggers Places only when opted in) with unreachable URL
+          {
+            source: 'stirling',
+            source_id: 'places_candidate_1',
+            title: 'Lords Squash Night',
+            sport: 'squash',
+            venue_name: 'Lords Recreation Centre',
+            organizer: { name: 'Lords Squash Club' },
+            external_url: 'https://stirling.wa.gov.au/unreachable-squash'
+          },
+          // 5. Second Activity at same unmatched Venue (reuses in-run created Venue)
+          {
+            source: 'stirling',
+            source_id: 'places_candidate_2',
+            title: 'Lords Pickleball',
+            sport: 'pickleball',
+            venue_name: 'Lords Recreation Centre',
+            organizer: { name: 'Lords Pickleball Club' },
+            external_url: 'https://stirling.wa.gov.au/pickleball'
+          }
+        ];
+      }
+    };
+
+    return { writtenDocs, upsertedVenues, adapter, mockFetch, crawler };
+  };
+
+  // Run 1: Default (Places lookup disabled)
+  const defaultRun = makeHarnessFixtures();
+  const defaultSummary = await runCrawlerHarness({
+    crawlers: [defaultRun.crawler],
+    adapter: defaultRun.adapter,
+    options: {
+      existingVenues,
+      urlVerifierOptions: { fetch: defaultRun.mockFetch },
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  // 1 out_of_region skipped, 3 unresolved (unresolved_coords + 2 places_candidate without coords) -> 3/5 = 60% ERR_SCHEMA_DRIFT
+  assert.equal(defaultSummary.totalRaw, 5);
+  assert.equal(defaultSummary.totalValid, 1);
+  assert.equal(defaultSummary.totalInvalid, 3);
+  assert.equal(defaultSummary.results[0].errorCode, 'ERR_SCHEMA_DRIFT');
+  assert.equal(defaultRun.upsertedVenues.length, 0);
+  assert.equal(defaultRun.writtenDocs.has('activities/stirling_out_of_region'), false);
+  assert.equal(defaultRun.writtenDocs.get('activities/stirling_valid_reachable')?.verified, true);
+  assert.equal(defaultRun.writtenDocs.get('organizers/org_city_badminton_club')?.verified, true);
+
+  // Run 2: Opt-in placesVenueLookup
+  const placesRun = makeHarnessFixtures();
+  let placesLookupCalls = 0;
+  const placesVenueLookup = {
+    async lookupVenue({ venueName }) {
+      placesLookupCalls += 1;
+      if (venueName === 'Lords Recreation Centre') {
+        return {
+          status: 'found',
+          isNew: true,
+          venue: {
+            id: 'venue_lords_places_1',
+            name: 'Lords Recreation Centre',
+            coordinates: { lat: -31.9463, lng: 115.8234 },
+            geohash: 'qd66hx456',
+            google_place_id: 'ChIJ_lords_places'
+          }
+        };
+      }
+      return { status: 'not_found', isNew: false, venue: null };
+    }
+  };
+
+  const placesSummary = await runCrawlerHarness({
+    crawlers: [placesRun.crawler],
+    adapter: placesRun.adapter,
+    options: {
+      existingVenues,
+      placesVenueLookup,
+      urlVerifierOptions: { fetch: placesRun.mockFetch },
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  // 1 out_of_region skipped, 1 unresolved_coords invalid (1/5 = 20%, not > 20%), 3 valid
+  assert.equal(placesSummary.successfulCrawlers, 1);
+  assert.equal(placesSummary.totalValid, 3);
+  assert.equal(placesSummary.totalInvalid, 1);
+  assert.equal(placesSummary.totalUpserted, 3);
+  assert.equal(placesLookupCalls, 1, 'Second Activity should reuse in-run created Venue');
+  assert.equal(existingVenues.length, 1, 'Caller existingVenues array must not be mutated');
+  assert.equal(placesRun.upsertedVenues.length, 1);
+  assert.equal(placesRun.upsertedVenues[0].id, 'venue_lords_places_1');
+
+  const squash = placesRun.writtenDocs.get('activities/stirling_places_candidate_1');
+  assert.equal(squash.venue.id, 'venue_lords_places_1');
+  assert.equal(squash.venue.google_place_id, 'ChIJ_lords_places');
+  assert.equal(squash.verified, false);
+  assert.equal(squash.source_url, null);
+  const squashOrg = placesRun.writtenDocs.get('organizers/org_lords_squash_club');
+  assert.equal(squashOrg.verified, false);
+  assert.equal(squashOrg.source_url, null);
+
+  const pickleball = placesRun.writtenDocs.get('activities/stirling_places_candidate_2');
+  assert.equal(pickleball.venue.id, 'venue_lords_places_1');
+  assert.equal(pickleball.verified, true);
+});
+
 
 

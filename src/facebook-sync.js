@@ -7,7 +7,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { reconcileListingWithCatalog } from './entity-matcher.js';
 import { DEFAULT_LOG_DIR, resolveCliLogger } from './crawler-reporter.js';
 import {
   extractFacebookEventIdFromUrl,
@@ -24,18 +23,14 @@ import { loadDotEnv } from './places-sync.js';
 import {
   computeActivityExpireAt,
   normalizeSport,
-  parseSchedule,
-  sanitizeActivity
+  parseSchedule
 } from './sanitizer.js';
 import {
   deriveFacebookEventsTabUrl,
   normalizeFacebookUrl,
   resolveOrganizerFacebookUrl
 } from './url-utils.js';
-import {
-  applyVenueResolution,
-  resolveActivityVenueAndCoordinates
-} from './venue-resolver.js';
+import { createVenueResolver } from './venue-resolver.js';
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { parseGeminiCliArgs } from './gemini-cli-options.js';
@@ -631,7 +626,7 @@ async function hydrateDiscoveredEventLinks(target, rawEvents, { fetchFn, cacheSt
   };
 }
 
-function ingestExtractedEvent(ev, { venuesCatalog, organizersCatalog, parentOrganizer, isOneHop, now }) {
+async function ingestExtractedEvent(ev, { venueResolver, organizersCatalog, parentOrganizer, isOneHop, now }) {
   if (ev.is_online) {
     return { status: 'filtered_online' };
   }
@@ -643,56 +638,37 @@ function ingestExtractedEvent(ev, { venuesCatalog, organizersCatalog, parentOrga
   }
 
   const eventSubcategory = ev.subcategory || ev.sport || normalizeSport(`${ev.title || ''} ${ev.description || ''}`);
-
   const effectiveParentOrganizer = isOneHop ? null : parentOrganizer;
-  const resolved = resolveActivityVenueAndCoordinates(ev, {
-    venuesCatalog,
-    organizersCatalog,
-    parentOrganizer: effectiveParentOrganizer
-  });
-  if (resolved.outOfArea) {
-    return { status: 'filtered_out_of_area' };
-  }
-
-  const organizerInput = ev.organizer_name
-    ? { name: ev.organizer_name }
-    : (effectiveParentOrganizer ? { id: effectiveParentOrganizer.id, name: effectiveParentOrganizer.name } : undefined);
-
-  const sanitized = sanitizeActivity({
+  const resolved = await venueResolver.resolveActivity({
     ...ev,
     source: 'facebook',
     source_id: ev.source_id,
     source_url: ev.source_url,
     verified: true,
     subcategory: eventSubcategory,
-    coordinates: resolved.coordinates,
-    geohash: resolved.geohash,
-    venue_name: resolved.venueOverride?.name || ev.venue_name || '',
-    organizer: organizerInput,
     schedule
+  }, {
+    parentOrganizer: effectiveParentOrganizer
   });
+  if (resolved.status !== 'resolved' || !resolved.activity) {
+    return { status: 'filtered_out_of_area' };
+  }
 
-  const reconciled = reconcileListingWithCatalog(
-    sanitized,
-    { venuesCatalog, organizersCatalog },
-    'activity'
-  );
+  const activity = resolved.activity;
 
-  applyVenueResolution(reconciled, resolved, sanitized.venue);
-
-  if (!isOneHop && reconciled.subcategory === 'other') {
-    const matchedOrg = (reconciled.organizer?.id
-      ? organizersCatalog.find(o => o.id === reconciled.organizer.id)
+  if (!isOneHop && activity.subcategory === 'other') {
+    const matchedOrg = (activity.organizer?.id
+      ? organizersCatalog.find(o => o.id === activity.organizer.id)
       : null) || parentOrganizer;
     const inheritedSport = resolveOrganizerSubcategory(matchedOrg);
     if (inheritedSport) {
-      reconciled.subcategory = inheritedSport;
+      activity.subcategory = inheritedSport;
     }
   }
 
-  reconciled.verified = true;
-  reconciled.source_url = normalizeFacebookUrl(ev.source_url) || ev.source_url;
-  return { status: 'valid', activity: reconciled };
+  activity.verified = true;
+  activity.source_url = normalizeFacebookUrl(ev.source_url) || ev.source_url;
+  return { status: 'valid', activity };
 }
 
 /**
@@ -832,6 +808,12 @@ export async function runFacebookSync({
     stoppedReason: null
   };
 
+  const venueResolver = createVenueResolver({
+    venuesCatalog,
+    organizersCatalog,
+    placesVenueLookup: options.placesVenueLookup || null
+  });
+
   const committer = createActivityIngestionCommitter({
     activitiesCatalog: initialActivities,
     adapter,
@@ -957,8 +939,8 @@ export async function runFacebookSync({
         if (limit !== undefined && committer.getCommittedActivities().length >= limit) {
           break;
         }
-        const outcome = ingestExtractedEvent(ev, {
-          venuesCatalog,
+        const outcome = await ingestExtractedEvent(ev, {
+          venueResolver,
           organizersCatalog,
           parentOrganizer: target.organizer,
           isOneHop: false,
@@ -1020,8 +1002,8 @@ export async function runFacebookSync({
             if (limit !== undefined && committer.getCommittedActivities().length >= limit) {
               break;
             }
-            await recordOutcome(ingestExtractedEvent(ev, {
-              venuesCatalog,
+            await recordOutcome(await ingestExtractedEvent(ev, {
+              venueResolver,
               organizersCatalog,
               parentOrganizer: null,
               isOneHop: true,
@@ -1044,6 +1026,10 @@ export async function runFacebookSync({
     if (!dryRun && clearedOrganizerIds.length > 0 && adapter?.batchClearOrganizerFacebook) {
       const clearRes = await adapter.batchClearOrganizerFacebook(clearedOrganizerIds);
       clearedTargets = clearRes?.updated ?? clearedOrganizerIds.length;
+    }
+    const createdVenues = venueResolver.getCreatedVenues();
+    if (!dryRun && createdVenues.length > 0 && adapter?.batchUpsertVenues) {
+      await adapter.batchUpsertVenues(createdVenues);
     }
     await cacheStore?.flush?.();
     await committer.flush();
