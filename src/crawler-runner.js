@@ -9,8 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { sanitizeListing, resolveListingType, extractCanonicalEntities, hasExplicitOrganizerName } from './sanitizer.js';
 import { reconcileListingWithCatalog } from './entity-matcher.js';
 import { applyVenueResolution, resolveActivityVenueAndCoordinates } from './venue-resolver.js';
-import { deduplicateActivities } from './activity-deduplicator.js';
-import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
@@ -79,21 +78,6 @@ export function resolveCrawlerConcurrency(value, fallback = DEFAULT_CRAWLER_CONC
 }
 
 /**
- * Creates a FIFO serial async queue so shared-state mutations and Firestore
- * batch writes execute one at a time without blocking subsequent tasks if one fails.
- */
-function createSerialQueue() {
-  let tail = Promise.resolve();
-  return {
-    enqueue(task) {
-      const run = tail.then(task);
-      tail = run.catch(() => {});
-      return run;
-    }
-  };
-}
-
-/**
  * Builds a standardized crawler execution record.
  */
 function createResultRecord({
@@ -126,12 +110,10 @@ function createResultRecord({
  */
 async function executeCrawler({
   crawler,
-  adapter,
   urlVerifier,
   venuesCatalog,
   organizersCatalog,
-  sharedState,
-  commitQueue,
+  committer,
   options,
   logger
 }) {
@@ -211,6 +193,7 @@ async function executeCrawler({
         : await urlVerifier.verifyListings(validItems);
 
       const reconciledItems = [];
+      const canonicalEntitiesByActivityId = new Map();
       for (let idx = 0; idx < verifiedItems.length; idx++) {
         const verifiedItem = verifiedItems[idx];
         const entry = validEntries[idx];
@@ -233,12 +216,9 @@ async function executeCrawler({
           } else if (reconciled.review_reason === 'uncertain_organizer_match') {
             entities.organizer = null;
           }
-          Object.defineProperty(reconciled, '_canonicalEntities', {
-            value: entities,
-            enumerable: false,
-            configurable: true,
-            writable: true
-          });
+          if (reconciled.id) {
+            canonicalEntitiesByActivityId.set(reconciled.id, entities);
+          }
         }
 
         reconciledItems.push(reconciled);
@@ -254,49 +234,12 @@ async function executeCrawler({
         }
       }
 
-      upsertedCount = await commitQueue.enqueue(async () => {
-        let itemsToPersist = nonActivityItems;
-        let reviewedActivitiesToUpsert = [];
-        let llmDeleteIds = [];
-
-        if (activityItems.length > 0) {
-          const dedupResult = deduplicateActivities(activityItems, sharedState.activitiesCatalog);
-          const reviewed = await reviewIngestionBorderlineDuplicates({
-            activitiesToUpsert: dedupResult.activitiesToUpsert,
-            catalog: dedupResult.catalog,
-            existingIds: sharedState.persistedActivityIds,
-            geminiClient: options.geminiClient || null,
-            noLlm: Boolean(options.noLlm),
-            logger
-          });
-          sharedState.activitiesCatalog = reviewed.catalog;
-          reviewedActivitiesToUpsert = reviewed.activitiesToUpsert;
-          llmDeleteIds = reviewed.activityIdsToDelete;
-          itemsToPersist = [...reviewedActivitiesToUpsert, ...nonActivityItems];
-
-          const reviewStats = reviewed.llmReview?.stats || {};
-          sharedState.llmDuplicateReview.candidates += reviewStats.candidates ?? 0;
-          sharedState.llmDuplicateReview.evaluated += reviewStats.evaluated ?? 0;
-          sharedState.llmDuplicateReview.merged += reviewStats.merged ?? 0;
-          sharedState.llmDuplicateReview.markedDistinct += reviewStats.markedDistinct ?? 0;
-          sharedState.llmDuplicateReview.flaggedForAdmin += reviewStats.flaggedForAdmin ?? 0;
-          sharedState.llmDuplicateReview.failedBatches += reviewStats.failedBatches ?? 0;
-        }
-
-        const writeResult = typeof adapter.batchUpsertListings === 'function'
-          ? await adapter.batchUpsertListings(itemsToPersist)
-          : await adapter.batchUpsertActivities(itemsToPersist);
-        for (const act of reviewedActivitiesToUpsert) {
-          if (act?.id) sharedState.persistedActivityIds.add(act.id);
-        }
-        if (llmDeleteIds.length > 0 && typeof adapter.batchApplyActivityDeduplication === 'function') {
-          await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: llmDeleteIds });
-          for (const delId of llmDeleteIds) {
-            sharedState.persistedActivityIds.delete(delId);
-          }
-        }
-        return writeResult.upserted;
+      const commitResult = await committer.commit({
+        activities: activityItems,
+        nonActivityItems,
+        canonicalEntitiesByActivityId
       });
+      upsertedCount = commitResult.upserted;
     }
 
     const durationMs = Date.now() - startTime;
@@ -389,21 +332,13 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   const activitiesCatalog = Array.isArray(options.existingActivities)
     ? options.existingActivities.map(a => ({ ...a }))
     : (typeof adapter?.scanActivities === 'function' ? await adapter.scanActivities() : []);
-  const persistedActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
-
-  const sharedState = {
+  const committer = createActivityIngestionCommitter({
     activitiesCatalog,
-    persistedActivityIds,
-    llmDuplicateReview: {
-      candidates: 0,
-      evaluated: 0,
-      merged: 0,
-      markedDistinct: 0,
-      flaggedForAdmin: 0,
-      failedBatches: 0
-    }
-  };
-  const commitQueue = createSerialQueue();
+    adapter,
+    geminiClient: options.geminiClient || null,
+    noLlm: Boolean(options.noLlm),
+    logger
+  });
   const results = new Array(activeCrawlers.length);
 
   if (activeCrawlers.length > 0) {
@@ -414,12 +349,10 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
         const idx = nextIndex++;
         results[idx] = await executeCrawler({
           crawler: activeCrawlers[idx],
-          adapter,
           urlVerifier,
           venuesCatalog,
           organizersCatalog,
-          sharedState,
-          commitQueue,
+          committer,
           options,
           logger
         });
@@ -455,7 +388,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
     totalValid,
     totalInvalid,
     totalUpserted,
-    llmDuplicateReview: sharedState.llmDuplicateReview,
+    llmDuplicateReview: committer.getStats().llmDuplicateReview,
     results
   };
 

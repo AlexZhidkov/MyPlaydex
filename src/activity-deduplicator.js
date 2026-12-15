@@ -971,6 +971,7 @@ function toCreatedAtMillis(value) {
 export function deduplicateActivities(incomingActivities = [], existingActivities = []) {
   const catalog = existingActivities.map(doc => ({ ...doc }));
   const upsertMap = new Map();
+  const merges = [];
   const stats = {
     total: incomingActivities.length,
     merged: 0,
@@ -988,24 +989,18 @@ export function deduplicateActivities(incomingActivities = [], existingActivitie
 
     if (bestMergeIndex !== -1) {
       const merged = mergeMatchedActivities(catalog[bestMergeIndex], incoming);
-      if (incoming._canonicalEntities) {
-        const preservedEntities = {
-          ...incoming._canonicalEntities,
-          activity: merged
-        };
-        const existingCurated = Array.isArray(catalog[bestMergeIndex].curated_fields)
-          ? catalog[bestMergeIndex].curated_fields
-          : [];
-        if (catalog[bestMergeIndex].needs_review === false || existingCurated.includes('organizer')) {
-          preservedEntities.organizer = null;
-        }
-        Object.defineProperty(merged, '_canonicalEntities', {
-          value: preservedEntities,
-          enumerable: false,
-          configurable: true,
-          writable: true
-        });
-      }
+      const existingCurated = Array.isArray(catalog[bestMergeIndex].curated_fields)
+        ? catalog[bestMergeIndex].curated_fields
+        : [];
+      const survivorWasCurated =
+        catalog[bestMergeIndex].needs_review === false ||
+        existingCurated.includes('organizer');
+      merges.push({
+        incomingId: incoming?.id || null,
+        survivorId: merged?.id || null,
+        survivorWasCurated,
+        reason: bestMergeMatch.reason
+      });
       catalog[bestMergeIndex] = merged;
       upsertMap.set(merged.id, merged);
       stats.merged += 1;
@@ -1021,14 +1016,6 @@ export function deduplicateActivities(incomingActivities = [], existingActivitie
       sources: ownSources,
       source_keys: ownSources.map(s => s.source_key)
     };
-    if (incoming._canonicalEntities) {
-      Object.defineProperty(prepared, '_canonicalEntities', {
-        value: { ...incoming._canonicalEntities, activity: prepared },
-        enumerable: false,
-        configurable: true,
-        writable: true
-      });
-    }
 
     if (bestBorderlineIndex !== -1) {
       prepared.needs_review = true;
@@ -1046,7 +1033,8 @@ export function deduplicateActivities(incomingActivities = [], existingActivitie
   return {
     activitiesToUpsert: Array.from(upsertMap.values()),
     catalog,
-    stats
+    stats,
+    merges
   };
 }
 

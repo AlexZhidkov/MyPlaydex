@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { createFileCacheStore } from '../src/file-cache.js';
-import { buildDeterministicSourceId } from '../src/markdown-activity-extractor.js';
+import { buildDeterministicSourceId } from '../src/web-activity-extractor.js';
 import {
   reconcileStaleWeeklyActivities,
   runOrganizerWebsiteSync

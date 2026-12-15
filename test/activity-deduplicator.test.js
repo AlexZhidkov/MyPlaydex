@@ -867,15 +867,6 @@ test('Issue #66: deduplicateActivities preserves curated_fields and suppresses o
     demographics: { gender: 'women', age: 'adults' },
     organizer: { id: 'org_eb_hoops', name: 'Eventbrite Hoops' }
   });
-  Object.defineProperty(incomingEventbrite, '_canonicalEntities', {
-    value: {
-      activity: incomingEventbrite,
-      organizer: { id: 'org_eb_hoops', name: 'Eventbrite Hoops' }
-    },
-    enumerable: false,
-    configurable: true,
-    writable: true
-  });
 
   const res = deduplicateActivities([incomingEventbrite], [curatedExisting]);
   assert.equal(res.activitiesToUpsert.length, 1);
@@ -889,7 +880,10 @@ test('Issue #66: deduplicateActivities preserves curated_fields and suppresses o
   assert.deepEqual(merged.schedule, curatedSchedule);
   assert.equal(merged.expire_at, '2026-12-12T16:00:00.000Z');
   assert.deepEqual(merged.organizer, { id: 'org_curated_hoops', name: 'Curated Hoops' });
-  assert.equal(merged._canonicalEntities.organizer, null);
+  assert.equal(res.merges.length, 1);
+  assert.equal(res.merges[0].incomingId, incomingEventbrite.id);
+  assert.equal(res.merges[0].survivorId, 'facebook_curated_66');
+  assert.equal(res.merges[0].survivorWasCurated, true);
   // Untouched fields and Source References still merge
   assert.equal(merged.demographics.gender, 'women');
   assert.deepEqual(merged.source_keys, ['eventbrite_6601', 'facebook_curated_66']);

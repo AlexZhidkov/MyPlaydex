@@ -4,7 +4,13 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createFileCacheStore } from '../src/file-cache.js';
-import { createFirecrawlClient, createFirecrawlClientFromEnv } from '../src/firecrawl-client.js';
+import {
+  createFirecrawlClient,
+  createFirecrawlClientFromEnv,
+  isFirecrawlHealthOk,
+  isHardDeadDomainError,
+  isLocalSidecarUnavailableError
+} from '../src/firecrawl-client.js';
 
 test('createFirecrawlClient returns null when baseUrl is missing or invalid', () => {
   assert.equal(createFirecrawlClient({}), null);
@@ -149,10 +155,11 @@ test('createFirecrawlClient caches scrape and map responses via file-cache.js wi
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
-test('createFirecrawlClient surfaces HTTP and API errors cleanly', async () => {
+test('createFirecrawlClient surfaces HTTP and API errors cleanly when rawHttpFallback is disabled', async () => {
   const errorClient = createFirecrawlClient({
     baseUrl: 'http://127.0.0.1:3002',
     sleepFn: async () => {},
+    rawHttpFallback: false,
     fetchFn: async () => ({
       ok: true,
       status: 200,
@@ -170,4 +177,139 @@ test('createFirecrawlClient surfaces HTTP and API errors cleanly', async () => {
     assert.match(err.message, /RENDER_FAILED/);
     assert.match(err.message, /did not finish loading in time/);
   }
+});
+
+test('createFirecrawlClient falls back to raw HTTP on RENDER_FAILED/timeout without caching degraded responses', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-fc-raw-'));
+  const cacheStore = createFileCacheStore(path.join(tmpDir, 'firecrawl-cache.json'));
+  const rawUrls = [];
+  let firecrawlScrapeCalls = 0;
+
+  const client = createFirecrawlClient({
+    baseUrl: 'http://127.0.0.1:3002',
+    sleepFn: async () => {},
+    cacheStore,
+    logger: { warn() {} },
+    fetchFn: async (url) => {
+      if (url.startsWith('http://127.0.0.1:3002/')) {
+        firecrawlScrapeCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { success: false, code: 'RENDER_FAILED', error: 'chrome-error://chromewebdata/' };
+          }
+        };
+      }
+      rawUrls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        url: 'https://club.org.au/events',
+        headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+        async text() {
+          return `
+            <html>
+              <head><style>.x{color:red}</style><script>console.log('noise')</script></head>
+              <body>
+                <noscript>Enable JS</noscript>
+                <svg><text>Icon</text></svg>
+                <p>Join <a href="/club/badminton">Social Badminton</a> every Tuesday.</p>
+              </body>
+            </html>
+          `;
+        }
+      };
+    }
+  });
+
+  const first = await client.scrape('https://club.org.au/events', { formats: ['html', 'markdown'] });
+  assert.equal(first.usedRawHttpFallback, true);
+  assert.equal(first.fromRawHttpFallback, true);
+  assert.equal(first.fromCache, false);
+  assert.doesNotMatch(first.markdown, /console\.log|Enable JS|Icon|\.x\{/);
+  assert.match(first.markdown, /\[Social Badminton\]\(https:\/\/club\.org\.au\/club\/badminton\)/);
+  assert.deepEqual(client.getStats(), { rawHttpFallbackCalls: 1, rawHttpFallbackSuccesses: 1 });
+
+  // Second call must hit Firecrawl again rather than serving the degraded fallback from cache
+  const second = await client.scrape('https://club.org.au/events', { formats: ['html', 'markdown'] });
+  assert.equal(second.usedRawHttpFallback, true);
+  assert.equal(firecrawlScrapeCalls, 2);
+  assert.equal(rawUrls.length, 2);
+  assert.deepEqual(client.getStats(), { rawHttpFallbackCalls: 2, rawHttpFallbackSuccesses: 2 });
+
+  await fs.rm(tmpDir, { recursive: true, force: true });
+});
+
+test('createFirecrawlClient skips raw HTTP fallback for PDFs, hard DNS/connection errors, and local sidecar outages', async () => {
+  const rawCalls = [];
+  const client = createFirecrawlClient({
+    baseUrl: 'http://127.0.0.1:3002',
+    sleepFn: async () => {},
+    logger: { warn() {} },
+    fetchFn: async (url, init) => {
+      if (!url.startsWith('http://127.0.0.1:3002/')) {
+        rawCalls.push(url);
+        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'text/html' }), async text() { return '<html/>'; } };
+      }
+      const body = JSON.parse(init.body);
+      if (body.url.endsWith('.pdf')) {
+        return { ok: true, status: 200, async json() { return { success: false, code: 'RENDER_FAILED', error: 'timeout' }; } };
+      }
+      if (body.url.includes('dead')) {
+        return { ok: false, status: 502, async text() { return '{"success":false,"code":"RENDER_FAILED","error":"net::ERR_NAME_NOT_RESOLVED"}'; } };
+      }
+      if (body.url.includes('refused')) {
+        return { ok: false, status: 502, async text() { return '{"success":false,"code":"RENDER_FAILED","error":"net::ERR_CONNECTION_REFUSED"}'; } };
+      }
+      const err = new Error('fetch failed');
+      err.cause = { code: 'ECONNREFUSED' };
+      throw err;
+    }
+  });
+
+  await assert.rejects(() => client.scrape('https://council.wa.gov.au/timetable.pdf'), /RENDER_FAILED/);
+  await assert.rejects(() => client.scrape('https://dead.org.au/'), /ERR_NAME_NOT_RESOLVED/);
+  await assert.rejects(() => client.scrape('https://refused.org.au/'), /ERR_CONNECTION_REFUSED/);
+  await assert.rejects(() => client.scrape('https://sidecar-down.org.au/'), /fetch failed/);
+
+  assert.equal(rawCalls.length, 0);
+  assert.deepEqual(client.getStats(), { rawHttpFallbackCalls: 0, rawHttpFallbackSuccesses: 0 });
+  assert.equal(isHardDeadDomainError('net::ERR_SOCKS_CONNECTION_FAILED'), true);
+  assert.equal(isLocalSidecarUnavailableError(new Error('fetch failed')), true);
+});
+
+test('createFirecrawlClient rejects non-200 or non-HTML raw HTTP fallback responses cleanly and evaluates /health', async () => {
+  let healthPayload = { status: 'ok' };
+  let healthShouldThrow = false;
+  const client = createFirecrawlClient({
+    baseUrl: 'http://127.0.0.1:3002',
+    sleepFn: async () => {},
+    logger: { warn() {} },
+    fetchFn: async (url) => {
+      if (url.endsWith('/health')) {
+        if (healthShouldThrow) throw new Error('ECONNREFUSED');
+        return { ok: true, status: 200, async json() { return healthPayload; } };
+      }
+      if (url.startsWith('http://127.0.0.1:3002/')) {
+        return { ok: false, status: 504, async text() { return 'Gateway Timeout'; } };
+      }
+      if (url.includes('/not-found')) {
+        return { ok: false, status: 404, headers: new Headers({ 'content-type': 'text/html' }), async text() { return 'Not Found'; } };
+      }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/pdf' }), async text() { return '%PDF-1.4'; } };
+    }
+  });
+
+  await assert.rejects(() => client.scrape('https://club.org.au/not-found'), /raw HTTP fallback failed.*HTTP 404/);
+  await assert.rejects(() => client.scrape('https://club.org.au/doc'), /raw HTTP fallback failed.*application\/pdf/);
+  assert.deepEqual(client.getStats(), { rawHttpFallbackCalls: 2, rawHttpFallbackSuccesses: 0 });
+
+  assert.deepEqual(await client.checkHealth(), { ok: true, result: { status: 'ok' } });
+  healthPayload = { status: 'degraded' };
+  assert.equal((await client.checkHealth()).reason, 'firecrawl_unhealthy');
+  healthShouldThrow = true;
+  assert.equal((await client.checkHealth()).reason, 'firecrawl_unavailable');
+  assert.equal(isFirecrawlHealthOk({ ok: false }), false);
+  assert.equal(isFirecrawlHealthOk({ status: 'healthy' }), true);
 });

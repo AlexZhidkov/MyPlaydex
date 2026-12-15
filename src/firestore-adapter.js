@@ -6,7 +6,7 @@
  */
 
 import { FieldValue, Timestamp } from 'firebase-admin/firestore';
-import { computeActivityExpireAt, extractCanonicalEntities, mergeActivityDocuments, mergeEntityDocuments, resolveListingType } from './sanitizer.js';
+import { computeActivityExpireAt, mergeActivityDocuments, mergeEntityDocuments, resolveListingType } from './sanitizer.js';
 
 const FIRESTORE_MAX_BATCH_SIZE = 500;
 
@@ -267,16 +267,21 @@ export function createFirestoreAdapter(options = {}) {
   }
 
   /**
-   * Builds candidate write operations for a single Activity, Organizer, or Venue listing.
+   * Builds candidate write operations for a single Activity, Organizer, Venue, or Region record.
    *
    * @param {object} item
-   * @param {'activity' | 'organizer' | 'venue'} [explicitType]
+   * @param {'activity' | 'organizer' | 'venue' | 'region'} [explicitType]
    * @returns {Array<{ col: string, id: string, data: object, mergeable?: boolean }>}
    */
   function buildCandidateOps(item, explicitType) {
     const now = Timestamp.now();
     const cleanItem = getCleanDocument(item);
-    const resolvedType = explicitType || resolveListingType(cleanItem);
+    const isRegion =
+      explicitType === 'region' ||
+      cleanItem.entity_type === 'region' ||
+      cleanItem.listing_type === 'region' ||
+      (typeof cleanItem.id === 'string' && cleanItem.id.startsWith('reg_'));
+    const resolvedType = isRegion ? 'region' : (explicitType || resolveListingType(cleanItem));
 
     const ops = [];
 
@@ -294,8 +299,14 @@ export function createFirestoreAdapter(options = {}) {
       return ops;
     }
 
-    const entities = item._canonicalEntities || extractCanonicalEntities(item);
-    const cleanActivity = withAuditTimestamps(getCleanDocument(entities.activity || item), now);
+    if (resolvedType === 'region') {
+      if (cleanItem.id) {
+        ops.push({ col: regionsCollectionName, id: cleanItem.id, data: withAuditTimestamps(cleanItem, now) });
+      }
+      return ops;
+    }
+
+    const cleanActivity = withAuditTimestamps(cleanItem, now);
     const rawExpireAt = cleanActivity.expire_at !== undefined
       ? cleanActivity.expire_at
       : computeActivityExpireAt(cleanActivity.schedule || cleanActivity);
@@ -305,12 +316,6 @@ export function createFirestoreAdapter(options = {}) {
 
     if (cleanActivity.id) {
       ops.push({ col: collectionName, id: cleanActivity.id, data: cleanActivity, mergeFn: mergeActivityDocuments });
-    }
-    if (entities.organizer && entities.organizer.id) {
-      ops.push({ col: organizersCollectionName, id: entities.organizer.id, data: withAuditTimestamps(entities.organizer, now), mergeable: true, mergeFn: mergeEntityDocuments });
-    }
-    if (entities.region && entities.region.id) {
-      ops.push({ col: regionsCollectionName, id: entities.region.id, data: withAuditTimestamps(entities.region, now) });
     }
 
     return ops;
@@ -688,6 +693,10 @@ export function createFirestoreAdapter(options = {}) {
 
     batchUpsertVenues(venues = []) {
       return batchUpsertRecords(venues, 'venue');
+    },
+
+    batchUpsertRegions(regions = []) {
+      return batchUpsertRecords(regions, 'region');
     },
 
     batchUpsertListings(listings = []) {

@@ -383,7 +383,7 @@ describe('Duplicate Activity Reviewer (Issue #78)', () => {
 describe('reviewIngestionBorderlineDuplicates', () => {
   const silentLogger = { log() {}, warn() {}, error() {} };
 
-  it('auto-dismisses distinct borderline pairs, writes symmetric not_duplicate_of, and preserves _canonicalEntities', async () => {
+  it('auto-dismisses distinct borderline pairs and writes symmetric not_duplicate_of', async () => {
     const existing = makeActivity({
       id: 'humanitix_scarb',
       source: 'humanitix',
@@ -400,12 +400,6 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       review_reason: 'possible_duplicate',
       duplicate_candidate_id: 'humanitix_scarb',
       schedule: { recurrence: 'none', day_of_week: 6, start_time: null, end_time: null, start_date: null, end_date: null }
-    });
-    Object.defineProperty(incoming, '_canonicalEntities', {
-      value: { venue: { id: 'venue_loftus' }, organizer: null, activity: incoming },
-      enumerable: false,
-      configurable: true,
-      writable: true
     });
 
     const pairId = buildDuplicatePairId('swan_24262', 'humanitix_scarb');
@@ -437,12 +431,10 @@ describe('reviewIngestionBorderlineDuplicates', () => {
     assert.equal(updatedIncoming.duplicate_candidate_id, null);
     assert.deepEqual(updatedIncoming.not_duplicate_of, ['humanitix_scarb']);
     assert.deepEqual(updatedExisting.not_duplicate_of, ['swan_24262']);
-    assert.ok(updatedIncoming._canonicalEntities, 'preserves _canonicalEntities on updated incoming doc');
-    assert.equal(updatedIncoming._canonicalEntities.activity, updatedIncoming);
     assert.equal(result.llmReview.stats.markedDistinct, 1);
   });
 
-  it('auto-merges duplicate borderline pairs into existing survivor, omits unpersisted incoming from deletes, and suppresses curated organizer', async () => {
+  it('auto-merges duplicate borderline pairs into existing survivor and omits unpersisted incoming from deletes', async () => {
     const existing = makeActivity({
       id: 'eb_existing',
       source: 'eventbrite',
@@ -461,12 +453,6 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       review_reason: 'possible_duplicate',
       duplicate_candidate_id: 'eb_existing',
       created_at: '2026-11-15T00:00:00.000Z'
-    });
-    Object.defineProperty(incoming, '_canonicalEntities', {
-      value: { venue: { id: 'venue_loftus' }, organizer: { id: 'org_fb', name: 'FB Org' }, activity: incoming },
-      enumerable: false,
-      configurable: true,
-      writable: true
     });
 
     const pairId = buildDuplicatePairId('fb_new', 'eb_existing');
@@ -495,8 +481,6 @@ describe('reviewIngestionBorderlineDuplicates', () => {
     const survivor = result.activitiesToUpsert[0];
     assert.equal(survivor.id, 'eb_existing');
     assert.ok(survivor.source_keys.includes('facebook_new'));
-    assert.ok(survivor._canonicalEntities);
-    assert.equal(survivor._canonicalEntities.organizer, null);
     assert.equal(result.llmReview.stats.merged, 1);
   });
 
@@ -545,7 +529,7 @@ describe('reviewIngestionBorderlineDuplicates', () => {
     assert.equal(result.activitiesToUpsert[0].id, 'eb_older');
   });
 
-  it('keeps low-confidence pairs flagged with duplicate_review rationale and preserves _canonicalEntities', async () => {
+  it('keeps low-confidence pairs flagged with duplicate_review rationale', async () => {
     const existing = makeActivity({ id: 'act_a', title: 'Community Run' });
     const incoming = makeActivity({
       id: 'act_b',
@@ -555,12 +539,6 @@ describe('reviewIngestionBorderlineDuplicates', () => {
       needs_review: true,
       review_reason: 'possible_duplicate',
       duplicate_candidate_id: 'act_a'
-    });
-    Object.defineProperty(incoming, '_canonicalEntities', {
-      value: { venue: { id: 'venue_loftus' }, organizer: null, activity: incoming },
-      enumerable: false,
-      configurable: true,
-      writable: true
     });
 
     const pairId = buildDuplicatePairId('act_b', 'act_a');
@@ -590,7 +568,6 @@ describe('reviewIngestionBorderlineDuplicates', () => {
     assert.equal(flagged.review_reason, 'possible_duplicate');
     assert.equal(flagged.duplicate_review?.confidence, 'low');
     assert.equal(flagged.duplicate_review?.reason, 'Ambiguous sparse listing.');
-    assert.ok(flagged._canonicalEntities);
     assert.equal(result.llmReview.stats.flaggedForAdmin, 1);
   });
 

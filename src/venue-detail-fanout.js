@@ -12,9 +12,9 @@ import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
   buildWebsiteSourceRef,
-  extractMarkdownActivitiesWithMeta,
+  createWebActivityExtractor,
   resolvePreferredActivityUrl
-} from './markdown-activity-extractor.js';
+} from './web-activity-extractor.js';
 
 export const DEFAULT_DETAIL_CACHE_TTL_MS = 10 * 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_DETAIL_SCRAPES_PER_RUN = 25;
@@ -393,6 +393,7 @@ async function scrapeAndExtractDetailEntry({
   geminiClient,
   detailCacheStore = null,
   extractVenueJsonLdActivities,
+  webExtractor = null,
   now,
   nowMs,
   refresh,
@@ -406,59 +407,52 @@ async function scrapeAndExtractDetailEntry({
     refresh
   });
 
-  const jsonLdItems = typeof extractVenueJsonLdActivities === 'function'
-    ? extractVenueJsonLdActivities(scraped?.html || '', {
-        scrapedUrl: detailUrl,
-        venueSeed,
-        now
-      })
-    : [];
+  const activeExtractor = webExtractor || createWebActivityExtractor({
+    geminiClient,
+    cacheStore: detailCacheStore,
+    now,
+    refresh,
+    force,
+    writeCache: true,
+    logger,
+    logPrefix: '[Venue Detail Fan-Out]'
+  });
 
-  const jsonLdNeedsFallback = jsonLdItems.length === 0
-    || jsonLdItems.some(item => item._missingStartTime || isMultiSessionDateRange(item));
-
-  let selectedItems = jsonLdItems;
-
-  if (
-    jsonLdNeedsFallback
-    && geminiClient
-    && typeof scraped?.markdown === 'string'
-    && scraped.markdown.trim()
-  ) {
-    const extraction = await extractMarkdownActivitiesWithMeta({
-      markdown: scraped.markdown,
-      scrapedUrl: detailUrl,
-      organizer: null,
-      venueName: venueSeed?.name || '',
-      source: 'venue_website',
-      geminiClient,
-      cacheStore: detailCacheStore,
-      refresh,
-      force,
-      writeCache: true,
-      now,
-      logger
-    });
-    if (extraction.cacheHit) {
-      stats.llmSkippedUnchanged += 1;
-    } else if (extraction.calledGemini) {
-      stats.llmFallbackCalls += 1;
-    }
-    const markdownItems = extraction.activities
-      .filter(item => item?.schedule?.recurrence === 'none' && Boolean(item?.schedule?.start_date))
-      .map(item => ({
-        ...item,
-        category: item.category || venueSeed?.defaultCategory
-      }));
-
-    if (
+  const extraction = await activeExtractor.extractFromPage({
+    html: scraped?.html || '',
+    markdown: scraped?.markdown || '',
+    scrapedUrl: detailUrl,
+    mode: 'venue',
+    venueSeed,
+    venueName: venueSeed?.name || '',
+    source: 'venue_website',
+    cacheStore: detailCacheStore,
+    writeCache: true,
+    extractJsonLd: typeof extractVenueJsonLdActivities === 'function' ? extractVenueJsonLdActivities : null,
+    shouldFallbackToLlm: (jsonLdItems) =>
       jsonLdItems.length === 0
-      || markdownItems.length > jsonLdItems.length
-      || countCompletePerformances(markdownItems) > countCompletePerformances(jsonLdItems)
-    ) {
-      selectedItems = markdownItems;
-    }
+      || jsonLdItems.some(item => item._missingStartTime || isMultiSessionDateRange(item)),
+    transformLlmActivities: (items) =>
+      items
+        .filter(item => item?.schedule?.recurrence === 'none' && Boolean(item?.schedule?.start_date))
+        .map(item => ({
+          ...item,
+          category: item.category || venueSeed?.defaultCategory
+        })),
+    selectActivities: (jsonLdItems, markdownItems) =>
+      (jsonLdItems.length === 0
+        || markdownItems.length > jsonLdItems.length
+        || countCompletePerformances(markdownItems) > countCompletePerformances(jsonLdItems))
+        ? markdownItems
+        : jsonLdItems
+  });
+
+  if (extraction.cacheHit) {
+    stats.llmSkippedUnchanged += 1;
+  } else if (extraction.calledGemini && !extraction.llmFailed) {
+    stats.llmFallbackCalls += 1;
   }
+  const selectedItems = extraction.activities;
 
   const pageTicketUrl = extractDirectTicketingUrlFromContent({
     html: scraped?.html || '',
@@ -497,6 +491,7 @@ export async function expandVenueActivitiesWithDetailFanOut({
   geminiClient = null,
   detailCacheStore = null,
   extractVenueJsonLdActivities,
+  webExtractor = null,
   now = new Date(),
   refresh = false,
   force = false,
@@ -573,6 +568,7 @@ export async function expandVenueActivitiesWithDetailFanOut({
           geminiClient,
           detailCacheStore,
           extractVenueJsonLdActivities,
+          webExtractor,
           now,
           nowMs,
           refresh,

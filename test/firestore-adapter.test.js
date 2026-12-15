@@ -34,7 +34,7 @@ test('Seam 2: batchUpsertActivities runs safely in dryRun mode without Firestore
   assert.equal(result.failed, 0);
 });
 
-test('Seam 2: batchUpsertActivities atomically upserts activities, organizers, and regions using merge: true without writing to venues', async () => {
+test('Seam 2: batchUpsertActivities writes only activities while batchUpsertOrganizers and batchUpsertRegions persist entities with merge: true', async () => {
   const committedBatches = [];
   const setOperations = [];
   const accessedCollections = new Set();
@@ -106,9 +106,15 @@ test('Seam 2: batchUpsertActivities atomically upserts activities, organizers, a
   assert.equal(result.upserted, 1);
   assert.equal(committedBatches.length, 1);
 
-  // Verifies activities, organizers, and regions are upserted atomically while venues is locked down
+  // Pure persistence adapter: batchUpsertActivities writes only /activities
   assert.ok(accessedCollections.has('activities'));
   assert.equal(accessedCollections.has('venues'), false);
+  assert.equal(accessedCollections.has('organizers'), false);
+  assert.equal(accessedCollections.has('regions'), false);
+
+  await adapter.batchUpsertOrganizers([{ id: 'org_scarborough_club', name: 'Scarborough Club' }]);
+  await adapter.batchUpsertRegions([{ id: 'perth', name: 'Greater Perth' }]);
+
   assert.ok(accessedCollections.has('organizers'));
   assert.ok(accessedCollections.has('regions'));
 
@@ -151,11 +157,10 @@ test('Seam 2: batchUpsertActivities chunks writes so no single Firestore batch e
     }
   };
 
-  // Set batchSize to 20 operations to thoroughly test chunking boundary
-  const adapter = createFirestoreAdapter({ db: mockDb, dryRun: false, batchSize: 20 });
+  // Set batchSize to 10 operations to thoroughly test chunking boundary across 25 activities
+  const adapter = createFirestoreAdapter({ db: mockDb, dryRun: false, batchSize: 10 });
 
-  // 15 activities * ~4 entities = ~60 write operations -> should chunk into multiple batches of <= 20 ops
-  const activities = Array.from({ length: 15 }, (_, i) => ({
+  const activities = Array.from({ length: 25 }, (_, i) => ({
     id: `act_${i}`,
     region_id: 'perth',
     title: `Activity ${i}`,
@@ -176,14 +181,14 @@ test('Seam 2: batchUpsertActivities chunks writes so no single Firestore batch e
 
   const result = await adapter.batchUpsertActivities(activities);
 
-  assert.equal(result.total, 15);
-  assert.equal(result.upserted, 15);
+  assert.equal(result.total, 25);
+  assert.equal(result.upserted, 25);
   assert.ok(result.batches > 1);
   assert.equal(committedBatches.length, result.batches);
 
   // Every single committed batch must not exceed the batch limit
   for (const batch of committedBatches) {
-    assert.ok(batch.length <= 20, `Batch size ${batch.length} exceeded limit of 20`);
+    assert.ok(batch.length <= 10, `Batch size ${batch.length} exceeded limit of 10`);
     assert.ok(batch.length > 0);
   }
 });
@@ -377,7 +382,7 @@ test('Seam 1: batchUpdateActivityUrls updates verified status, source_url, raw_s
   assert.ok(firstOp.data.updated_at instanceof Timestamp, 'batchUpdateActivityUrls should write updated_at as Timestamp');
 });
 
-test('Seam 2: batchUpsertActivities merges subcategories arrays for shared organizer.id without writing to venues', async () => {
+test('Seam 2: batchUpsertOrganizers merges subcategories arrays for shared organizer.id without writing to venues', async () => {
   const writtenDocs = new Map();
   const mockDb = {
     collection(colName) {
@@ -451,6 +456,11 @@ test('Seam 2: batchUpsertActivities merges subcategories arrays for shared organ
 
   const result = await adapter.batchUpsertActivities(activities);
   assert.equal(result.upserted, 2);
+
+  await adapter.batchUpsertOrganizers([
+    { id: 'org_loftus_rec', name: 'Loftus Recreation', subcategory: 'soccer', subcategories: ['soccer'], updated_at: '2026-11-13T00:00:00.000Z' },
+    { id: 'org_loftus_rec', name: 'Loftus Recreation', subcategory: 'basketball', subcategories: ['basketball'], updated_at: '2026-11-13T01:00:00.000Z' }
+  ]);
 
   assert.equal(writtenDocs.has('venues/venue_loftus_qd66hd'), false);
 
@@ -794,6 +804,12 @@ test('Seam 2: batchUpsertActivities writes created_at and updated_at as native F
       created_at: createdIso,
       updated_at: updatedIso
     }
+  ]);
+  await adapter.batchUpsertOrganizers([
+    { id: 'org_1', name: 'Club 1', created_at: createdIso, updated_at: updatedIso }
+  ]);
+  await adapter.batchUpsertRegions([
+    { id: 'perth', name: 'Greater Perth', created_at: createdIso, updated_at: updatedIso }
   ]);
 
   for (const [colName, docs] of Object.entries(writtenByCollection)) {

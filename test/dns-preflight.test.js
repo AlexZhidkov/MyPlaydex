@@ -8,9 +8,11 @@ import {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   classifyDnsError,
+  createDnsCheckpointBuffer,
   createDnsPreflightGuard,
   createTransientDnsCooldown,
-  defaultDnsLookup
+  defaultDnsLookup,
+  extractDnsHostname
 } from '../src/dns-preflight.js';
 
 describe('DNS Pre-Flight Guard (Issue #75)', () => {
@@ -213,5 +215,44 @@ describe('DNS Pre-Flight Guard (Issue #75)', () => {
     const secondHost = await guard.checkUrl('https://other-flaky.example/events');
     assert.equal(secondHost.status, 'outage');
     assert.deepEqual(lookupCalls, ['flaky.example', 'other-flaky.example', 'google.com']);
+  });
+
+  it('buffers dead and transient checkpoints, flushes on confirmation, and discards on outage', async () => {
+    const deadWritten = [];
+    const clearedUrls = [];
+    const recorded = [];
+    const buffer = createDnsCheckpointBuffer({
+      cacheStore: { async read() { return null; }, async write() {} },
+      transientDnsCooldown: {
+        cooldownMs: 48 * 60 * 60 * 1000,
+        async clear(url) { clearedUrls.push(url); },
+        async recordFailure(url, meta) {
+          recorded.push({ url, ...meta });
+          return { hostname: extractDnsHostname(url), consecutiveFailures: 3, lastCode: meta.code, cooldownActive: true, cooldownUntil: '2026-12-01' };
+        }
+      },
+      writeDeadCheckpoint: async ({ target, errorMessage }) => { deadWritten.push({ target, errorMessage }); },
+      dryRun: false,
+      now: new Date('2026-11-28T10:00:00Z'),
+      logger: { warn() {} }
+    });
+
+    buffer.addDead({ websiteUrl: 'https://dead.example/' }, 'ENOTFOUND');
+    buffer.addTransient({ websiteUrl: 'https://flaky.example/a' }, { code: 'EAI_AGAIN', message: 'temp' });
+    buffer.addTransient({ websiteUrl: 'https://flaky.example/b' }, { code: 'EAI_AGAIN', message: 'temp' });
+    assert.equal(buffer.hasPending(), true);
+
+    await buffer.flush();
+    assert.equal(buffer.hasPending(), false);
+    assert.equal(deadWritten.length, 1);
+    assert.deepEqual(clearedUrls, ['https://dead.example/']);
+    assert.equal(recorded.length, 1);
+    assert.deepEqual(buffer.getStats(), { dnsDeadDomains: 1, dnsTransientCooldowns: 1 });
+
+    buffer.addDead({ websiteUrl: 'https://discarded.example/' }, 'ENOTFOUND');
+    buffer.discard();
+    assert.equal(buffer.hasPending(), false);
+    await buffer.flush();
+    assert.equal(deadWritten.length, 1);
   });
 });

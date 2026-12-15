@@ -36,8 +36,7 @@ import {
   applyVenueResolution,
   resolveActivityVenueAndCoordinates
 } from './venue-resolver.js';
-import { deduplicateActivities } from './activity-deduplicator.js';
-import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { parseGeminiCliArgs } from './gemini-cli-options.js';
 
@@ -725,8 +724,6 @@ export async function runFacebookSync({
       ? options.existingActivities
       : (adapter?.scanActivities ? adapter.scanActivities() : [])
   ]);
-  let activitiesCatalog = initialActivities.map(a => ({ ...a }));
-  const persistedActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
 
   const explicitOrganizer = options.organizer
     ? organizersCatalog.find(o => o.id === options.organizer) || { id: options.organizer, name: options.organizer }
@@ -812,7 +809,6 @@ export async function runFacebookSync({
   let filteredNonSport = 0;
   const clearedOrganizerIds = [];
   let clearedTargets = 0;
-  const activities = [];
   const seenIds = new Set();
   const maxFetches = typeof options.maxFetches === 'number' && options.maxFetches > 0 ? options.maxFetches : undefined;
   const delayMs = typeof options.delayMs === 'number' && options.delayMs >= 0 ? options.delayMs : 0;
@@ -836,78 +832,15 @@ export async function runFacebookSync({
     stoppedReason: null
   };
 
-  let upserted = 0;
-  const llmDuplicateReview = {
-    candidates: 0,
-    evaluated: 0,
-    merged: 0,
-    markedDistinct: 0,
-    flaggedForAdmin: 0,
-    failedBatches: 0
-  };
-  const pendingUpsertBatch = [];
-  const flushUpsertBatch = async () => {
-    if (pendingUpsertBatch.length === 0) {
-      return;
-    }
-    const batch = pendingUpsertBatch.splice(0, pendingUpsertBatch.length);
-    const reviewed = await reviewIngestionBorderlineDuplicates({
-      activitiesToUpsert: batch,
-      catalog: activitiesCatalog,
-      existingIds: persistedActivityIds,
-      geminiClient: geminiClient || options.geminiClient || null,
-      noLlm: Boolean(options.noLlm),
-      logger
-    });
-    activitiesCatalog = reviewed.catalog;
-
-    const reviewStats = reviewed.llmReview?.stats || {};
-    llmDuplicateReview.candidates += reviewStats.candidates ?? 0;
-    llmDuplicateReview.evaluated += reviewStats.evaluated ?? 0;
-    llmDuplicateReview.merged += reviewStats.merged ?? 0;
-    llmDuplicateReview.markedDistinct += reviewStats.markedDistinct ?? 0;
-    llmDuplicateReview.flaggedForAdmin += reviewStats.flaggedForAdmin ?? 0;
-    llmDuplicateReview.failedBatches += reviewStats.failedBatches ?? 0;
-
-    const removedIds = new Set(
-      batch
-        .filter(item => item?.id && !reviewed.activitiesToUpsert.some(u => u.id === item.id))
-        .map(item => item.id)
-    );
-    for (const delId of reviewed.activityIdsToDelete) {
-      removedIds.add(delId);
-    }
-    if (removedIds.size > 0) {
-      for (let i = activities.length - 1; i >= 0; i--) {
-        if (removedIds.has(activities[i]?.id)) {
-          activities.splice(i, 1);
-        }
-      }
-    }
-    for (const updated of reviewed.activitiesToUpsert) {
-      if (!updated?.id) continue;
-      const idx = activities.findIndex(a => a.id === updated.id);
-      if (idx !== -1) activities[idx] = updated;
-      else activities.push(updated);
-    }
-
-    if (dryRun) {
-      return;
-    }
-    if (reviewed.activitiesToUpsert.length > 0 && adapter?.batchUpsertActivities) {
-      const res = await adapter.batchUpsertActivities(reviewed.activitiesToUpsert);
-      upserted += res?.upserted ?? reviewed.activitiesToUpsert.length;
-      for (const act of reviewed.activitiesToUpsert) {
-        if (act?.id) persistedActivityIds.add(act.id);
-      }
-    }
-    if (reviewed.activityIdsToDelete.length > 0 && typeof adapter?.batchApplyActivityDeduplication === 'function') {
-      await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: reviewed.activityIdsToDelete });
-      for (const delId of reviewed.activityIdsToDelete) {
-        persistedActivityIds.delete(delId);
-      }
-    }
-  };
+  const committer = createActivityIngestionCommitter({
+    activitiesCatalog: initialActivities,
+    adapter,
+    geminiClient: geminiClient || options.geminiClient || null,
+    noLlm: Boolean(options.noLlm),
+    dryRun,
+    autoFlushSize: upsertBatchSize,
+    logger
+  });
 
   const recordOutcome = async (outcome) => {
     if (outcome.status === 'filtered_online') filteredOnline += 1;
@@ -916,27 +849,13 @@ export async function runFacebookSync({
     else if (outcome.status === 'filtered_non_sport') filteredNonSport += 1;
     else if (outcome.status === 'valid' && !seenIds.has(outcome.activity.id)) {
       seenIds.add(outcome.activity.id);
-      const dedupResult = deduplicateActivities([outcome.activity], activitiesCatalog);
-      activitiesCatalog = dedupResult.catalog;
-      const deduped = dedupResult.activitiesToUpsert[0];
-      if (deduped) {
-        const upsertInList = (list) => {
-          const idx = list.findIndex(a => a.id === deduped.id);
-          if (idx !== -1) list[idx] = deduped;
-          else list.push(deduped);
-        };
-        upsertInList(activities);
-        upsertInList(pendingUpsertBatch);
-        if (pendingUpsertBatch.length >= upsertBatchSize) {
-          await flushUpsertBatch();
-        }
-      }
+      await committer.stage(outcome.activity);
     }
   };
 
   try {
     for (const spec of targetSpecs) {
-      if (limit !== undefined && activities.length >= limit) {
+      if (limit !== undefined && committer.getCommittedActivities().length >= limit) {
         break;
       }
 
@@ -990,7 +909,7 @@ export async function runFacebookSync({
 
       targetsCount += 1;
       if (targetsCount % 50 === 0) {
-        logger.log?.(`[Facebook Sync] Progress: ${targetsCount}/${targetSpecs.length} targets, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, valid=${activities.length}, upserted=${upserted}, rateLimited=${runState.rateLimitedResponses}`);
+        logger.log?.(`[Facebook Sync] Progress: ${targetsCount}/${targetSpecs.length} targets, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, valid=${committer.getCommittedActivities().length}, upserted=${committer.getStats().upsertedCount}, rateLimited=${runState.rateLimitedResponses}`);
       }
       if (target.notFound) {
         continue;
@@ -1009,7 +928,7 @@ export async function runFacebookSync({
           cacheStore,
           refresh,
           facebookCookie,
-          remainingLimit: limit !== undefined ? Math.max(0, limit - activities.length) : undefined,
+          remainingLimit: limit !== undefined ? Math.max(0, limit - committer.getCommittedActivities().length) : undefined,
           now,
           logger,
           failedFetchesByUrl,
@@ -1035,7 +954,7 @@ export async function runFacebookSync({
       let targetValidCount = 0;
       for (const ev of rawEvents) {
         if (ev.eventId) seenEventIds.add(String(ev.eventId));
-        if (limit !== undefined && activities.length >= limit) {
+        if (limit !== undefined && committer.getCommittedActivities().length >= limit) {
           break;
         }
         const outcome = ingestExtractedEvent(ev, {
@@ -1071,7 +990,7 @@ export async function runFacebookSync({
       }
 
       for (const related of oneHopCandidates) {
-        if (limit !== undefined && activities.length >= limit) {
+        if (limit !== undefined && committer.getCommittedActivities().length >= limit) {
           break;
         }
         if (seenEventIds.has(related.eventId)) {
@@ -1098,7 +1017,7 @@ export async function runFacebookSync({
           });
           extractedCount += candidateEvents.length;
           for (const ev of candidateEvents) {
-            if (limit !== undefined && activities.length >= limit) {
+            if (limit !== undefined && committer.getCommittedActivities().length >= limit) {
               break;
             }
             await recordOutcome(ingestExtractedEvent(ev, {
@@ -1127,8 +1046,11 @@ export async function runFacebookSync({
       clearedTargets = clearRes?.updated ?? clearedOrganizerIds.length;
     }
     await cacheStore?.flush?.();
-    await flushUpsertBatch();
+    await committer.flush();
   }
+
+  const activities = committer.getCommittedActivities();
+  const { upsertedCount: upserted, llmDuplicateReview } = committer.getStats();
 
   logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, eventsTabFallbacks=${runState.eventsTabFallbacks}, cooldownSkipped=${cooldownSkipped}, clearedTargets=${clearedTargets}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
 

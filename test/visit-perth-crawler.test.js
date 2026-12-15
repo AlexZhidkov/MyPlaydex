@@ -184,12 +184,17 @@ test('Visit Perth Crawler in runCrawlerHarness suppresses /organizers when unatt
   });
 
   let writtenItems = [];
+  let writtenOrganizers = [];
   const mockAdapter = {
     async scanVenues() { return []; },
     async scanOrganizers() { return []; },
     async batchUpsertListings(items) {
       writtenItems = items;
       return { upserted: items.length };
+    },
+    async batchUpsertOrganizers(organizers) {
+      writtenOrganizers = organizers;
+      return { upserted: organizers.length };
     }
   };
 
@@ -210,13 +215,13 @@ test('Visit Perth Crawler in runCrawlerHarness suppresses /organizers when unatt
   assert.ok(unattributed);
   assert.equal(unattributed.needs_review, true);
   assert.equal(unattributed.review_reason, 'unmatched_organizer');
-  assert.equal(unattributed._canonicalEntities.organizer, null);
   assert.deepEqual(unattributed.venue.coordinates, VISIT_PERTH_LGA_CENTROID);
 
   const attributed = writtenItems.find(i => i.id === 'visit_perth_attributed-1');
   assert.ok(attributed);
   assert.equal(attributed.organizer.name, 'Perth Wellness Collective');
-  assert.equal(attributed._canonicalEntities.organizer.name, 'Perth Wellness Collective');
+  assert.equal(writtenOrganizers.length, 1);
+  assert.equal(writtenOrganizers[0].name, 'Perth Wellness Collective');
 });
 
 test('getDefaultCrawlers excludes visit_perth by default and registers it under councils group when opted in', () => {

@@ -530,7 +530,8 @@ export async function runOrganizerEnricher({
           const rendered = await firecrawlClient.scrape(websiteUrl, {
             formats: ['rawHtml', 'html', 'links'],
             onlyMainContent: false,
-            refresh
+            refresh,
+            rawHttpFallback: false
           });
           discoveredFacebook = extractFacebookUrlFromFirecrawlResult(rendered);
           if (discoveredFacebook) {

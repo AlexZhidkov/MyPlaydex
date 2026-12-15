@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createFileCacheStore } from '../src/file-cache.js';
+import { createFirecrawlClient } from '../src/firecrawl-client.js';
 import { createFirestoreAdapter } from '../src/firestore-adapter.js';
 import { CANONICAL_CATEGORIES } from '../src/sanitizer.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
@@ -1328,5 +1329,118 @@ describe('Major-Venue Seed Expansion & Refresh Cooldown (Issue #64)', () => {
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('Seam 6: aborts cleanly on unhealthy Firecrawl /health, shares Gemini circuit breaker across Stage 1 + Stage 2, and uses raw HTTP fallback', async () => {
+    const now = new Date('2026-11-26T10:00:00+08:00');
+    const racSeed = findMajorVenueSeed('rac-arena');
+    const crownSeed = findMajorVenueSeed('crown-perth');
+
+    // 1. Unhealthy /health gate
+    const unhealthyClient = createFirecrawlClient({
+      baseUrl: 'http://firecrawl.local',
+      sleepFn: async () => {},
+      delayMs: 0,
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        async json() { return { status: 'degraded' }; }
+      })
+    });
+    const unhealthySummary = await runVenueWebsiteSync({
+      adapter: createMemoryAdapter(),
+      firecrawlClient: unhealthyClient,
+      options: { venue: 'rac-arena', dryRun: true, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    assert.equal(unhealthySummary.firecrawlAvailable, false);
+    assert.equal(unhealthySummary.skippedReason, 'firecrawl_unhealthy');
+
+    // 2. Shared Gemini circuit breaker across Stage 1 (index) and Stage 2 (detail fanout) + raw HTTP fallback
+    let geminiCalls = 0;
+    const rawFallbackClient = createFirecrawlClient({
+      baseUrl: 'http://firecrawl.local',
+      sleepFn: async () => {},
+      delayMs: 0,
+      logger: { log() {}, warn() {}, error() {} },
+      fetchFn: async (url, init) => {
+        if (url === 'http://firecrawl.local/health') {
+          return { ok: true, status: 200, async json() { return { status: 'ok' }; } };
+        }
+        if (url === 'http://firecrawl.local/v2/scrape') {
+          const body = JSON.parse(init.body);
+          if (body.url === racSeed.whatsOnUrl) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  success: true,
+                  data: {
+                    html: '<html><body>No JSON-LD</body></html>',
+                    markdown: '# RAC Arena\nUpcoming show TBA'
+                  }
+                };
+              }
+            };
+          }
+          if (body.url === crownSeed.whatsOnUrl) {
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  success: true,
+                  data: {
+                    html: `<script type="application/ld+json">${JSON.stringify({
+                      '@type': 'TheaterEvent',
+                      name: 'Crown Show',
+                      startDate: '2026-12-10',
+                      url: 'https://www.crownperth.com.au/entertainment/live-theatre/crown-show'
+                    })}</script>`,
+                    markdown: ''
+                  }
+                };
+              }
+            };
+          }
+          // Detail page triggers RENDER_FAILED -> raw HTTP fallback
+          return {
+            ok: true,
+            status: 200,
+            async json() { return { success: false, code: 'RENDER_FAILED', error: 'chrome-error://chromewebdata/' }; }
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          url,
+          headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+          async text() { return '<html><body><p>Crown Show 2026-12-10 at 19:30</p></body></html>'; }
+        };
+      }
+    });
+
+    const summary = await runVenueWebsiteSync({
+      adapter: createMemoryAdapter(),
+      firecrawlClient: rawFallbackClient,
+      seeds: [racSeed, crownSeed],
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          geminiCalls += 1;
+          const err = new Error('Gemini API HTTP 429: RESOURCE_EXHAUSTED');
+          err.status = 429;
+          throw err;
+        }
+      },
+      options: { dryRun: true, now },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(geminiCalls, 1);
+    assert.equal(summary.llmCircuitBreakerTripped, true);
+    assert.equal(summary.llmCircuitBreakerReason, 'quota_exceeded');
+    assert.equal(summary.rawHttpFallbackCalls, 1);
+    assert.equal(summary.rawHttpFallbackSuccesses, 1);
   });
 });

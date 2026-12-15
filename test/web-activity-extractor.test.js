@@ -3,11 +3,13 @@ import { describe, it } from 'node:test';
 import {
   buildDeterministicSourceId,
   computeMarkdownContentHash,
+  createWebActivityExtractor,
+  extractJsonLdWebsiteActivities,
   extractMarkdownActivities,
   extractMarkdownActivitiesWithMeta,
   filterAndNormalizeGeminiActivities,
   stripMarkdownBoilerplate
-} from '../src/markdown-activity-extractor.js';
+} from '../src/web-activity-extractor.js';
 
 describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
   const now = new Date('2026-11-25T10:00:00+08:00');
@@ -407,5 +409,134 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     assert.equal(receivedMarkdown.length, 1);
     assert.equal(receivedMarkdown[0], stripped);
     assert.ok(receivedMarkdown[0].length < rawMarkdown.length);
+  });
+
+  it('Seam 6: extractJsonLdWebsiteActivities flattens subEvent arrays, drops EventPostponed/cancelled/online-only, and supports organizer vs venue modes', () => {
+    const html = `
+      <html><head>
+        <script type="application/ld+json">${JSON.stringify([
+          {
+            '@type': 'MusicEvent',
+            name: 'Summer Concert Series',
+            description: 'Live orchestra',
+            url: '/shows/summer',
+            location: { '@type': 'Place', name: 'Perth Concert Hall', address: '5 St Georges Tce, Perth' },
+            subEvent: [
+              { startDate: '2026-12-10T19:30:00+08:00', endDate: '2026-12-10T21:30:00+08:00' },
+              { startDate: '2026-12-11T19:30:00+08:00', eventStatus: 'https://schema.org/EventPostponed' }
+            ]
+          },
+          {
+            '@type': 'Event',
+            name: 'Online Webinar',
+            eventAttendanceMode: 'https://schema.org/OnlineEventAttendanceMode',
+            startDate: '2026-12-12T10:00:00+08:00'
+          }
+        ])}</script>
+      </head><body></body></html>
+    `;
+
+    const organizerItems = extractJsonLdWebsiteActivities(html, {
+      scrapedUrl: 'https://club.org.au/events',
+      mode: 'organizer',
+      organizer: { id: 'org_1', name: 'Perth Club' },
+      now
+    });
+    assert.equal(organizerItems.length, 1);
+    assert.equal(organizerItems[0].title, 'Summer Concert Series');
+    assert.equal(organizerItems[0].venue_name, 'Perth Concert Hall');
+    assert.deepEqual(organizerItems[0].organizer, { id: 'org_1', name: 'Perth Club' });
+
+    const venueItems = extractJsonLdWebsiteActivities(html, {
+      scrapedUrl: 'https://perthconcerthall.com.au/whats-on',
+      mode: 'venue',
+      venueSeed: { name: 'Perth Concert Hall', address: '5 St Georges Tce, Perth', defaultCategory: 'arts' },
+      resolveCategory: () => 'music',
+      pickOutboundUrl: () => 'https://tickets.perthconcerthall.com.au/summer',
+      now
+    });
+    assert.equal(venueItems.length, 1);
+    assert.equal(venueItems[0].source, 'venue_website');
+    assert.equal(venueItems[0].category, 'music');
+    assert.equal(venueItems[0].source_url, 'https://tickets.perthconcerthall.com.au/summer');
+    assert.equal(venueItems[0]._detailUrl, 'https://perthconcerthall.com.au/shows/summer');
+  });
+
+  it('Seam 7: createWebActivityExtractor short-circuits on JSON-LD, supports custom fallback hooks, and trips per-run Gemini circuit breaker', async () => {
+    let geminiCalls = 0;
+    const extractor = createWebActivityExtractor({
+      now,
+      logger: { warn() {} },
+      geminiClient: {
+        async extractActivitiesFromMarkdown() {
+          geminiCalls += 1;
+          if (geminiCalls === 1) {
+            return {
+              activities: [{
+                title: 'LLM Session',
+                category: 'sports',
+                start_date: '2026-12-15',
+                start_time: '18:00',
+                is_noise: false,
+                confidence: 'high'
+              }]
+            };
+          }
+          const err = new Error('Gemini API HTTP 429: RESOURCE_EXHAUSTED');
+          err.status = 429;
+          throw err;
+        }
+      }
+    });
+
+    // 1. JSON-LD present -> skips Gemini
+    const jsonLdHtml = `<script type="application/ld+json">${JSON.stringify({
+      '@type': 'Event',
+      name: 'JSON-LD Activity',
+      startDate: '2026-12-18T18:00:00+08:00'
+    })}</script>`;
+    const r1 = await extractor.extractFromPage({
+      html: jsonLdHtml,
+      markdown: '# Ignored markdown',
+      scrapedUrl: 'https://club.org.au/1'
+    });
+    assert.equal(r1.activities.length, 1);
+    assert.equal(r1.usedLlm, false);
+    assert.equal(geminiCalls, 0);
+
+    // 2. Custom shouldFallbackToLlm + selectActivities hook
+    const r2 = await extractor.extractFromPage({
+      html: jsonLdHtml,
+      markdown: '# Better markdown',
+      scrapedUrl: 'https://club.org.au/2',
+      shouldFallbackToLlm: () => true,
+      selectActivities: (_jsonLd, llm) => llm
+    });
+    assert.equal(r2.usedLlm, true);
+    assert.equal(r2.activities[0].title, 'LLM Session');
+    assert.equal(geminiCalls, 1);
+
+    // 3. 429 trips circuit breaker; subsequent page skips Gemini
+    const r3 = await extractor.extractFromPage({
+      html: '<html></html>',
+      markdown: '# Page 3',
+      scrapedUrl: 'https://club.org.au/3'
+    });
+    assert.equal(r3.llmFailed, true);
+
+    const r4 = await extractor.extractFromPage({
+      html: '<html></html>',
+      markdown: '# Page 4',
+      scrapedUrl: 'https://club.org.au/4'
+    });
+    assert.equal(r4.llmSkippedDueToCircuitBreaker, true);
+    assert.equal(geminiCalls, 2);
+    assert.deepEqual(extractor.getStats(), {
+      llmFallbackCalls: 2,
+      llmSkippedUnchanged: 0,
+      llmFailures: 1,
+      llmCircuitBreakerTripped: true,
+      llmCircuitBreakerReason: 'quota_exceeded'
+    });
   });
 });

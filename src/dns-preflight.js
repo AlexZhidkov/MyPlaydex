@@ -294,3 +294,101 @@ export function createDnsPreflightGuard({
     checkUrl
   };
 }
+
+/**
+ * Buffers dead-domain and transient-DNS checkpoints until a canary or non-outage
+ * lookup confirms DNS is healthy, discarding buffered writes on a run-wide outage.
+ *
+ * @param {object} [options={}]
+ * @returns {object}
+ */
+export function createDnsCheckpointBuffer({
+  cacheStore,
+  transientDnsCooldown,
+  writeDeadCheckpoint,
+  dryRun = false,
+  now = new Date(),
+  logger = console,
+  logPrefix = '[DNS Pre-Flight]'
+} = {}) {
+  const pendingDeadCheckpoints = [];
+  const pendingTransientDnsFailures = [];
+  const recordedTransientHosts = new Set();
+  let dnsDeadDomains = 0;
+  let dnsTransientCooldowns = 0;
+
+  function addDead(target, errorMessage) {
+    pendingDeadCheckpoints.push({ target, errorMessage });
+  }
+
+  function addTransient(target, { code, message }) {
+    const transientHost = extractDnsHostname(target.websiteUrl);
+    if (transientHost && !recordedTransientHosts.has(transientHost)) {
+      recordedTransientHosts.add(transientHost);
+      pendingTransientDnsFailures.push({ target, code, message });
+    }
+  }
+
+  function hasPending() {
+    return pendingDeadCheckpoints.length > 0 || pendingTransientDnsFailures.length > 0;
+  }
+
+  function discard() {
+    pendingDeadCheckpoints.length = 0;
+    pendingTransientDnsFailures.length = 0;
+  }
+
+  async function flush() {
+    if (pendingDeadCheckpoints.length > 0) {
+      if (!dryRun && cacheStore) {
+        for (const item of pendingDeadCheckpoints) {
+          if (typeof writeDeadCheckpoint === 'function') {
+            await writeDeadCheckpoint({
+              cacheStore,
+              target: item.target,
+              now,
+              errorMessage: item.errorMessage
+            });
+          }
+          await transientDnsCooldown?.clear?.(item.target.websiteUrl);
+        }
+      }
+      dnsDeadDomains += pendingDeadCheckpoints.length;
+      pendingDeadCheckpoints.length = 0;
+    }
+
+    if (pendingTransientDnsFailures.length > 0) {
+      if (!dryRun && cacheStore && transientDnsCooldown) {
+        const cooldownMs = transientDnsCooldown.cooldownMs ?? DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
+        const cooldownHours = Math.round((cooldownMs / (60 * 60 * 1000)) * 10) / 10;
+        for (const item of pendingTransientDnsFailures) {
+          const state = await transientDnsCooldown.recordFailure(item.target.websiteUrl, {
+            now,
+            code: item.code,
+            message: item.message
+          });
+          if (state?.cooldownActive) {
+            dnsTransientCooldowns += 1;
+            logger?.warn?.(
+              `${logPrefix} Activating ${cooldownHours}h transient DNS cooldown for ${state.hostname} after ${state.consecutiveFailures} consecutive ${state.lastCode} failures (until ${state.cooldownUntil}).`
+            );
+          }
+        }
+      }
+      pendingTransientDnsFailures.length = 0;
+    }
+  }
+
+  function getStats() {
+    return { dnsDeadDomains, dnsTransientCooldowns };
+  }
+
+  return {
+    addDead,
+    addTransient,
+    hasPending,
+    discard,
+    flush,
+    getStats
+  };
+}

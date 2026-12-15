@@ -1036,7 +1036,7 @@ test('Seam 4: runCrawlerHarness preserves raw venue address, organizer contact, 
   assert.ok(activity1);
   assert.equal(activity1.verified, true);
   assert.equal(activity1.source_url, 'https://stirling.wa.gov.au/events/beach-volley');
-  assert.equal(Object.prototype.propertyIsEnumerable.call(activity1, '_canonicalEntities'), false);
+  assert.equal('_canonicalEntities' in activity1, false);
 
   assert.equal(Array.from(writtenDocs.keys()).filter(k => k.startsWith('venues/')).length, 0);
 
@@ -1510,16 +1510,21 @@ test('Seam 4 (Issue #31): runCrawlerHarness suppresses standalone Organizer crea
     },
     async batchUpsertListings(items) {
       for (const item of items) {
-        const entities = item._canonicalEntities || {};
         store.activities.set(item.id, item);
-        if (entities.organizer?.id) {
-          store.organizers.set(entities.organizer.id, entities.organizer);
-        }
-        if (entities.region?.id) {
-          store.regions.set(entities.region.id, entities.region);
-        }
       }
       return { upserted: items.length };
+    },
+    async batchUpsertOrganizers(organizers) {
+      for (const org of organizers) {
+        if (org?.id) store.organizers.set(org.id, org);
+      }
+      return { upserted: organizers.length };
+    },
+    async batchUpsertRegions(regions) {
+      for (const reg of regions) {
+        if (reg?.id) store.regions.set(reg.id, reg);
+      }
+      return { upserted: regions.length };
     }
   };
 

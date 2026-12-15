@@ -1,11 +1,19 @@
 /**
- * Markdown Activity Extractor & Quality Guardrails (ADR 0013)
- * Calls Gemini Flash structured-JSON extraction on scraped Markdown and enforces
- * deterministic hard-drop guardrails (noise, missing title/schedule, past or >6 months)
- * plus weekly vs discrete-dated schedule normalization.
+ * Web Activity Extractor & Quality Guardrails (ADR 0013, ADR 0015)
+ * Unifies Schema.org Event JSON-LD extraction, content-hashed Gemini Flash
+ * Markdown fallback, deterministic hard-drop guardrails, and per-run Gemini
+ * circuit-breaker tracking behind a single page-extraction interface.
  */
 
 import { createHash } from 'node:crypto';
+import {
+  anchorAwstTimestamp,
+  extractJsonLdActivities,
+  formatSchemaAddress,
+  parseActivityCost,
+  resolvePerthCoordinates
+} from './crawlers/eventbrite-parser.js';
+import { classifyGeminiError } from './gemini-flash-client.js';
 import { normalizeSport, parseSchedule } from './sanitizer.js';
 
 export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
@@ -575,4 +583,371 @@ export async function extractMarkdownActivitiesWithMeta({
 export async function extractMarkdownActivities(params = {}) {
   const result = await extractMarkdownActivitiesWithMeta(params);
   return result.activities;
+}
+
+function isOnlineOnlyJsonLd(ev) {
+  const mode = String(ev?.eventAttendanceMode || '');
+  if (/OnlineEventAttendanceMode/i.test(mode) && !/MixedEventAttendanceMode/i.test(mode)) {
+    return true;
+  }
+  const locations = Array.isArray(ev?.location) ? ev.location : (ev?.location ? [ev.location] : []);
+  if (locations.length > 0 && locations.every(loc => String(loc?.['@type'] || '').toLowerCase() === 'virtuallocation')) {
+    return true;
+  }
+  return false;
+}
+
+function pickPhysicalLocation(rawLocation) {
+  const locations = Array.isArray(rawLocation) ? rawLocation : (rawLocation ? [rawLocation] : []);
+  for (const loc of locations) {
+    if (!loc || typeof loc !== 'object') continue;
+    if (String(loc['@type'] || '').toLowerCase() === 'virtuallocation') continue;
+    return loc;
+  }
+  return null;
+}
+
+function parseAwstTimestampMs(rawTimestamp) {
+  if (!rawTimestamp) return NaN;
+  const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(rawTimestamp);
+  return Date.parse(isDateOnly ? `${rawTimestamp}T23:59:59+08:00` : rawTimestamp);
+}
+
+function getSchemaTypeList(type) {
+  if (Array.isArray(type)) {
+    return type.filter(t => typeof t === 'string').map(t => t.trim());
+  }
+  if (typeof type === 'string' && type.trim()) {
+    return [type.trim()];
+  }
+  return [];
+}
+
+function flattenJsonLdItems(jsonLdActivities = []) {
+  const flattened = [];
+  for (const item of jsonLdActivities) {
+    if (!item || typeof item !== 'object') continue;
+    const subEvents = Array.isArray(item.subEvent)
+      ? item.subEvent
+      : (item.subEvent && typeof item.subEvent === 'object' ? [item.subEvent] : []);
+
+    if (subEvents.length > 0) {
+      for (const sub of subEvents) {
+        if (!sub || typeof sub !== 'object') continue;
+        flattened.push({
+          ...sub,
+          '@type': sub['@type'] || item['@type'],
+          name: sub.name || item.name,
+          description: sub.description ?? item.description,
+          category: sub.category ?? item.category,
+          url: sub.url || item.url,
+          offers: sub.offers || item.offers,
+          eventAttendanceMode: sub.eventAttendanceMode || item.eventAttendanceMode,
+          location: sub.location || item.location
+        });
+      }
+    } else {
+      flattened.push(item);
+    }
+  }
+  return flattened;
+}
+
+/**
+ * Extracts valid, grounded Schema.org Event JSON-LD Activity candidates from scraped HTML,
+ * flattening `subEvent` arrays and enforcing ADR 0013/0015 hard-drop guardrails
+ * (missing title/date, cancelled/postponed, online-only, past, >6 months).
+ *
+ * @param {string} [html='']
+ * @param {object} [params={}]
+ * @returns {Array<object>}
+ */
+export function extractJsonLdWebsiteActivities(html = '', {
+  scrapedUrl,
+  mode = 'organizer',
+  organizer = null,
+  venueSeed = null,
+  source = undefined,
+  resolveCategory = null,
+  pickOutboundUrl = null,
+  now = new Date()
+} = {}) {
+  if (!html || typeof html !== 'string' || !scrapedUrl) {
+    return [];
+  }
+
+  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
+  const nowIso = new Date(nowMs).toISOString();
+  const maxFutureMs = nowMs + MAX_HORIZON_MS;
+  const jsonLdActivities = flattenJsonLdItems(extractJsonLdActivities(html));
+  const results = [];
+  const effectiveSource = source ?? (mode === 'venue' ? 'venue_website' : DEFAULT_WEBSITE_SOURCE);
+
+  for (const item of jsonLdActivities) {
+    if (!item || typeof item !== 'object') continue;
+
+    const title = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!title) continue;
+    if (/Event(?:Cancelled|Postponed)/i.test(String(item.eventStatus || ''))) continue;
+    if (isOnlineOnlyJsonLd(item)) continue;
+
+    const startDate = anchorAwstTimestamp(item.startDate);
+    if (!startDate) continue;
+
+    const startMs = parseAwstTimestampMs(startDate);
+    if (!Number.isFinite(startMs) || startMs > maxFutureMs) continue;
+
+    const endDate = anchorAwstTimestamp(item.endDate);
+    const effectiveEndMs = endDate ? parseAwstTimestampMs(endDate) : startMs;
+    if ((Number.isFinite(effectiveEndMs) ? effectiveEndMs : startMs) < nowMs) continue;
+
+    const description = typeof item.description === 'string' ? item.description.trim() : '';
+    const pricing = parseActivityCost({ jsonLd: item });
+    const sourceId = buildDeterministicSourceId(scrapedUrl, title, startDate);
+    const hasStartTime = /T\d{2}:\d{2}/.test(startDate);
+
+    if (mode === 'venue') {
+      const startDateOnly = startDate.slice(0, 10);
+      const endDateOnly = endDate ? endDate.slice(0, 10) : startDateOnly;
+      const startTimeMatch = startDate.match(/T(\d{2}:\d{2})/);
+      const endTimeMatch = endDate ? endDate.match(/T(\d{2}:\d{2})/) : null;
+      const schedule = parseSchedule({
+        recurrence: 'none',
+        start_date: startDateOnly,
+        end_date: endDateOnly,
+        ...(startTimeMatch ? { start_time: startTimeMatch[1] } : {}),
+        ...(endTimeMatch ? { end_time: endTimeMatch[1] } : {})
+      }, nowIso);
+      const category = typeof resolveCategory === 'function'
+        ? resolveCategory({
+            rawCategory: item.category,
+            schemaTypes: getSchemaTypeList(item['@type']),
+            title,
+            description,
+            defaultCategory: venueSeed?.defaultCategory || 'community'
+          })
+        : undefined;
+      const outboundUrl = typeof pickOutboundUrl === 'function'
+        ? pickOutboundUrl(item, scrapedUrl)
+        : scrapedUrl;
+      const resolvedItemUrl = typeof item.url === 'string'
+        ? resolvePreferredActivityUrl(item.url, scrapedUrl)
+        : null;
+      const detailUrl = resolvedItemUrl && resolvedItemUrl !== scrapedUrl
+        ? resolvedItemUrl
+        : undefined;
+      const sourceRef = buildWebsiteSourceRef(sourceId, outboundUrl, effectiveSource);
+
+      results.push({
+        ...sourceRef,
+        sources: [sourceRef],
+        source_keys: [sourceRef.source_key],
+        title,
+        description,
+        ...(category ? { category } : {}),
+        subcategory: normalizeSport(`${title} ${description}`),
+        start_date: startDate,
+        ...(endDate ? { end_date: endDate } : {}),
+        schedule,
+        venue_name: venueSeed?.name || undefined,
+        venue_address: venueSeed?.address || undefined,
+        is_free: pricing.isFree,
+        cost_description: pricing.displayPrice,
+        ...(detailUrl ? { _detailUrl: detailUrl } : {}),
+        _missingStartTime: !hasStartTime
+      });
+      continue;
+    }
+
+    const schedule = parseSchedule({ start_date: startDate, end_date: endDate }, nowIso);
+    const location = pickPhysicalLocation(item.location);
+    const venueName = typeof location?.name === 'string' ? location.name.trim() : '';
+    const venueAddress = formatSchemaAddress(location?.address);
+    const coordinates = resolvePerthCoordinates(location, null);
+    const sourceRef = buildWebsiteSourceRef(sourceId, scrapedUrl, effectiveSource);
+
+    results.push({
+      ...sourceRef,
+      title,
+      description,
+      subcategory: normalizeSport(`${title} ${description}`),
+      start_date: startDate,
+      ...(endDate ? { end_date: endDate } : {}),
+      schedule,
+      venue_name: venueName || undefined,
+      venue_address: venueAddress || undefined,
+      ...(coordinates ? { coordinates } : {}),
+      is_free: pricing.isFree,
+      cost_description: pricing.displayPrice,
+      ...(organizer ? { organizer: { id: organizer.id, name: organizer.name } } : {}),
+      _missingStartTime: !hasStartTime
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Creates a per-run hybrid page extractor that runs Schema.org JSON-LD extraction first,
+ * falls back to content-hashed Gemini Flash Markdown extraction when eligible, and
+ * shares a single per-run Gemini Flash circuit breaker across all pages in the run.
+ *
+ * @param {object} [options={}]
+ * @returns {{ extractFromPage: Function, getStats: Function }}
+ */
+export function createWebActivityExtractor({
+  geminiClient = null,
+  cacheStore = null,
+  now = new Date(),
+  refresh = false,
+  force = false,
+  writeCache = true,
+  logger = console,
+  logPrefix = '[Web Activity Extractor]'
+} = {}) {
+  let llmFallbackCalls = 0;
+  let llmSkippedUnchanged = 0;
+  let llmFailures = 0;
+  let llmCircuitBreakerTripped = false;
+  let llmCircuitBreakerReason = null;
+
+  async function extractFromPage({
+    html = '',
+    markdown = '',
+    scrapedUrl,
+    mode = 'organizer',
+    organizer = null,
+    venueSeed = null,
+    venueName = '',
+    source = undefined,
+    resolveCategory = null,
+    pickOutboundUrl = null,
+    cacheStore: perCallCacheStore = undefined,
+    writeCache: perCallWriteCache = undefined,
+    shouldFallbackToLlm = (items) => items.length === 0,
+    transformLlmActivities = null,
+    selectActivities = null,
+    extractJsonLd = null
+  } = {}) {
+    const jsonLdActivities = typeof extractJsonLd === 'function'
+      ? extractJsonLd(html, { scrapedUrl, venueSeed, now })
+      : extractJsonLdWebsiteActivities(html, {
+          scrapedUrl,
+          mode,
+          organizer,
+          venueSeed,
+          source,
+          resolveCategory,
+          pickOutboundUrl,
+          now
+        });
+
+    const needsFallback = typeof shouldFallbackToLlm === 'function'
+      ? shouldFallbackToLlm(jsonLdActivities)
+      : jsonLdActivities.length === 0;
+
+    if (!needsFallback || !geminiClient || typeof markdown !== 'string' || !markdown.trim()) {
+      return {
+        activities: jsonLdActivities,
+        jsonLdActivities,
+        usedLlm: false,
+        cacheHit: false,
+        calledGemini: false,
+        llmFailed: false,
+        llmSkippedDueToCircuitBreaker: false
+      };
+    }
+
+    if (llmCircuitBreakerTripped) {
+      return {
+        activities: jsonLdActivities,
+        jsonLdActivities,
+        usedLlm: false,
+        cacheHit: false,
+        calledGemini: false,
+        llmFailed: false,
+        llmSkippedDueToCircuitBreaker: true
+      };
+    }
+
+    const effectiveSource = source ?? (mode === 'venue' ? 'venue_website' : DEFAULT_WEBSITE_SOURCE);
+    const effectiveVenueName = venueName || venueSeed?.name || '';
+    const effectiveCacheStore = perCallCacheStore !== undefined ? perCallCacheStore : cacheStore;
+    const effectiveWriteCache = perCallWriteCache !== undefined ? perCallWriteCache : writeCache;
+
+    try {
+      const extraction = await extractMarkdownActivitiesWithMeta({
+        markdown,
+        scrapedUrl,
+        organizer,
+        venueName: effectiveVenueName,
+        source: effectiveSource,
+        geminiClient,
+        cacheStore: effectiveCacheStore,
+        refresh,
+        force,
+        writeCache: effectiveWriteCache,
+        now,
+        logger,
+        throwOnError: true
+      });
+
+      if (extraction.cacheHit) {
+        llmSkippedUnchanged += 1;
+      } else if (extraction.calledGemini) {
+        llmFallbackCalls += 1;
+      }
+
+      const llmActivities = typeof transformLlmActivities === 'function'
+        ? transformLlmActivities(extraction.activities)
+        : extraction.activities;
+      const selectedActivities = typeof selectActivities === 'function'
+        ? selectActivities(jsonLdActivities, llmActivities)
+        : llmActivities;
+
+      return {
+        activities: selectedActivities,
+        jsonLdActivities,
+        usedLlm: true,
+        cacheHit: extraction.cacheHit,
+        calledGemini: extraction.calledGemini,
+        llmFailed: false,
+        llmSkippedDueToCircuitBreaker: false
+      };
+    } catch (err) {
+      llmFallbackCalls += 1;
+      llmFailures += 1;
+      const classification = classifyGeminiError(err);
+      if (classification.tripCircuitBreaker && !llmCircuitBreakerTripped) {
+        llmCircuitBreakerTripped = true;
+        llmCircuitBreakerReason = classification.reason;
+        logger?.warn?.(
+          `${logPrefix} Tripping per-run Gemini Flash circuit breaker (${classification.reason}, HTTP ${classification.status}); skipping further LLM calls for this run.`
+        );
+      }
+
+      return {
+        activities: jsonLdActivities,
+        jsonLdActivities,
+        usedLlm: false,
+        cacheHit: false,
+        calledGemini: true,
+        llmFailed: true,
+        llmSkippedDueToCircuitBreaker: false
+      };
+    }
+  }
+
+  return {
+    extractFromPage,
+    getStats() {
+      return {
+        llmFallbackCalls,
+        llmSkippedUnchanged,
+        llmFailures,
+        llmCircuitBreakerTripped,
+        llmCircuitBreakerReason
+      };
+    }
+  };
 }

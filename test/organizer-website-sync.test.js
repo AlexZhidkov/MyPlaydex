@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { createFileCacheStore } from '../src/file-cache.js';
+import { createFirecrawlClient } from '../src/firecrawl-client.js';
 import { createGeminiFlashClient } from '../src/gemini-flash-client.js';
 import {
   DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
@@ -1686,22 +1687,30 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       { id: 'org_llm', name: 'LLM Club', website: 'https://llm-fallback.org.au/' }
     ];
 
-    const firecrawlClient = {
-      async health() { return { status: 'ok' }; },
-      async map(url) { return { url, links: [url], fromCache: false }; },
-      async scrape(url) {
-        if (url.includes('jsonld-fallback.org.au')) {
-          throw new Error('Firecrawl /v2/scrape failed: RENDER_FAILED: chrome-error://chromewebdata/');
-        }
-        const err = new Error('the page did not finish loading in time');
-        err.code = 'RENDER_FAILED';
-        throw err;
-      },
-      async flushCache() {}
-    };
-
     const rawFetchCalls = [];
-    const fetchFn = async (url) => {
+    const fetchFn = async (url, init) => {
+      if (url === 'http://firecrawl.local/health') {
+        return { ok: true, status: 200, async json() { return { status: 'ok' }; } };
+      }
+      if (url === 'http://firecrawl.local/v2/map') {
+        const body = JSON.parse(init.body);
+        return { ok: true, status: 200, async json() { return { success: true, links: [body.url] }; } };
+      }
+      if (url === 'http://firecrawl.local/v2/scrape') {
+        const body = JSON.parse(init.body);
+        if (body.url.includes('jsonld-fallback.org.au')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() { return { success: false, code: 'RENDER_FAILED', error: 'chrome-error://chromewebdata/' }; }
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() { return { success: false, code: 'RENDER_FAILED', error: 'the page did not finish loading in time' }; }
+        };
+      }
       rawFetchCalls.push(url);
       if (url.includes('jsonld-fallback.org.au')) {
         return {
@@ -1735,6 +1744,14 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
         }
       };
     };
+
+    const firecrawlClient = createFirecrawlClient({
+      baseUrl: 'http://firecrawl.local',
+      fetchFn,
+      sleepFn: async () => {},
+      delayMs: 0,
+      logger: { log() {}, warn() {}, error() {} }
+    });
 
     const seenMarkdown = [];
     const adapter = createMemoryAdapter({ organizers, venues });
@@ -1785,31 +1802,40 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       { organizerId: 'org_pdf', organizerName: 'Council PDF', url: 'https://council.wa.gov.au/timetable.pdf', venueName: 'Kings Park' }
     ];
 
-    const firecrawlClient = {
-      async health() { return { status: 'ok' }; },
-      async map(url) { return { url, links: [url], fromCache: false }; },
-      async scrape(url) {
-        if (url.endsWith('.pdf')) {
-          throw new Error('Firecrawl /v2/scrape failed: RENDER_FAILED: timeout');
-        }
-        if (url.includes('refused-fallback.org.au')) {
-          throw new Error('Firecrawl /v2/scrape HTTP 502: {"success":false,"code":"RENDER_FAILED","error":"net::ERR_CONNECTION_REFUSED"}');
-        }
-        throw new Error('Firecrawl /v2/scrape HTTP 502: {"success":false,"code":"RENDER_FAILED","error":"net::ERR_NAME_NOT_RESOLVED"}');
-      },
-      async flushCache() {}
-    };
-
     const rawFetchCalls = [];
+    const firecrawlClient = createFirecrawlClient({
+      baseUrl: 'http://firecrawl.local',
+      sleepFn: async () => {},
+      delayMs: 0,
+      logger: { log() {}, warn() {}, error() {} },
+      fetchFn: async (url, init) => {
+        if (url === 'http://firecrawl.local/health') {
+          return { ok: true, status: 200, async json() { return { status: 'ok' }; } };
+        }
+        if (url === 'http://firecrawl.local/v2/map') {
+          const body = JSON.parse(init.body);
+          return { ok: true, status: 200, async json() { return { success: true, links: [body.url] }; } };
+        }
+        if (url === 'http://firecrawl.local/v2/scrape') {
+          const body = JSON.parse(init.body);
+          if (body.url.endsWith('.pdf')) {
+            return { ok: true, status: 200, async json() { return { success: false, code: 'RENDER_FAILED', error: 'timeout' }; } };
+          }
+          if (body.url.includes('refused-fallback.org.au')) {
+            return { ok: false, status: 502, async text() { return '{"success":false,"code":"RENDER_FAILED","error":"net::ERR_CONNECTION_REFUSED"}'; } };
+          }
+          return { ok: false, status: 502, async text() { return '{"success":false,"code":"RENDER_FAILED","error":"net::ERR_NAME_NOT_RESOLVED"}'; } };
+        }
+        rawFetchCalls.push(url);
+        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'text/html' }), async text() { return '<html/>'; } };
+      }
+    });
+
     const summary = await runOrganizerWebsiteSync({
       adapter: createMemoryAdapter({ organizers }),
       firecrawlClient,
       cacheStore: createFileCacheStore(path.join(tmpDir, 'cache.json')),
       dnsLookup: okDnsLookup,
-      fetchFn: async (url) => {
-        rawFetchCalls.push(url);
-        return { ok: true, status: 200, headers: new Headers({ 'content-type': 'text/html' }), async text() { return '<html/>'; } };
-      },
       options: { dryRun: false, maxDomains: 3, pdfTimetableSeeds: pdfSeeds, now },
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -2400,7 +2426,8 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       { id: 'org_ati_martial_arts', name: 'ATI Martial Arts', website: 'https://www.atimartialarts.com.au/', needs_review: false }
     ];
 
-    const adapter = createMemoryAdapter({ organizers, venues: [], activities: [] });
+    const initialVenues = [];
+    const adapter = createMemoryAdapter({ organizers, venues: initialVenues, activities: [] });
     let lookupCalls = 0;
     const placesVenueLookup = {
       async lookupVenue({ venueName }) {
@@ -2474,8 +2501,10 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       logger: { log() {}, warn() {}, error() {} }
     });
 
-    // Lookup called only once — second activity matches the newly added venue in-memory via stripVenueSubSpace!
+    // Lookup called only once — second activity matches the newly added venue in-memory via stripVenueSubSpace
+    // without mutating the caller-provided venues catalog array.
     assert.equal(lookupCalls, 1);
+    assert.equal(initialVenues.length, 0);
     assert.equal(summary.createdVenuesCount, 1);
     assert.equal(summary.upsertedVenuesCount, 1);
     assert.equal(adapter.upsertedVenueBatches.length, 1);

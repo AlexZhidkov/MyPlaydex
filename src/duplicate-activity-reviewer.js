@@ -399,17 +399,6 @@ export async function reviewBorderlineDuplicatePairs({
   };
 }
 
-function attachCanonicalEntities(doc, entities) {
-  if (!doc || !entities) return doc;
-  Object.defineProperty(doc, '_canonicalEntities', {
-    value: { ...entities, activity: doc },
-    enumerable: false,
-    configurable: true,
-    writable: true
-  });
-  return doc;
-}
-
 /**
  * Runs an inline Gemini duplicate-review pass over newly flagged `possible_duplicate`
  * Activities at the end of an ingestion/sync pipeline, before Firestore writes.
@@ -493,13 +482,6 @@ export async function reviewIngestionBorderlineDuplicates({
     };
   }
 
-  const canonicalEntitiesById = new Map();
-  for (const doc of activitiesToUpsert) {
-    if (doc?.id && doc._canonicalEntities) {
-      canonicalEntitiesById.set(doc.id, doc._canonicalEntities);
-    }
-  }
-
   const reviewedPlan = await reviewBorderlineDuplicatePairs({
     plan: {
       borderlinePairs,
@@ -523,15 +505,6 @@ export async function reviewIngestionBorderlineDuplicates({
     catalog.filter(doc => doc?.id).map(doc => [doc.id, doc])
   );
 
-  const mergedIncomingEntitiesBySurvivor = new Map();
-  for (const res of reviewedPlan.llmReview?.pairResults || []) {
-    if (res?.action !== 'merged' || !res.survivorId || !res.redundantId) continue;
-    const redundantEntities = canonicalEntitiesById.get(res.redundantId);
-    if (redundantEntities) {
-      mergedIncomingEntitiesBySurvivor.set(res.survivorId, redundantEntities);
-    }
-  }
-
   for (const delId of reviewedPlan.activityIdsToDelete || []) {
     nextUpsertMap.delete(delId);
     nextCatalogMap.delete(delId);
@@ -539,19 +512,6 @@ export async function reviewIngestionBorderlineDuplicates({
 
   for (const updatedDoc of reviewedPlan.activitiesToUpdate || []) {
     if (!updatedDoc?.id) continue;
-    if (canonicalEntitiesById.has(updatedDoc.id)) {
-      attachCanonicalEntities(updatedDoc, canonicalEntitiesById.get(updatedDoc.id));
-    } else if (mergedIncomingEntitiesBySurvivor.has(updatedDoc.id)) {
-      const incomingEntities = mergedIncomingEntitiesBySurvivor.get(updatedDoc.id);
-      const preservedEntities = { ...incomingEntities, activity: updatedDoc };
-      const isCuratedOrg =
-        updatedDoc.needs_review === false ||
-        (Array.isArray(updatedDoc.curated_fields) && updatedDoc.curated_fields.includes('organizer'));
-      if (isCuratedOrg) {
-        preservedEntities.organizer = null;
-      }
-      attachCanonicalEntities(updatedDoc, preservedEntities);
-    }
     nextUpsertMap.set(updatedDoc.id, updatedDoc);
     nextCatalogMap.set(updatedDoc.id, updatedDoc);
   }

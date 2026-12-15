@@ -8,19 +8,14 @@
 
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import {
-  deduplicateActivities,
-  reconcileStaleWeeklyActivities
-} from './activity-deduplicator.js';
+import { reconcileStaleWeeklyActivities } from './activity-deduplicator.js';
 export { reconcileStaleWeeklyActivities };
-import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { resolveCliLogger } from './crawler-reporter.js';
 import {
-  anchorAwstTimestamp,
   extractJsonLdActivities,
   formatSchemaAddress,
-  parseActivityCost,
-  resolvePerthCoordinates
+  parseActivityCost
 } from './crawlers/eventbrite-parser.js';
 import { resolveUrl } from './crawlers/html-utils.js';
 import {
@@ -29,12 +24,13 @@ import {
   harvestDirectoryDomains,
   normalizeDomainHost
 } from './directory-harvester.js';
-import { matchVenueByNameOnly, reconcileListingWithCatalog } from './entity-matcher.js';
+import { matchVenueByNameOnly } from './entity-matcher.js';
 import {
   DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
   DEFAULT_DNS_CANARY_HOST,
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
+  createDnsCheckpointBuffer,
   createDnsPreflightGuard,
   createTransientDnsCooldown,
   defaultDnsLookup,
@@ -45,16 +41,20 @@ export {
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD
 };
 import { createFileCacheStore } from './file-cache.js';
-import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
+import {
+  createFirecrawlClientFromEnv,
+  isFirecrawlHealthOk,
+  isHardDeadDomainError,
+  isLocalSidecarUnavailableError
+} from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
-import { classifyGeminiError, createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import {
-  MAX_HORIZON_MS,
-  buildDeterministicSourceId,
   buildOrganizerWebsiteSourceRef,
-  extractMarkdownActivitiesWithMeta
-} from './markdown-activity-extractor.js';
+  createWebActivityExtractor,
+  extractJsonLdWebsiteActivities
+} from './web-activity-extractor.js';
 import {
   DEFAULT_SKIPPED_ORGANIZER_DOMAINS,
   isSkippedOrganizerDomain
@@ -69,18 +69,7 @@ import {
   isPdfUrl,
   scorePdfCandidateUrl
 } from './pdf-timetable-seeds.js';
-import {
-  fetchRawHtmlFallback,
-  isHardDeadDomainError,
-  isLocalSidecarUnavailableError,
-  isRawHttpFallbackEligibleError
-} from './raw-html-fallback.js';
-import {
-  normalizeSport,
-  parseSchedule,
-  sanitizeActivity
-} from './sanitizer.js';
-import { applyVenueResolution, resolveActivityVenueAndCoordinates } from './venue-resolver.js';
+import { createVenueResolver } from './venue-resolver.js';
 
 export const DEFAULT_ORGANIZER_WEBSITE_CACHE_PATH = path.resolve(
   process.cwd(),
@@ -428,93 +417,6 @@ async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage
     consecutiveFailures: prevFailures + 1,
     lastError: String(errorMessage || 'scrape_failed').slice(0, 240)
   });
-}
-
-function createDnsCheckpointBuffer({
-  cacheStore,
-  transientDnsCooldown,
-  dryRun,
-  now,
-  logger
-}) {
-  const pendingDeadCheckpoints = [];
-  const pendingTransientDnsFailures = [];
-  const recordedTransientHosts = new Set();
-  let dnsDeadDomains = 0;
-  let dnsTransientCooldowns = 0;
-
-  function addDead(target, errorMessage) {
-    pendingDeadCheckpoints.push({ target, errorMessage });
-  }
-
-  function addTransient(target, { code, message }) {
-    const transientHost = extractDnsHostname(target.websiteUrl);
-    if (transientHost && !recordedTransientHosts.has(transientHost)) {
-      recordedTransientHosts.add(transientHost);
-      pendingTransientDnsFailures.push({ target, code, message });
-    }
-  }
-
-  function hasPending() {
-    return pendingDeadCheckpoints.length > 0 || pendingTransientDnsFailures.length > 0;
-  }
-
-  function discard() {
-    pendingDeadCheckpoints.length = 0;
-    pendingTransientDnsFailures.length = 0;
-  }
-
-  async function flush() {
-    if (pendingDeadCheckpoints.length > 0) {
-      if (!dryRun && cacheStore) {
-        for (const item of pendingDeadCheckpoints) {
-          await writeDeadDomainCheckpoint({
-            cacheStore,
-            target: item.target,
-            now,
-            errorMessage: item.errorMessage
-          });
-          await transientDnsCooldown.clear(item.target.websiteUrl);
-        }
-      }
-      dnsDeadDomains += pendingDeadCheckpoints.length;
-      pendingDeadCheckpoints.length = 0;
-    }
-
-    if (pendingTransientDnsFailures.length > 0) {
-      if (!dryRun && cacheStore) {
-        const cooldownMs = transientDnsCooldown.cooldownMs ?? DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
-        const cooldownHours = Math.round((cooldownMs / (60 * 60 * 1000)) * 10) / 10;
-        for (const item of pendingTransientDnsFailures) {
-          const state = await transientDnsCooldown.recordFailure(item.target.websiteUrl, {
-            now,
-            code: item.code,
-            message: item.message
-          });
-          if (state?.cooldownActive) {
-            dnsTransientCooldowns += 1;
-            logger?.warn?.(
-              `[Organizer Website Sync] Activating ${cooldownHours}h transient DNS cooldown for ${state.hostname} after ${state.consecutiveFailures} consecutive ${state.lastCode} failures (until ${state.cooldownUntil}).`
-            );
-          }
-        }
-      }
-      pendingTransientDnsFailures.length = 0;
-    }
-  }
-
-  function getStats() {
-    return { dnsDeadDomains, dnsTransientCooldowns };
-  }
-
-  return {
-    addDead,
-    addTransient,
-    hasPending,
-    discard,
-    flush,
-    getStats
-  };
 }
 
 async function readDripTargetBackoffState({
@@ -873,297 +775,75 @@ export async function selectDripOrganizerTargets({
   return eligible.slice(0, cap);
 }
 
-function isOnlineOnlyJsonLd(ev) {
-  const mode = String(ev?.eventAttendanceMode || '');
-  if (/OnlineEventAttendanceMode/i.test(mode) && !/MixedEventAttendanceMode/i.test(mode)) {
-    return true;
-  }
-  const locations = Array.isArray(ev?.location) ? ev.location : (ev?.location ? [ev.location] : []);
-  if (locations.length > 0 && locations.every(loc => String(loc?.['@type'] || '').toLowerCase() === 'virtuallocation')) {
-    return true;
-  }
-  return false;
-}
-
-function pickPhysicalLocation(rawLocation) {
-  const locations = Array.isArray(rawLocation) ? rawLocation : (rawLocation ? [rawLocation] : []);
-  for (const loc of locations) {
-    if (!loc || typeof loc !== 'object') continue;
-    if (String(loc['@type'] || '').toLowerCase() === 'virtuallocation') continue;
-    return loc;
-  }
-  return null;
-}
-
-function parseAwstTimestampMs(rawTimestamp) {
-  if (!rawTimestamp) return NaN;
-  const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(rawTimestamp);
-  return Date.parse(isDateOnly ? `${rawTimestamp}T23:59:59+08:00` : rawTimestamp);
-}
-
 /**
  * Extracts valid, grounded Schema.org Event JSON-LD Activity candidates from scraped HTML,
- * applying ADR 0013 hard-drop guardrails (missing title/date, cancelled, online-only, past, >6 months).
+ * applying ADR 0013 hard-drop guardrails (missing title/date, cancelled/postponed, online-only, past, >6 months).
  *
  * @param {string} [html='']
  * @param {object} [params={}]
  * @returns {Array<object>}
  */
 export function extractOrganizerWebsiteActivities(html = '', { scrapedUrl, organizer = null, now = new Date() } = {}) {
-  if (!html || typeof html !== 'string' || !scrapedUrl) {
-    return [];
-  }
-
-  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
-  const maxFutureMs = nowMs + MAX_HORIZON_MS;
-  const jsonLdActivities = extractJsonLdActivities(html);
-  const results = [];
-
-  for (const item of jsonLdActivities) {
-    if (!item || typeof item !== 'object') continue;
-
-    const title = typeof item.name === 'string' ? item.name.trim() : '';
-    if (!title) continue;
-    if (/EventCancelled/i.test(String(item.eventStatus || ''))) continue;
-    if (isOnlineOnlyJsonLd(item)) continue;
-
-    const startDate = anchorAwstTimestamp(item.startDate);
-    if (!startDate) continue;
-
-    const startMs = parseAwstTimestampMs(startDate);
-    if (!Number.isFinite(startMs) || startMs > maxFutureMs) continue;
-
-    const endDate = anchorAwstTimestamp(item.endDate);
-    const effectiveEndMs = endDate ? parseAwstTimestampMs(endDate) : startMs;
-    if ((Number.isFinite(effectiveEndMs) ? effectiveEndMs : startMs) < nowMs) continue;
-
-    const schedule = parseSchedule({ start_date: startDate, end_date: endDate }, new Date(nowMs).toISOString());
-
-    const location = pickPhysicalLocation(item.location);
-    const venueName = typeof location?.name === 'string' ? location.name.trim() : '';
-    const venueAddress = formatSchemaAddress(location?.address);
-    const coordinates = resolvePerthCoordinates(location, null);
-    const pricing = parseActivityCost({ jsonLd: item });
-    const description = typeof item.description === 'string' ? item.description.trim() : '';
-    const sourceId = buildDeterministicSourceId(scrapedUrl, title, startDate);
-    const hasStartTime = /T\d{2}:\d{2}/.test(startDate);
-
-    results.push({
-      ...buildOrganizerWebsiteSourceRef(sourceId, scrapedUrl),
-      title,
-      description,
-      subcategory: normalizeSport(`${title} ${description}`),
-      start_date: startDate,
-      ...(endDate ? { end_date: endDate } : {}),
-      schedule,
-      venue_name: venueName || undefined,
-      venue_address: venueAddress || undefined,
-      ...(coordinates ? { coordinates } : {}),
-      is_free: pricing.isFree,
-      cost_description: pricing.displayPrice,
-      ...(organizer ? { organizer: { id: organizer.id, name: organizer.name } } : {}),
-      _missingStartTime: !hasStartTime
-    });
-  }
-
-  return results;
-}
-
-function resolveOrganizerHomeVenue(organizer, venuesCatalog = []) {
-  if (!organizer || typeof organizer !== 'object') return null;
-  const venue = organizer.venue && typeof organizer.venue === 'object' ? organizer.venue : null;
-  const id = (typeof venue?.id === 'string' && venue.id.trim())
-    || (typeof organizer.venue_id === 'string' && organizer.venue_id.trim())
-    || null;
-  const name = (typeof venue?.name === 'string' && venue.name.trim())
-    || (typeof organizer.venue_name === 'string' && organizer.venue_name.trim())
-    || '';
-  const coords = venue?.coordinates || organizer.coordinates || null;
-  if (id && name && coords && typeof coords.lat === 'number' && typeof coords.lng === 'number') {
-    return {
-      id,
-      name,
-      coordinates: coords,
-      ...(venue?.geohash ? { geohash: venue.geohash } : {}),
-      ...(venue?.google_place_id ? { google_place_id: venue.google_place_id } : {})
-    };
-  }
-
-  const orgPlaceId = typeof organizer.google_place_id === 'string' ? organizer.google_place_id.trim() : '';
-  if (orgPlaceId && Array.isArray(venuesCatalog) && venuesCatalog.length > 0) {
-    const placeMatch = venuesCatalog.find(
-      (v) => v?.google_place_id === orgPlaceId
-        && v.coordinates
-        && typeof v.coordinates.lat === 'number'
-        && typeof v.coordinates.lng === 'number'
-    );
-    if (placeMatch) {
-      return {
-        id: placeMatch.id,
-        name: placeMatch.name,
-        coordinates: placeMatch.coordinates,
-        ...(placeMatch.geohash ? { geohash: placeMatch.geohash } : {}),
-        google_place_id: placeMatch.google_place_id
-      };
-    }
-  }
-
-  const orgName = typeof organizer.name === 'string' ? organizer.name.trim() : '';
-  if (orgName && Array.isArray(venuesCatalog) && venuesCatalog.length > 0) {
-    const nameMatch = matchVenueByNameOnly(orgName, venuesCatalog);
-    if (
-      nameMatch.status === 'matched'
-      && nameMatch.candidate?.coordinates
-      && typeof nameMatch.candidate.coordinates.lat === 'number'
-      && typeof nameMatch.candidate.coordinates.lng === 'number'
-    ) {
-      return {
-        id: nameMatch.candidate.id,
-        name: nameMatch.candidate.name,
-        coordinates: nameMatch.candidate.coordinates,
-        ...(nameMatch.candidate.geohash ? { geohash: nameMatch.candidate.geohash } : {}),
-        ...(nameMatch.candidate.google_place_id ? { google_place_id: nameMatch.candidate.google_place_id } : {})
-      };
-    }
-  }
-
-  if (orgPlaceId && orgName && coords && typeof coords.lat === 'number' && typeof coords.lng === 'number') {
-    return {
-      id: null,
-      name: orgName,
-      coordinates: coords,
-      ...(organizer.geohash ? { geohash: organizer.geohash } : {}),
-      google_place_id: orgPlaceId
-    };
-  }
-
-  return null;
+  return extractJsonLdWebsiteActivities(html, {
+    scrapedUrl,
+    mode: 'organizer',
+    organizer,
+    now
+  });
 }
 
 const SUB_SPACE_VENUE_REGEX = /\b(studio|room|pool|lane|court|hall|gym|arena|turf|deck|level|floor|poolside|foyer)\b/i;
 
-async function ingestWebsiteActivity(rawActivity, {
-  venuesCatalog,
-  organizersCatalog,
-  target,
-  placesVenueLookup = null,
-  createdVenuesById = null
-}) {
-  const organizer = target?.organizer;
-  const homeVenue = resolveOrganizerHomeVenue(organizer, venuesCatalog);
-  const fallbackVenueName = (typeof target?.venueName === 'string' && target.venueName.trim())
-    || homeVenue?.name
-    || null;
+function applyPdfVenueOverride(rawActivity, target, venuesCatalog = []) {
   const rawVenueName = typeof rawActivity.venue_name === 'string' ? rawActivity.venue_name.trim() : '';
-
+  const seedVenueName = typeof target?.venueName === 'string' ? target.venueName.trim() : '';
   const isPdfSource = Boolean(target?.isPdfSeed) || isPdfUrl(rawActivity.source_url);
-  const shouldUseFallbackVenue = Boolean(
-    fallbackVenueName && (
-      !rawVenueName
-      || rawVenueName.toLowerCase() === fallbackVenueName.toLowerCase()
-      || (isPdfSource
-        && (Boolean(target?.isPdfSeed) || SUB_SPACE_VENUE_REGEX.test(rawVenueName))
-        && !matchVenueByNameOnly(rawVenueName, venuesCatalog).candidate)
-    )
+  const isSubSpaceCandidate = Boolean(target?.isPdfSeed) || SUB_SPACE_VENUE_REGEX.test(rawVenueName);
+  const isUnmatchedPdfSubSpace = Boolean(
+    isPdfSource &&
+    rawVenueName &&
+    isSubSpaceCandidate &&
+    !matchVenueByNameOnly(rawVenueName, venuesCatalog).candidate
   );
 
-  const shouldUseHomeVenue = Boolean(
-    homeVenue && homeVenue.id && shouldUseFallbackVenue && fallbackVenueName === homeVenue.name
-  );
-
-  let effectiveVenuesCatalog = shouldUseHomeVenue && !venuesCatalog.some(v => v.id === homeVenue.id)
-    ? [...venuesCatalog, homeVenue]
-    : venuesCatalog;
-  const effectiveRawActivity = {
-    ...rawActivity,
-    ...(shouldUseFallbackVenue ? { venue_name: fallbackVenueName } : {}),
-    ...(!rawActivity.suburb && shouldUseFallbackVenue && target?.suburb ? { suburb: target.suburb } : {})
-  };
-
-  let resolved = resolveActivityVenueAndCoordinates(effectiveRawActivity, {
-    venuesCatalog: effectiveVenuesCatalog,
-    organizersCatalog,
-    parentOrganizer: organizer
-  });
-  if (resolved.outOfArea) {
-    return null;
+  if (seedVenueName) {
+    const shouldUseSeedVenue = !rawVenueName
+      || rawVenueName.toLowerCase() === seedVenueName.toLowerCase()
+      || isUnmatchedPdfSubSpace;
+    if (shouldUseSeedVenue) {
+      return {
+        ...rawActivity,
+        venue_name: seedVenueName,
+        ...(!rawActivity.suburb && target?.suburb ? { suburb: target.suburb } : {})
+      };
+    }
+    return rawActivity;
   }
 
-  if (
-    resolved.fallbackReviewReason === 'unmatched_venue'
-    && homeVenue
-    && !homeVenue.id
-    && homeVenue.google_place_id
-    && shouldUseFallbackVenue
-    && fallbackVenueName === homeVenue.name
-  ) {
-    resolved = {
-      ...resolved,
-      coordinates: homeVenue.coordinates,
-      geohash: homeVenue.geohash || resolved.geohash,
-      venueOverride: {
-        id: null,
-        name: homeVenue.name,
-        coordinates: homeVenue.coordinates,
-        geohash: homeVenue.geohash || resolved.geohash,
-        google_place_id: homeVenue.google_place_id
-      },
-      fallbackReviewReason: null
+  if (isUnmatchedPdfSubSpace && SUB_SPACE_VENUE_REGEX.test(rawVenueName)) {
+    return {
+      ...rawActivity,
+      venue_name: ''
     };
   }
 
-  if (resolved.fallbackReviewReason === 'unmatched_venue' && placesVenueLookup?.lookupVenue) {
-    const lookupResult = await placesVenueLookup.lookupVenue({
-      venueName: effectiveRawActivity.venue_name || '',
-      address: effectiveRawActivity.venue_address || effectiveRawActivity.address || '',
-      suburb: effectiveRawActivity.suburb || '',
-      title: effectiveRawActivity.title || '',
-      venuesCatalog: effectiveVenuesCatalog
-    });
-    if (lookupResult?.status === 'out_of_region') {
-      return null;
-    }
-    if (lookupResult?.venue) {
-      const foundVenue = lookupResult.venue;
-      if (!venuesCatalog.some(v => v.id === foundVenue.id)) {
-        venuesCatalog.push(foundVenue);
-      }
-      if (effectiveVenuesCatalog !== venuesCatalog && !effectiveVenuesCatalog.some(v => v.id === foundVenue.id)) {
-        effectiveVenuesCatalog = [...effectiveVenuesCatalog, foundVenue];
-      }
-      if (lookupResult.isNew && createdVenuesById) {
-        createdVenuesById.set(foundVenue.id, foundVenue);
-      }
-      resolved = {
-        outOfArea: false,
-        coordinates: foundVenue.coordinates,
-        geohash: foundVenue.geohash,
-        venueOverride: {
-          id: foundVenue.id,
-          name: foundVenue.name,
-          coordinates: foundVenue.coordinates,
-          geohash: foundVenue.geohash,
-          google_place_id: foundVenue.google_place_id || null
-        },
-        fallbackReviewReason: null
-      };
-    }
+  return rawActivity;
+}
+
+async function ingestWebsiteActivity(rawActivity, {
+  venueResolver,
+  venuesCatalog,
+  target
+}) {
+  const effectiveRawActivity = applyPdfVenueOverride(rawActivity, target, venuesCatalog);
+  const resolved = await venueResolver.resolveActivity(effectiveRawActivity, {
+    parentOrganizer: target?.organizer || null
+  });
+  if (resolved.status !== 'resolved' || !resolved.activity) {
+    return null;
   }
 
-  const sanitized = sanitizeActivity({
-    ...effectiveRawActivity,
-    coordinates: resolved.coordinates,
-    geohash: resolved.geohash,
-    venue_name: resolved.venueOverride?.name || effectiveRawActivity.venue_name || '',
-    organizer: organizer ? { id: organizer.id, name: organizer.name } : effectiveRawActivity.organizer
-  });
-
-  const reconciled = reconcileListingWithCatalog(
-    sanitized,
-    { venuesCatalog: effectiveVenuesCatalog, organizersCatalog },
-    'activity'
-  );
-  applyVenueResolution(reconciled, resolved, sanitized.venue);
+  const reconciled = resolved.activity;
 
   if (rawActivity._missingStartTime && !reconciled.needs_review) {
     reconciled.needs_review = true;
@@ -1182,24 +862,6 @@ async function ingestWebsiteActivity(rawActivity, {
   reconciled.sources = [sourceRef];
 
   return reconciled;
-}
-
-const HEALTHY_STATUS_VALUES = new Set(['ok', 'healthy', 'up', 'ready', 'pass']);
-
-function isFirecrawlHealthOk(healthResult) {
-  if (healthResult === false) return false;
-  if (healthResult && typeof healthResult === 'object') {
-    if (healthResult.ok === false || healthResult.healthy === false || healthResult.success === false) {
-      return false;
-    }
-    if (typeof healthResult.status === 'string') {
-      const normalizedStatus = healthResult.status.trim().toLowerCase();
-      if (normalizedStatus && !HEALTHY_STATUS_VALUES.has(normalizedStatus)) {
-        return false;
-      }
-    }
-  }
-  return true;
 }
 
 function buildEmptySyncSummary({
@@ -1281,7 +943,22 @@ export async function runOrganizerWebsiteSync({
     });
   }
 
-  if (typeof firecrawlClient.health === 'function') {
+  if (typeof firecrawlClient.checkHealth === 'function') {
+    const healthCheck = await firecrawlClient.checkHealth(options.healthTimeoutMs);
+    if (!healthCheck.ok) {
+      logger?.warn?.(
+        healthCheck.reason === 'firecrawl_unavailable'
+          ? `[Organizer Website Sync] Firecrawl sidecar /health check failed (${healthCheck.detail}); aborting run cleanly without scanning or checkpointing.`
+          : `[Organizer Website Sync] Firecrawl sidecar /health reported unhealthy (${healthCheck.detail}); aborting run cleanly without scanning or checkpointing.`
+      );
+      return buildEmptySyncSummary({
+        firecrawlAvailable: false,
+        skippedReason: healthCheck.reason,
+        dryRun,
+        llmEnabled
+      });
+    }
+  } else if (typeof firecrawlClient.health === 'function') {
     let healthResult;
     try {
       healthResult = await firecrawlClient.health(options.healthTimeoutMs);
@@ -1317,6 +994,12 @@ export async function runOrganizerWebsiteSync({
       ? options.existingActivities
       : (adapter?.scanActivities ? adapter.scanActivities() : [])
   ]);
+
+  const venueResolver = createVenueResolver({
+    venuesCatalog,
+    organizersCatalog,
+    placesVenueLookup
+  });
 
   let activitiesCatalog = initialActivities.map(a => ({ ...a }));
 
@@ -1375,23 +1058,27 @@ export async function runOrganizerWebsiteSync({
   let mappedUrls = 0;
   let scrapedUrls = 0;
   let failedDomains = 0;
-  let rawHttpFallbackCalls = 0;
-  let rawHttpFallbackSuccesses = 0;
-  let llmFallbackCalls = 0;
-  let llmSkippedUnchanged = 0;
-  let llmFailures = 0;
-  let llmCircuitBreakerTripped = false;
-  let llmCircuitBreakerReason = null;
   let extractedCount = 0;
   const validActivities = [];
-  const createdVenuesById = new Map();
   const cleanUrlSourceKeys = new Map();
   const dnsCheckpoints = createDnsCheckpointBuffer({
     cacheStore,
     transientDnsCooldown,
+    writeDeadCheckpoint: writeDeadDomainCheckpoint,
     dryRun,
     now,
-    logger
+    logger,
+    logPrefix: '[Organizer Website Sync]'
+  });
+  const webExtractor = createWebActivityExtractor({
+    geminiClient,
+    cacheStore,
+    now,
+    refresh,
+    force,
+    writeCache: !dryRun,
+    logger,
+    logPrefix: '[Organizer Website Sync]'
   });
 
   const dnsGuard = createDnsPreflightGuard({
@@ -1504,36 +1191,16 @@ export async function runOrganizerWebsiteSync({
                 formats: ['markdown'],
                 onlyMainContent: false,
                 refresh,
-                timeoutMs: options.pdfScrapeTimeoutMs ?? DEFAULT_PDF_SCRAPE_TIMEOUT_MS
+                timeoutMs: options.pdfScrapeTimeoutMs ?? DEFAULT_PDF_SCRAPE_TIMEOUT_MS,
+                ...(options.rawHttpTimeoutMs !== undefined ? { rawHttpTimeoutMs: options.rawHttpTimeoutMs } : {})
               }
             : {
                 formats: ['html', 'markdown'],
                 onlyMainContent: false,
-                refresh
+                refresh,
+                ...(options.rawHttpTimeoutMs !== undefined ? { rawHttpTimeoutMs: options.rawHttpTimeoutMs } : {})
               };
-          let scraped;
-          try {
-            scraped = await firecrawlClient.scrape(candidateUrl, scrapeOptions);
-          } catch (scrapeErr) {
-            if (!isRawHttpFallbackEligibleError(scrapeErr, candidateUrl)) {
-              throw scrapeErr;
-            }
-            rawHttpFallbackCalls += 1;
-            logger?.warn?.(
-              `[Organizer Website Sync] Firecrawl scrape failed for ${candidateUrl} (${scrapeErr?.message || scrapeErr}); falling back to raw HTTP fetch.`
-            );
-            try {
-              scraped = await fetchRawHtmlFallback(candidateUrl, {
-                fetchFn,
-                timeoutMs: options.rawHttpTimeoutMs
-              });
-              rawHttpFallbackSuccesses += 1;
-            } catch (fallbackErr) {
-              throw new Error(
-                `${scrapeErr?.message || scrapeErr} | raw HTTP fallback failed: ${fallbackErr?.message || fallbackErr}`
-              );
-            }
-          }
+          const scraped = await firecrawlClient.scrape(candidateUrl, scrapeOptions);
           scrapedUrls += 1;
           domainHadScrapeSuccess = true;
           scrapedUrlSet.add(normalizeWebsiteUrl(candidateUrl) || candidateUrl);
@@ -1554,63 +1221,29 @@ export async function runOrganizerWebsiteSync({
             }
           }
 
-          let llmFailed = false;
-          let rawActivities = extractOrganizerWebsiteActivities(scraped?.html || '', {
+          const extractionResult = await webExtractor.extractFromPage({
+            html: scraped?.html || '',
+            markdown: scraped?.markdown || '',
             scrapedUrl: candidateUrl,
-            organizer: target.organizer,
-            now
+            mode: 'organizer',
+            organizer: target.organizer
           });
-          if (rawActivities.length === 0 && geminiClient && typeof scraped?.markdown === 'string' && scraped.markdown.trim()) {
-            if (llmCircuitBreakerTripped) {
-              domainSkippedLlmDueToCircuitBreaker = true;
-            } else {
-              try {
-                const extraction = await extractMarkdownActivitiesWithMeta({
-                  markdown: scraped.markdown,
-                  scrapedUrl: candidateUrl,
-                  organizer: target.organizer,
-                  geminiClient,
-                  cacheStore,
-                  refresh,
-                  force,
-                  writeCache: !dryRun,
-                  now,
-                  logger,
-                  throwOnError: true
-                });
-                rawActivities = extraction.activities;
-                if (extraction.cacheHit) {
-                  llmSkippedUnchanged += 1;
-                } else if (extraction.calledGemini) {
-                  llmFallbackCalls += 1;
-                }
-              } catch (err) {
-                llmFallbackCalls += 1;
-                llmFailed = true;
-                domainHadLlmFailure = true;
-                llmFailures += 1;
-                rawActivities = [];
-                const classification = classifyGeminiError(err);
-                if (classification.tripCircuitBreaker && !llmCircuitBreakerTripped) {
-                  llmCircuitBreakerTripped = true;
-                  llmCircuitBreakerReason = classification.reason;
-                  logger?.warn?.(
-                    `[Organizer Website Sync] Tripping per-run Gemini Flash circuit breaker (${classification.reason}, HTTP ${classification.status}); skipping further LLM calls for this run.`
-                  );
-                }
-              }
-            }
+          const llmFailed = extractionResult.llmFailed;
+          if (extractionResult.llmFailed) {
+            domainHadLlmFailure = true;
           }
+          if (extractionResult.llmSkippedDueToCircuitBreaker) {
+            domainSkippedLlmDueToCircuitBreaker = true;
+          }
+          const rawActivities = extractionResult.activities;
           extractedCount += rawActivities.length;
 
           const urlSourceKeys = new Set();
           for (const rawActivity of rawActivities) {
             const ingested = await ingestWebsiteActivity(rawActivity, {
+              venueResolver,
               venuesCatalog,
-              organizersCatalog,
-              target,
-              placesVenueLookup,
-              createdVenuesById
+              target
             });
             if (ingested) {
               validActivities.push(ingested);
@@ -1686,74 +1319,46 @@ export async function runOrganizerWebsiteSync({
     await placesVenueLookup?.flushCache?.();
   }
 
-  const existingActivityIds = new Set(activitiesCatalog.filter(a => a?.id).map(a => a.id));
-  const dedupResult = validActivities.length > 0
-    ? deduplicateActivities(validActivities, activitiesCatalog)
-    : { activitiesToUpsert: [], catalog: activitiesCatalog };
-  const reviewedDuplicates = validActivities.length > 0
-    ? await reviewIngestionBorderlineDuplicates({
-        activitiesToUpsert: dedupResult.activitiesToUpsert,
-        catalog: dedupResult.catalog,
-        existingIds: existingActivityIds,
-        geminiClient,
-        noLlm: Boolean(options.noLlm),
-        logger
-      })
-    : {
-        activitiesToUpsert: [],
-        activityIdsToDelete: [],
-        catalog: activitiesCatalog,
-        llmReview: null
-      };
-  const dedupedActivities = reviewedDuplicates.activitiesToUpsert;
-  const dedupedIds = new Set(dedupedActivities.filter(a => a?.id).map(a => a.id));
-
-  const staleReconciliation = reconcileStaleWeeklyActivities({
-    existingActivities: activitiesCatalog,
-    cleanUrlSourceKeys
+  const committer = createActivityIngestionCommitter({
+    activitiesCatalog,
+    adapter,
+    persistSideEffectEntities: false,
+    geminiClient,
+    noLlm: Boolean(options.noLlm),
+    dryRun,
+    logger
   });
-  const prunedToApply = staleReconciliation.prunedActivities.filter(a => a?.id && !dedupedIds.has(a.id));
-  const deleteIds = Array.from(new Set([
-    ...staleReconciliation.deleteIds,
-    ...reviewedDuplicates.activityIdsToDelete
-  ])).filter(id => id && !dedupedIds.has(id));
-  const allUpdates = [...dedupedActivities, ...prunedToApply];
-  const createdVenues = [...createdVenuesById.values()];
-
-  let upsertedCount = 0;
+  const commitResult = await committer.commit({
+    activities: validActivities,
+    staleWeeklyCleanUrlSourceKeys: cleanUrlSourceKeys
+  });
+  const createdVenues = venueResolver.getCreatedVenues();
+  const upsertedCount = commitResult.upserted;
+  const deletedCount = commitResult.deleted;
+  const prunedCount = commitResult.pruned;
+  const deleteIds = commitResult.deleteIds;
+  const prunedIds = commitResult.prunedIds;
   let upsertedVenuesCount = 0;
-  let deletedCount = 0;
-  let prunedCount = 0;
 
-  if (!dryRun) {
-    if (createdVenues.length > 0 && adapter?.batchUpsertVenues) {
-      const venueWriteRes = await adapter.batchUpsertVenues(createdVenues);
-      upsertedVenuesCount = venueWriteRes?.upserted ?? createdVenues.length;
-    }
-    if (deleteIds.length > 0 && adapter?.batchApplyActivityDeduplication) {
-      const writeRes = await adapter.batchApplyActivityDeduplication({
-        updates: allUpdates,
-        deleteIds
-      });
-      upsertedCount = writeRes?.updated ?? allUpdates.length;
-      deletedCount = writeRes?.deleted ?? deleteIds.length;
-      prunedCount = prunedToApply.length;
-    } else {
-      if (deleteIds.length > 0) {
-        logger?.warn?.(`[Organizer Website Sync] Adapter lacks batchApplyActivityDeduplication; skipping ${deleteIds.length} stale weekly deletion(s).`);
-      }
-      if (allUpdates.length > 0 && adapter?.batchUpsertActivities) {
-        const writeRes = await adapter.batchUpsertActivities(allUpdates);
-        upsertedCount = writeRes?.upserted ?? allUpdates.length;
-        prunedCount = prunedToApply.length;
-      }
-    }
+  if (!dryRun && createdVenues.length > 0 && adapter?.batchUpsertVenues) {
+    const venueWriteRes = await adapter.batchUpsertVenues(createdVenues);
+    upsertedVenuesCount = venueWriteRes?.upserted ?? createdVenues.length;
   }
 
   const { dnsDeadDomains, dnsTransientCooldowns } = dnsCheckpoints.getStats();
+  const firecrawlStats = firecrawlClient?.getStats?.() || { rawHttpFallbackCalls: 0, rawHttpFallbackSuccesses: 0 };
+  const rawHttpFallbackCalls = firecrawlStats.rawHttpFallbackCalls ?? 0;
+  const rawHttpFallbackSuccesses = firecrawlStats.rawHttpFallbackSuccesses ?? 0;
+  const {
+    llmFallbackCalls,
+    llmSkippedUnchanged,
+    llmFailures,
+    llmCircuitBreakerTripped,
+    llmCircuitBreakerReason
+  } = webExtractor.getStats();
   const placesLookupStats = placesVenueLookup?.getStats?.() || null;
   const staleLogSummary = dryRun
-    ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedToApply.length}`
+    ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedIds.length}`
     : `Deleted: ${deletedCount}, Pruned: ${prunedCount}`;
   logger?.log?.(
     `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, CreatedVenues: ${createdVenues.length} (upserted=${upsertedVenuesCount}), ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, llmSkippedUnchanged=${llmSkippedUnchanged}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
@@ -1791,9 +1396,9 @@ export async function runOrganizerWebsiteSync({
     placesLookupStats,
     deletedCount,
     prunedCount,
-    llmDuplicateReview: reviewedDuplicates.llmReview?.stats || null,
+    llmDuplicateReview: validActivities.length > 0 ? committer.getStats().llmDuplicateReview : null,
     wouldDeleteIds: dryRun ? deleteIds : [],
-    wouldPruneIds: dryRun ? prunedToApply.map(a => a.id) : []
+    wouldPruneIds: dryRun ? prunedIds : []
   };
 }
 

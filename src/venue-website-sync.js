@@ -9,29 +9,26 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
-import { deduplicateActivities } from './activity-deduplicator.js';
-import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { resolveCliLogger } from './crawler-reporter.js';
 import {
-  anchorAwstTimestamp,
   extractJsonLdActivities,
   parseActivityCost
 } from './crawlers/eventbrite-parser.js';
 import { matchVenueByNameOnly, matchVenueCandidate } from './entity-matcher.js';
 import { createFileCacheStore } from './file-cache.js';
-import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
+import { createFirecrawlClientFromEnv, isFirecrawlHealthOk } from './firecrawl-client.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { parseGeminiCliArgs } from './gemini-cli-options.js';
 import { encodeGeohash } from './geohash.js';
 import { MAJOR_VENUE_SEEDS, findMajorVenueSeed } from './major-venue-seeds.js';
 import {
-  MAX_HORIZON_MS,
-  buildDeterministicSourceId,
   buildWebsiteSourceRef,
-  extractMarkdownActivitiesWithMeta,
+  createWebActivityExtractor,
+  extractJsonLdWebsiteActivities,
   resolvePreferredActivityUrl
-} from './markdown-activity-extractor.js';
+} from './web-activity-extractor.js';
 import {
   DEFAULT_DETAIL_CACHE_TTL_MS,
   DEFAULT_MAX_DETAIL_SCRAPES_PER_RUN,
@@ -44,7 +41,6 @@ import {
   extractCanonicalEntities,
   normalizeCategory,
   normalizeSport,
-  parseSchedule,
   sanitizeActivity,
   slugify
 } from './sanitizer.js';
@@ -167,34 +163,6 @@ export function selectVenueSeeds(seeds = MAJOR_VENUE_SEEDS, venueFilter = undefi
   return matched ? [matched] : [];
 }
 
-function getSchemaTypeList(type) {
-  if (Array.isArray(type)) {
-    return type.filter(t => typeof t === 'string').map(t => t.trim());
-  }
-  if (typeof type === 'string' && type.trim()) {
-    return [type.trim()];
-  }
-  return [];
-}
-
-function isOnlineOnlyJsonLd(ev) {
-  const mode = String(ev?.eventAttendanceMode || '');
-  if (/OnlineEventAttendanceMode/i.test(mode) && !/MixedEventAttendanceMode/i.test(mode)) {
-    return true;
-  }
-  const locations = Array.isArray(ev?.location) ? ev.location : (ev?.location ? [ev.location] : []);
-  if (locations.length > 0 && locations.every(loc => String(loc?.['@type'] || '').toLowerCase() === 'virtuallocation')) {
-    return true;
-  }
-  return false;
-}
-
-function parseAwstTimestampMs(rawTimestamp) {
-  if (!rawTimestamp) return NaN;
-  const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(rawTimestamp);
-  return Date.parse(isDateOnly ? `${rawTimestamp}T23:59:59+08:00` : rawTimestamp);
-}
-
 function resolveVenueActivityCategory({ rawCategory, schemaTypes = [], title = '', description = '', defaultCategory = 'community' }) {
   if (typeof rawCategory === 'string' && rawCategory.trim()) {
     const explicit = normalizeCategory(rawCategory, { defaultCategory: null });
@@ -251,125 +219,16 @@ function pickVenueOutboundUrl(item = {}, scrapedUrl) {
   return resolvedCandidates[0] || scrapedUrl;
 }
 
-function flattenVenueJsonLdItems(jsonLdActivities = []) {
-  const flattened = [];
-  for (const item of jsonLdActivities) {
-    if (!item || typeof item !== 'object') continue;
-    const subEvents = Array.isArray(item.subEvent)
-      ? item.subEvent
-      : (item.subEvent && typeof item.subEvent === 'object' ? [item.subEvent] : []);
-
-    if (subEvents.length > 0) {
-      for (const sub of subEvents) {
-        if (!sub || typeof sub !== 'object') continue;
-        flattened.push({
-          ...sub,
-          '@type': sub['@type'] || item['@type'],
-          name: sub.name || item.name,
-          description: sub.description ?? item.description,
-          category: sub.category ?? item.category,
-          url: sub.url || item.url,
-          offers: sub.offers || item.offers,
-          eventAttendanceMode: sub.eventAttendanceMode || item.eventAttendanceMode,
-          location: sub.location || item.location
-        });
-      }
-    } else {
-      flattened.push(item);
-    }
-  }
-  return flattened;
-}
-
-/**
- * Extracts discrete dated Schema.org Event JSON-LD Activity candidates from a
- * major Venue "What's On" HTML page, enforcing the 6-month horizon and past/cancelled/online drops.
- *
- * @param {string} [html='']
- * @param {object} [params={}]
- * @returns {Array<object>}
- */
 export function extractVenueJsonLdActivities(html = '', { scrapedUrl, venueSeed = null, now = new Date() } = {}) {
-  if (!html || typeof html !== 'string' || !scrapedUrl) {
-    return [];
-  }
-
-  const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
-  const nowIso = new Date(nowMs).toISOString();
-  const maxFutureMs = nowMs + MAX_HORIZON_MS;
-  const jsonLdActivities = flattenVenueJsonLdItems(extractJsonLdActivities(html));
-  const results = [];
-
-  for (const item of jsonLdActivities) {
-    if (!item || typeof item !== 'object') continue;
-
-    const title = typeof item.name === 'string' ? item.name.trim() : '';
-    if (!title) continue;
-    if (/Event(?:Cancelled|Postponed)/i.test(String(item.eventStatus || ''))) continue;
-    if (isOnlineOnlyJsonLd(item)) continue;
-
-    const startDate = anchorAwstTimestamp(item.startDate);
-    if (!startDate) continue;
-
-    const startMs = parseAwstTimestampMs(startDate);
-    if (!Number.isFinite(startMs) || startMs > maxFutureMs) continue;
-
-    const endDate = anchorAwstTimestamp(item.endDate);
-    const effectiveEndMs = endDate ? parseAwstTimestampMs(endDate) : startMs;
-    if ((Number.isFinite(effectiveEndMs) ? effectiveEndMs : startMs) < nowMs) continue;
-
-    const startDateOnly = startDate.slice(0, 10);
-    const endDateOnly = endDate ? endDate.slice(0, 10) : startDateOnly;
-    const startTimeMatch = startDate.match(/T(\d{2}:\d{2})/);
-    const endTimeMatch = endDate ? endDate.match(/T(\d{2}:\d{2})/) : null;
-    const schedule = parseSchedule({
-      recurrence: 'none',
-      start_date: startDateOnly,
-      end_date: endDateOnly,
-      ...(startTimeMatch ? { start_time: startTimeMatch[1] } : {}),
-      ...(endTimeMatch ? { end_time: endTimeMatch[1] } : {})
-    }, nowIso);
-    const description = typeof item.description === 'string' ? item.description.trim() : '';
-    const category = resolveVenueActivityCategory({
-      rawCategory: item.category,
-      schemaTypes: getSchemaTypeList(item['@type']),
-      title,
-      description,
-      defaultCategory: venueSeed?.defaultCategory || 'community'
-    });
-    const pricing = parseActivityCost({ jsonLd: item });
-    const sourceId = buildDeterministicSourceId(scrapedUrl, title, startDate);
-    const outboundUrl = pickVenueOutboundUrl(item, scrapedUrl);
-    const resolvedItemUrl = typeof item.url === 'string'
-      ? resolvePreferredActivityUrl(item.url, scrapedUrl)
-      : null;
-    const detailUrl = resolvedItemUrl && resolvedItemUrl !== scrapedUrl
-      ? resolvedItemUrl
-      : undefined;
-    const sourceRef = buildWebsiteSourceRef(sourceId, outboundUrl, VENUE_WEBSITE_SOURCE);
-    const hasStartTime = /T\d{2}:\d{2}/.test(startDate);
-
-    results.push({
-      ...sourceRef,
-      sources: [sourceRef],
-      source_keys: [sourceRef.source_key],
-      title,
-      description,
-      category,
-      subcategory: normalizeSport(`${title} ${description}`),
-      start_date: startDate,
-      ...(endDate ? { end_date: endDate } : {}),
-      schedule,
-      venue_name: venueSeed?.name || undefined,
-      venue_address: venueSeed?.address || undefined,
-      is_free: pricing.isFree,
-      cost_description: pricing.displayPrice,
-      ...(detailUrl ? { _detailUrl: detailUrl } : {}),
-      _missingStartTime: !hasStartTime
-    });
-  }
-
-  return results;
+  return extractJsonLdWebsiteActivities(html, {
+    scrapedUrl,
+    mode: 'venue',
+    venueSeed,
+    source: VENUE_WEBSITE_SOURCE,
+    resolveCategory: resolveVenueActivityCategory,
+    pickOutboundUrl: pickVenueOutboundUrl,
+    now
+  });
 }
 
 function toCanonicalVenue(matched) {
@@ -489,20 +348,6 @@ export function ingestVenueActivity(rawActivity, { venueSeed, venuesCatalog = []
   sanitized.sources = [sourceRef];
   sanitized.source_keys = [sourceRef.source_key];
 
-  const entities = extractCanonicalEntities(sanitized, {
-    ...rawActivity,
-    address: venueSeed.address,
-    venue: canonicalVenue
-  });
-  entities.organizer = null;
-
-  Object.defineProperty(sanitized, '_canonicalEntities', {
-    value: entities,
-    enumerable: false,
-    configurable: true,
-    writable: true
-  });
-
   return sanitized;
 }
 
@@ -543,8 +388,13 @@ function buildSyncSummary(overrides = {}) {
     skippedCooldownVenues: 0,
     processedVenues: 0,
     failedVenues: 0,
+    rawHttpFallbackCalls: 0,
+    rawHttpFallbackSuccesses: 0,
     llmFallbackCalls: 0,
     llmSkippedUnchanged: 0,
+    llmFailures: 0,
+    llmCircuitBreakerTripped: false,
+    llmCircuitBreakerReason: null,
     detailCandidates: 0,
     detailCacheHits: 0,
     detailScrapesAttempted: 0,
@@ -599,6 +449,43 @@ export async function runVenueWebsiteSync({
     });
   }
 
+  if (typeof firecrawlClient.checkHealth === 'function') {
+    const healthCheck = await firecrawlClient.checkHealth(options.healthTimeoutMs);
+    if (!healthCheck.ok) {
+      logger?.warn?.(
+        healthCheck.reason === 'firecrawl_unavailable'
+          ? `[Venue Website Sync] Firecrawl sidecar /health check failed (${healthCheck.detail}); aborting run cleanly without scanning or checkpointing.`
+          : `[Venue Website Sync] Firecrawl sidecar /health reported unhealthy (${healthCheck.detail}); aborting run cleanly without scanning or checkpointing.`
+      );
+      return buildSyncSummary({
+        firecrawlAvailable: false,
+        skippedReason: healthCheck.reason,
+        dryRun
+      });
+    }
+  } else if (typeof firecrawlClient.health === 'function') {
+    let healthResult;
+    try {
+      healthResult = await firecrawlClient.health(options.healthTimeoutMs);
+    } catch (err) {
+      logger?.warn?.(`[Venue Website Sync] Firecrawl sidecar /health check failed (${err?.message || err}); aborting run cleanly without scanning or checkpointing.`);
+      return buildSyncSummary({
+        firecrawlAvailable: false,
+        skippedReason: 'firecrawl_unavailable',
+        dryRun
+      });
+    }
+
+    if (!isFirecrawlHealthOk(healthResult)) {
+      logger?.warn?.(`[Venue Website Sync] Firecrawl sidecar /health reported unhealthy (${JSON.stringify(healthResult)}); aborting run cleanly without scanning or checkpointing.`);
+      return buildSyncSummary({
+        firecrawlAvailable: false,
+        skippedReason: 'firecrawl_unhealthy',
+        dryRun
+      });
+    }
+  }
+
   const selectedSeeds = selectVenueSeeds(seeds, options.venue);
   if (options.venue && selectedSeeds.length === 0) {
     logger?.warn?.(`[Venue Website Sync] No seeded major Venue matched filter "${options.venue}".`);
@@ -618,8 +505,6 @@ export async function runVenueWebsiteSync({
   let skippedCooldownVenues = 0;
   let processedVenues = 0;
   let failedVenues = 0;
-  let llmFallbackCalls = 0;
-  let llmSkippedUnchanged = 0;
   const detailStats = {
     detailCandidates: 0,
     detailCacheHits: 0,
@@ -631,7 +516,18 @@ export async function runVenueWebsiteSync({
   let extractedCount = 0;
   const validActivities = [];
   const fanOutState = { scrapesUsed: 0, inRunCache: new Map() };
+  const webExtractor = createWebActivityExtractor({
+    geminiClient,
+    cacheStore: effectiveCacheStore,
+    now,
+    refresh,
+    force,
+    writeCache: !dryRun,
+    logger,
+    logPrefix: '[Venue Website Sync]'
+  });
 
+  const canonicalEntitiesByActivityId = new Map();
   try {
     for (const venueSeed of selectedSeeds) {
       const cooldownKey = `${VENUE_COOLDOWN_KEY_PREFIX}${venueSeed.slug}`;
@@ -651,44 +547,26 @@ export async function runVenueWebsiteSync({
           refresh: shouldRefreshIndex
         });
 
-        let rawActivities = extractVenueJsonLdActivities(scraped?.html || '', {
+        const indexExtraction = await webExtractor.extractFromPage({
+          html: scraped?.html || '',
+          markdown: scraped?.markdown || '',
           scrapedUrl: venueSeed.whatsOnUrl,
+          mode: 'venue',
           venueSeed,
-          now
+          venueName: venueSeed.name,
+          source: VENUE_WEBSITE_SOURCE,
+          resolveCategory: resolveVenueActivityCategory,
+          pickOutboundUrl: pickVenueOutboundUrl,
+          transformLlmActivities: (items) =>
+            items
+              .filter(item => item?.schedule?.recurrence === 'none' && Boolean(item?.schedule?.start_date))
+              .map(item => ({
+                ...item,
+                category: item.category || venueSeed.defaultCategory
+              }))
         });
 
-        if (
-          rawActivities.length === 0
-          && geminiClient
-          && typeof scraped?.markdown === 'string'
-          && scraped.markdown.trim()
-        ) {
-          const extraction = await extractMarkdownActivitiesWithMeta({
-            markdown: scraped.markdown,
-            scrapedUrl: venueSeed.whatsOnUrl,
-            organizer: null,
-            venueName: venueSeed.name,
-            source: VENUE_WEBSITE_SOURCE,
-            geminiClient,
-            cacheStore: effectiveCacheStore,
-            refresh,
-            force,
-            writeCache: !dryRun,
-            now,
-            logger
-          });
-          if (extraction.cacheHit) {
-            llmSkippedUnchanged += 1;
-          } else if (extraction.calledGemini) {
-            llmFallbackCalls += 1;
-          }
-          rawActivities = extraction.activities
-            .filter(item => item?.schedule?.recurrence === 'none' && Boolean(item?.schedule?.start_date))
-            .map(item => ({
-              ...item,
-              category: item.category || venueSeed.defaultCategory
-            }));
-        }
+        let rawActivities = indexExtraction.activities;
 
         const fanOutResult = await expandVenueActivitiesWithDetailFanOut({
           rawActivities,
@@ -697,6 +575,7 @@ export async function runVenueWebsiteSync({
           geminiClient,
           detailCacheStore: effectiveDetailCacheStore,
           extractVenueJsonLdActivities,
+          webExtractor,
           now,
           refresh,
           force,
@@ -707,8 +586,6 @@ export async function runVenueWebsiteSync({
         });
 
         rawActivities = fanOutResult.activities;
-        llmFallbackCalls += fanOutResult.stats.llmFallbackCalls;
-        llmSkippedUnchanged += fanOutResult.stats.llmSkippedUnchanged || 0;
         for (const key of Object.keys(detailStats)) {
           detailStats[key] += fanOutResult.stats[key] || 0;
         }
@@ -719,6 +596,16 @@ export async function runVenueWebsiteSync({
           const ingested = ingestVenueActivity(rawActivity, { venueSeed, venuesCatalog });
           if (ingested) {
             validActivities.push(ingested);
+            if (ingested.id) {
+              const entities = extractCanonicalEntities(ingested, {
+                ...rawActivity,
+                address: venueSeed.address
+              });
+              canonicalEntitiesByActivityId.set(ingested.id, {
+                organizer: null,
+                region: entities.region || null
+              });
+            }
           }
         }
 
@@ -744,36 +631,30 @@ export async function runVenueWebsiteSync({
     }
   }
 
-  const existingActivityIds = new Set(existingActivities.filter(a => a?.id).map(a => a.id));
-  const dedupResult = validActivities.length > 0
-    ? deduplicateActivities(validActivities, existingActivities)
-    : { activitiesToUpsert: [], catalog: existingActivities };
-  const reviewedDuplicates = validActivities.length > 0
-    ? await reviewIngestionBorderlineDuplicates({
-        activitiesToUpsert: dedupResult.activitiesToUpsert,
-        catalog: dedupResult.catalog,
-        existingIds: existingActivityIds,
-        geminiClient,
-        noLlm: Boolean(options.noLlm),
-        logger
-      })
-    : {
-        activitiesToUpsert: [],
-        activityIdsToDelete: [],
-        catalog: existingActivities,
-        llmReview: null
-      };
-  const dedupedActivities = reviewedDuplicates.activitiesToUpsert;
-  const llmDeleteIds = reviewedDuplicates.activityIdsToDelete;
+  const committer = createActivityIngestionCommitter({
+    activitiesCatalog: existingActivities,
+    adapter,
+    geminiClient,
+    noLlm: Boolean(options.noLlm),
+    dryRun,
+    logger
+  });
+  const commitResult = await committer.commit({
+    activities: validActivities,
+    canonicalEntitiesByActivityId
+  });
+  const upsertedCount = commitResult.upserted;
 
-  let upsertedCount = 0;
-  if (!dryRun && dedupedActivities.length > 0 && adapter?.batchUpsertActivities) {
-    const writeRes = await adapter.batchUpsertActivities(dedupedActivities);
-    upsertedCount = writeRes?.upserted ?? dedupedActivities.length;
-  }
-  if (!dryRun && llmDeleteIds.length > 0 && adapter?.batchApplyActivityDeduplication) {
-    await adapter.batchApplyActivityDeduplication({ updates: [], deleteIds: llmDeleteIds });
-  }
+  const firecrawlStats = firecrawlClient?.getStats?.() || { rawHttpFallbackCalls: 0, rawHttpFallbackSuccesses: 0 };
+  const rawHttpFallbackCalls = firecrawlStats.rawHttpFallbackCalls ?? 0;
+  const rawHttpFallbackSuccesses = firecrawlStats.rawHttpFallbackSuccesses ?? 0;
+  const {
+    llmFallbackCalls,
+    llmSkippedUnchanged,
+    llmFailures,
+    llmCircuitBreakerTripped,
+    llmCircuitBreakerReason
+  } = webExtractor.getStats();
 
   logger?.log?.(
     `[Venue Website Sync] Venues: ${processedVenues}/${selectedSeeds.length} (cooldownSkipped=${skippedCooldownVenues}), Failed: ${failedVenues}, LLM Fallbacks: ${llmFallbackCalls} (skippedUnchanged=${llmSkippedUnchanged}), Detail Scrapes: ${detailStats.detailScrapesAttempted} (hits=${detailStats.detailCacheHits}, capped=${detailStats.detailScrapesCapped}, failed=${detailStats.detailScrapesFailed}), Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount} (dryRun=${dryRun})`
@@ -785,13 +666,18 @@ export async function runVenueWebsiteSync({
     skippedCooldownVenues,
     processedVenues,
     failedVenues,
+    rawHttpFallbackCalls,
+    rawHttpFallbackSuccesses,
     llmFallbackCalls,
     llmSkippedUnchanged,
+    llmFailures,
+    llmCircuitBreakerTripped,
+    llmCircuitBreakerReason,
     ...detailStats,
     extractedCount,
     validCount: validActivities.length,
     upsertedCount,
-    llmDuplicateReview: reviewedDuplicates.llmReview?.stats || null
+    llmDuplicateReview: validActivities.length > 0 ? committer.getStats().llmDuplicateReview : null
   });
 }
 

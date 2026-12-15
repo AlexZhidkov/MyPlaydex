@@ -5,7 +5,7 @@
  */
 
 import { CANONICAL_CATEGORIES } from './sanitizer.js';
-import { stripMarkdownBoilerplate } from './markdown-activity-extractor.js';
+import { stripMarkdownBoilerplate } from './web-activity-extractor.js';
 
 export const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
