@@ -11,9 +11,9 @@ import { DECISION_CIRCUIT_OPEN_CODE } from './gemini-decision-client.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
 export const DEFAULT_DUPLICATE_REVIEW_CONCURRENCY = 6;
-export const DEFAULT_DUPLICATE_MERGE_THRESHOLD = 0.85;
+export const DEFAULT_DUPLICATE_MERGE_THRESHOLD = 0.80;
 export const DEFAULT_DUPLICATE_DISTINCT_THRESHOLD = 0.20;
-export const DEFAULT_DUPLICATE_INFO_THRESHOLD = 0.50;
+export const DEFAULT_DUPLICATE_INFO_THRESHOLD = 0.40;
 
 export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
   is_duplicate: {

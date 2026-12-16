@@ -16,8 +16,8 @@ Supersedes [ADR 0017](0017-llm-duplicate-activity-review.md)'s `gemini-3.1-flash
   - Adds **Widened Fallback/2 km** candidates: pairs where either side uses a fallback `Venue` pin or non-fallback coordinates are `<= 2 km` apart, with `jaccard >= 0.45` or `allSmallerContained`. In the 7,864-Activity catalog, this surfaced 1,261 pairs with ~27.5% real missed duplicates (~250–340 projected merges).
 - **Decisions API Evaluation & Asymmetric Thresholds (`src/duplicate-activity-reviewer.js`)**:
   - Sends single-pair `POST /v1beta/decisions` requests (bounded concurrency) containing pre-computed deterministic comparison signals (date/weekday match, time delta, canonical `Venue`/distance/fallback flags, `Organizer` match, shared normalized URL, title Jaccard) plus summarized fields, evaluating two `noul` (yes/no) questions: `is_duplicate` and `has_enough_info`.
-  - **Auto-merge (`duplicate`)**: `P(is_duplicate) >= 0.85` **and** `P(has_enough_info) >= 0.50`.
+  - **Auto-merge (`duplicate`)**: `P(is_duplicate) >= 0.80` **and** `P(has_enough_info) >= 0.40`.
   - **Auto-distinct (`distinct`)**: `P(is_duplicate) <= 0.20` (writes symmetric `not_duplicate_of` regardless of `P(has_enough_info)`).
-  - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.85`, or `P(is_duplicate) >= 0.85 && P(has_enough_info) < 0.50` (applied to both classic and widened pairs).
+  - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.80`, or `P(is_duplicate) >= 0.80 && P(has_enough_info) < 0.40` (applied to both classic and widened pairs).
 - **Structured Rationale Replacing Free-Text `reason`**:
   - Because `gemini-decision-2` generates 0 output tokens, `duplicate_review.reason` stores a deterministic signal summary (e.g., `76% duplicate · same Venue · 0m apart · different Organizer`) alongside `confidence` (`high`/`medium`/`low` or numeric probability) for `/admin` and CLI logs.

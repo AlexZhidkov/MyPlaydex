@@ -116,7 +116,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
       created_at: '2026-10-06T00:00:00.000Z'
     });
 
-    // Distinct with P(enough_info) < 0.50 still auto-dismisses when P(duplicate) <= 0.20
+    // Distinct with P(enough_info) < 0.40 still auto-dismisses when P(duplicate) <= 0.20
     const distUnmatchedVenueA = makeActivity({
       id: 'org_venue_a',
       source: 'organizer_website',
@@ -177,8 +177,8 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
         // Low P(enough_info) should NOT block auto-distinct when P(duplicate) <= 0.20
         return { pDuplicate: 0.05, pEnoughInfo: 0.30 };
       }
-      // High P(duplicate) but P(enough_info) < 0.50 -> escalated to /admin
-      return { pDuplicate: 0.89, pEnoughInfo: 0.42 };
+      // High P(duplicate) but P(enough_info) < 0.40 -> escalated to /admin
+      return { pDuplicate: 0.89, pEnoughInfo: 0.35 };
     });
 
     const reviewed = await deduplicateCatalog({
@@ -233,7 +233,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
     assert.equal(updatedLowB.duplicate_review.model, 'gemini-decision-2');
     assert.equal(updatedLowB.duplicate_review.reviewed_at, '2026-12-10T01:02:03.000Z');
     assert.match(updatedLowB.duplicate_review.reason, /89% duplicate/i);
-    assert.match(updatedLowB.duplicate_review.reason, /info 42%/i);
+    assert.match(updatedLowB.duplicate_review.reason, /info 35%/i);
   });
 
   it('evaluates pairs with bounded concurrency, skips existing duplicate_review unless recheck is true, and handles transient vs circuit-breaker errors', async () => {
@@ -523,7 +523,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
     assert.equal(res.activitiesToUpsert[0].id, 'eb_older_incoming');
   });
 
-  it('keeps uncertain pairs (0.20 < P(dup) < 0.85) flagged with deterministic duplicate_review rationale', async () => {
+  it('keeps uncertain pairs (0.20 < P(dup) < 0.80) flagged with deterministic duplicate_review rationale', async () => {
     const existing = makeActivity({
       id: 'eb_uncertain_1',
       source: 'eventbrite',
@@ -752,5 +752,96 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.equal(updatedThird.duplicate_candidate_id, 'eb_surv_1');
     assert.equal(updatedThird.duplicate_review, null);
     assert.equal(updatedThird.review_reason, 'possible_duplicate');
+  });
+
+  it('auto-merges at P(dup) >= 0.80 and P(info) >= 0.40 while escalating below either threshold', async () => {
+    const mergeA = makeActivity({
+      id: 'org_merge_a',
+      source: 'organizer_website',
+      source_url: 'https://club.org/fencing-a',
+      title: 'General Fencing Session',
+      venue: { id: null, name: 'Unknown Hall', is_fallback: true, coordinates: { lat: -31.95, lng: 115.86 } },
+      schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '18:30' },
+      created_at: '2026-10-01T00:00:00.000Z'
+    });
+    const mergeB = makeActivity({
+      id: 'org_merge_b',
+      source: 'organizer_website',
+      source_url: 'https://club.org/fencing-b',
+      title: 'General Fencing Session - Wednesday',
+      venue: { id: null, name: 'Unknown Hall', is_fallback: true, coordinates: { lat: -31.95, lng: 115.86 } },
+      schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '18:30' },
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'org_merge_a',
+      created_at: '2026-10-05T00:00:00.000Z'
+    });
+
+    const lowDupA = makeActivity({
+      id: 'org_lowdup_a',
+      source: 'organizer_website',
+      source_url: 'https://club.org/yoga-1',
+      title: 'Thursday Evening Yoga',
+      schedule: { recurrence: 'weekly', weekday: 'Thursday', day_of_week: 4, start_date: null, start_time: '18:00' },
+      created_at: '2026-10-01T00:00:00.000Z'
+    });
+    const lowDupB = makeActivity({
+      id: 'org_lowdup_b',
+      source: 'organizer_website',
+      source_url: 'https://club.org/yoga-2',
+      title: 'Thursday Evening Yoga',
+      schedule: { recurrence: 'weekly', weekday: 'Thursday', day_of_week: 4, start_date: null, start_time: null },
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'org_lowdup_a',
+      created_at: '2026-10-05T00:00:00.000Z'
+    });
+
+    const lowInfoA = makeActivity({
+      id: 'org_lowinfo_a',
+      source: 'organizer_website',
+      source_url: 'https://club.org/pilates-1',
+      title: 'Friday Morning Pilates',
+      schedule: { recurrence: 'weekly', weekday: 'Friday', day_of_week: 5, start_date: null, start_time: '09:00' },
+      created_at: '2026-10-01T00:00:00.000Z'
+    });
+    const lowInfoB = makeActivity({
+      id: 'org_lowinfo_b',
+      source: 'organizer_website',
+      source_url: 'https://club.org/pilates-2',
+      title: 'Friday Morning Pilates',
+      schedule: { recurrence: 'weekly', weekday: 'Friday', day_of_week: 5, start_date: null, start_time: null },
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'org_lowinfo_a',
+      created_at: '2026-10-05T00:00:00.000Z'
+    });
+
+    const decisionClient = makeFakeDecisionClient(input => {
+      if (input.includes('org_merge_a')) {
+        return { pDuplicate: 0.82, pEnoughInfo: 0.44 };
+      }
+      if (input.includes('org_lowdup_a')) {
+        return { pDuplicate: 0.79, pEnoughInfo: 0.80 };
+      }
+      return { pDuplicate: 0.93, pEnoughInfo: 0.39 };
+    });
+
+    const reviewed = await deduplicateCatalog({
+      existingActivities: [mergeA, mergeB, lowDupA, lowDupB, lowInfoA, lowInfoB],
+      decisionClient,
+      now: () => '2026-12-16T00:00:00.000Z',
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(reviewed.llmReview.stats.merged, 1);
+    assert.equal(reviewed.llmReview.stats.flaggedForAdmin, 2);
+    assert.deepEqual(reviewed.activityIdsToDelete, ['org_merge_b']);
+
+    const byId = new Map(reviewed.activitiesToUpdate.map(d => [d.id, d]));
+    assert.equal(byId.get('org_lowdup_b').review_reason, 'possible_duplicate');
+    assert.equal(byId.get('org_lowdup_b').duplicate_review.confidence, 'low');
+    assert.equal(byId.get('org_lowinfo_b').review_reason, 'possible_duplicate');
+    assert.equal(byId.get('org_lowinfo_b').duplicate_review.confidence, 'low');
   });
 });

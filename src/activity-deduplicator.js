@@ -612,7 +612,6 @@ function evaluateCandidateMatch(incoming, candidate) {
   const venueNameB = normalizeVenueNameForDedup(candidate.venue?.name);
   const sameNormalizedVenueName = venueNameA !== '' && venueNameA === venueNameB;
   const bothVirtualVenue = sameNormalizedVenueName && isVirtualOrOnlineVenueName(incoming.venue?.name);
-  const sharedNormalizedUrl = exactNormalizedTitle && signals.sharedUrl;
 
   if (timesWithin30 && within250m && (strongTitle || (sameOrg && moderateTitle))) {
     return {
@@ -624,7 +623,8 @@ function evaluateCandidateMatch(incoming, candidate) {
 
   if (
     (bothMissingStartTime && within250m && exactNormalizedTitle) ||
-    (timesCompatibleForExactMerge && exactNormalizedTitle && (sharedNormalizedUrl || bothVirtualVenue))
+    (timesCompatibleForExactMerge && exactNormalizedTitle && (signals.sharedUrl || bothVirtualVenue)) ||
+    (timesWithin30 && signals.sharedUrl && sameOrg && strongTitle)
   ) {
     return {
       action: 'merge',

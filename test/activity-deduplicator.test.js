@@ -1769,6 +1769,61 @@ test('reconcileDanglingDuplicateReferences clears deleted/missing targets with f
   assert.equal(byId.get('org_missing_target').duplicate_review, null);
 });
 
+test('Shared normalized URL with same organizer, compatible time, and strong title auto-merges even with fallback venues', () => {
+  const existing = makeActivity({
+    id: 'organizer_website_144c3d2aeda3272d',
+    source: 'organizer_website',
+    source_id: '144c3d2aeda3272d',
+    source_url: 'https://cavaliers.com.au/sessions',
+    raw_source_url: 'https://cavaliers.com.au/sessions',
+    title: 'General Fencing Session',
+    organizer: { id: 'org_cavalier', name: 'CAVALIER SCHOOL OF FENCING INC' },
+    venue: { id: null, name: null, is_fallback: true, coordinates: { lat: -31.9505, lng: 115.8605 } },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '18:30' }
+  });
+
+  const incomingSameOrgStrongTitle = makeActivity({
+    id: 'organizer_website_ec6c29be47c3b216',
+    source: 'organizer_website',
+    source_id: 'ec6c29be47c3b216',
+    source_url: 'https://cavaliers.com.au/sessions/',
+    raw_source_url: 'https://cavaliers.com.au/sessions/',
+    title: 'General Fencing Session - Wednesday',
+    organizer: { id: 'org_cavalier', name: 'CAVALIER SCHOOL OF FENCING INC' },
+    venue: { id: null, name: null, is_fallback: true, coordinates: { lat: -31.9505, lng: 115.8605 } },
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '18:30' }
+  });
+
+  const mergedRes = deduplicateActivities([incomingSameOrgStrongTitle], [existing]);
+  assert.equal(mergedRes.stats.merged, 1);
+  assert.equal(mergedRes.activitiesToUpsert[0].id, 'organizer_website_144c3d2aeda3272d');
+
+  // Different organizer with non-exact title should NOT auto-merge (flagged borderline instead)
+  const diffOrg = makeActivity({
+    ...incomingSameOrgStrongTitle,
+    id: 'organizer_website_diff_org',
+    source_id: 'diff_org',
+    organizer: { id: 'org_other', name: 'Other Fencing Club' }
+  });
+  const diffOrgRes = deduplicateActivities([diffOrg], [existing]);
+  assert.equal(diffOrgRes.stats.merged, 0);
+  assert.equal(diffOrgRes.stats.flaggedBorderline, 1);
+
+  // Weak title overlap (< 0.65 and not contained) on same URL & same organizer should NOT auto-merge
+  const weakTitle = makeActivity({
+    ...incomingSameOrgStrongTitle,
+    id: 'organizer_website_weak_title',
+    source_id: 'weak_title',
+    title: 'Beginner Sabre Class'
+  });
+  const weakTitleRes = deduplicateActivities([weakTitle], [existing]);
+  assert.equal(weakTitleRes.stats.merged, 0);
+});
+
 
 
 
