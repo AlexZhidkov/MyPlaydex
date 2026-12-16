@@ -36,7 +36,7 @@ export const EVENTBRITE_PERTH_FEEDS = Object.freeze([
   { slug: 'family-and-education', url: 'https://www.eventbrite.com.au/d/australia--perth--4807/family-and-education--events/', category: 'family', priority: 1 },
   { slug: 'food-and-drink', url: 'https://www.eventbrite.com.au/d/australia--perth--4807/food-and-drink--events/', category: 'food', priority: 1 },
   { slug: 'hobbies', url: 'https://www.eventbrite.com.au/d/australia--perth--4807/hobbies--events/', category: 'hobbies', priority: 1 },
-  { slug: 'travel-and-outdoor', url: 'https://www.eventbrite.com.au/d/australia--perth--4807/travel-and-outdoor--events/', category: 'travel', priority: 1 }
+  { slug: 'travel-and-outdoor', url: 'https://www.eventbrite.com.au/d/australia--perth--4807/travel-and-outdoor--events/', category: 'outdoors', priority: 1 }
 ]);
 
 export {

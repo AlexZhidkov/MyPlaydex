@@ -104,7 +104,7 @@ test('Humanitix Parser: maps all 11 feeds, charityAndCauses -> community, and ot
   assert.equal(inferCategoryForOtherFeed('Board Games Club - Monthly'), 'hobbies');
   assert.equal(inferCategoryForOtherFeed('LEGO Challenge Free Play'), 'family');
   assert.equal(inferCategoryForOtherFeed('Perth Social Tennis Hit'), 'sports');
-  assert.equal(inferCategoryForOtherFeed('English Conversation Circle'), 'community');
+  assert.equal(inferCategoryForOtherFeed('English Conversation Circle'), 'other');
 
   // Priority-1 category feed overrides priority-0 'other' feed
   const fromOther = mapHumanitixEventToListing(makeHumanitixEvent({ name: 'Community Choir Rehearsal' }), {

@@ -659,7 +659,7 @@ test('Seam 1: sanitizeOrganizer and extractCanonicalEntities do not copy generic
   assert.equal(entities.organizer.verified, true);
 });
 
-test('Seam 1 (Issue #31): sanitizeActivity and extractCanonicalEntities normalize 9 canonical categories and resolve subcategories', () => {
+test('Seam 1 (Issue #31 / ADR 0021): sanitizeActivity and extractCanonicalEntities normalize 13 canonical categories and resolve subcategories', () => {
   const base = {
     source: 'eventbrite',
     venue_name: 'Perth Cultural Centre',
@@ -684,12 +684,16 @@ test('Seam 1 (Issue #31): sanitizeActivity and extractCanonicalEntities normaliz
     { input: 'Food & Drink', expectedCat: 'food', expectedSub: 'food' },
     { input: 'hobbies', expectedCat: 'hobbies', expectedSub: 'hobbies' },
     { input: 'Hobbies & Special Interest', expectedCat: 'hobbies', expectedSub: 'hobbies' },
-    { input: 'travel', expectedCat: 'travel', expectedSub: 'travel' },
-    { input: 'Travel & Outdoor', expectedCat: 'travel', expectedSub: 'travel' },
+    { input: 'travel', expectedCat: 'outdoors', expectedSub: 'outdoors' },
+    { input: 'Travel & Outdoor', expectedCat: 'outdoors', expectedSub: 'outdoors' },
+    { input: 'outdoors', expectedCat: 'outdoors', expectedSub: 'outdoors' },
+    { input: 'business', expectedCat: 'business', expectedSub: 'business' },
+    { input: 'markets', expectedCat: 'markets', expectedSub: 'markets' },
+    { input: 'social', expectedCat: 'social', expectedSub: 'social' },
     { input: 'Martial Arts', expectedCat: 'sports', expectedSub: 'other' },
-    { input: 'Party', expectedCat: 'sports', expectedSub: 'other' },
-    { input: 'unknown-vertical', expectedCat: 'sports', expectedSub: 'other' },
-    { input: '', expectedCat: 'sports', expectedSub: 'other' }
+    { input: 'Party', expectedCat: 'social', expectedSub: 'social' },
+    { input: 'unknown-vertical', expectedCat: 'other', expectedSub: 'other' },
+    { input: '', expectedCat: 'other', expectedSub: 'other' }
   ];
 
   for (const [idx, c] of cases.entries()) {
@@ -711,7 +715,7 @@ test('Seam 1 (Issue #31): sanitizeActivity and extractCanonicalEntities normaliz
     assert.deepEqual(entities.organizer.subcategories, [c.expectedSub]);
   }
 
-  // Concrete sport slug takes precedence when matched
+  // Non-sport categories enforce subcategory === category (ADR 0021)
   const charityRun = sanitizeActivity({
     ...base,
     source_id: 'charity-run',
@@ -720,11 +724,31 @@ test('Seam 1 (Issue #31): sanitizeActivity and extractCanonicalEntities normaliz
     subcategory: 'running'
   });
   assert.equal(charityRun.category, 'community');
-  assert.equal(charityRun.subcategory, 'running');
+  assert.equal(charityRun.subcategory, 'community');
   const runEntities = extractCanonicalEntities(charityRun);
   assert.equal(runEntities.venue.category, 'community');
-  assert.equal(runEntities.venue.subcategory, 'running');
-  assert.deepEqual(runEntities.venue.subcategories, ['running']);
+  assert.equal(runEntities.venue.subcategory, 'community');
+  assert.deepEqual(runEntities.venue.subcategories, ['community']);
+
+  // New concrete sports map cleanly when category is sports or omitted with explicit sport
+  const newSportCases = [
+    ['Brazilian Jiu Jitsu', 'martial-arts'],
+    ['Masters Swimming', 'swimming'],
+    ['PSA Regatta Rowing', 'water-sports'],
+    ['MTB Skills Cycling', 'cycling'],
+    ['13U Netball Training', 'netball'],
+    ['Corporate Golf Day', 'golf']
+  ];
+  for (const [idx, [sportInput, expectedSport]] of newSportCases.entries()) {
+    const act = sanitizeActivity({
+      ...base,
+      source_id: `new-sport-${idx}`,
+      title: sportInput,
+      sport: sportInput
+    });
+    assert.equal(act.category, 'sports', `Expected sports category for ${sportInput}`);
+    assert.equal(act.subcategory, expectedSport, `Expected ${expectedSport} for ${sportInput}`);
+  }
 });
 
 test('parseSchedule does not misclassify weekday names containing "T" (Tuesday/Thursday) as ISO timestamps', () => {

@@ -549,7 +549,7 @@ test('Slice 4: filters noise/online/expired/horizon items, maps all 9 canonical 
   assert.equal(items.length, 9);
   assert.deepEqual(
     items.map(i => i.category),
-    ['sports', 'health', 'arts', 'music', 'community', 'family', 'food', 'hobbies', 'travel']
+    ['sports', 'health', 'arts', 'music', 'community', 'family', 'markets', 'hobbies', 'outdoors']
   );
   assert.equal(items[0].organizer.name, 'Robertson Park Tennis Club');
   assert.equal(items[1].organizer, undefined);

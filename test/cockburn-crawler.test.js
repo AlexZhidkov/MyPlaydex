@@ -338,7 +338,7 @@ test('createCockburnCrawler paginates, deduplicates, hydrates details, skips exp
   assert.equal(pickleball.recurrence, 'weekly');
 
   const bunting = items.find(i => i.source_id === 'environment_celebration_bunting_workshop');
-  assert.equal(bunting.category, 'travel');
+  assert.equal(bunting.category, 'outdoors');
   assert.equal(bunting.organizer.name, 'Fremantle Eco Collective');
   assert.equal(bunting.is_free, true);
 });

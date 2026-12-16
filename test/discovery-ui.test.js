@@ -259,11 +259,12 @@ test('Seam 3: renderLocationGate renders GPS trigger and search input', () => {
   assert.ok(html.includes('id="suburb-search-input"') || html.includes('name="suburb-search"'), 'Must have suburb search input');
 });
 
-test('Seam A: CANONICAL_SPORTS defines all 11 sports and renderFilterView renders interactive chips and controls', () => {
-  assert.equal(CANONICAL_SPORTS.length, 11, 'Must define exactly 11 canonical sport subcategories');
+test('Seam A: CANONICAL_SPORTS defines all 17 sports and renderFilterView renders interactive chips and controls', () => {
+  assert.equal(CANONICAL_SPORTS.length, 17, 'Must define exactly 17 canonical sport subcategories');
   const expectedSlugs = [
     'soccer', 'volleyball', 'basketball', 'afl', 'tennis',
-    'pickleball', 'running', 'social-fitness', 'walking', 'cricket', 'other'
+    'pickleball', 'running', 'social-fitness', 'walking', 'cricket',
+    'martial-arts', 'swimming', 'water-sports', 'cycling', 'netball', 'golf', 'other'
   ];
   for (const slug of expectedSlugs) {
     assert.ok(CANONICAL_SPORTS.some(s => s.slug === slug), `Missing canonical sport: ${slug}`);
@@ -607,12 +608,12 @@ test('Seam 1 (Issue #16): Activity, Organizer, and Venue cards use query_place_i
   assert.ok(placesVenueHtml.includes(`data-directions-url="${expectedVenueMapsUrl}"`), 'Google Places venue maps row must use query_place_id');
 });
 
-test('Issue #33: renderFilterView renders all 9 categories and conditionally renders sport subcategories when sports is active', () => {
+test('Issue #33: renderFilterView renders all 13 categories and conditionally renders sport subcategories when sports is active', () => {
   const expectedCategories = [
     'sports', 'health', 'arts', 'music', 'community',
-    'family', 'food', 'hobbies', 'travel'
+    'family', 'food', 'hobbies', 'outdoors', 'business', 'markets', 'social', 'other'
   ];
-  assert.equal(CANONICAL_CATEGORIES_META.length, 9, 'Must define all 9 canonical categories');
+  assert.equal(CANONICAL_CATEGORIES_META.length, 13, 'Must define all 13 canonical categories');
   for (const slug of expectedCategories) {
     assert.ok(CANONICAL_CATEGORIES_META.some((c) => c.slug === slug), `Missing category: ${slug}`);
   }
@@ -657,7 +658,7 @@ test('Issue #33: non-sporting Listing cards render Category icon and label badge
     coordinates: { lat: -31.95, lng: 115.85 }
   });
   assert.ok(artsOrganizerCard.includes('badge-category'), 'Non-sporting organizer card must render category badge');
-  assert.ok(artsOrganizerCard.includes('Arts &amp; Culture'), 'Non-sporting organizer card must render category label');
+  assert.ok(artsOrganizerCard.includes('Arts, Theatre &amp; Comedy'), 'Non-sporting organizer card must render category label');
 
   const foodVenueCard = renderVenueCard({
     id: 'venue_food_1',

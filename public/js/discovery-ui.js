@@ -36,19 +36,27 @@ export const CATEGORY_ICONS = {
   family: "👨‍👩‍👧‍👦",
   food: "🍽️",
   hobbies: "🧩",
-  travel: "🥾",
+  outdoors: "🥾",
+  business: "💼",
+  markets: "🛍️",
+  social: "🎉",
+  other: "✨",
 };
 
 export const CANONICAL_CATEGORIES_META = [
   { slug: "sports", name: "Sports & Fitness" },
   { slug: "health", name: "Health & Wellness" },
-  { slug: "arts", name: "Arts & Culture" },
+  { slug: "arts", name: "Arts, Theatre & Comedy" },
   { slug: "music", name: "Music" },
-  { slug: "community", name: "Community" },
-  { slug: "family", name: "Family & Education" },
+  { slug: "community", name: "Community & Civic" },
+  { slug: "family", name: "Family & Kids" },
   { slug: "food", name: "Food & Drink" },
-  { slug: "hobbies", name: "Hobbies" },
-  { slug: "travel", name: "Travel & Outdoor" },
+  { slug: "hobbies", name: "Hobbies & Workshops" },
+  { slug: "outdoors", name: "Outdoors & Nature" },
+  { slug: "business", name: "Business & Networking" },
+  { slug: "markets", name: "Markets & Festivals" },
+  { slug: "social", name: "Nightlife & Social" },
+  { slug: "other", name: "Other" },
 ].map((cat) => ({ ...cat, icon: CATEGORY_ICONS[cat.slug] }));
 
 const CATEGORY_BY_SLUG = new Map(
@@ -66,6 +74,12 @@ export const SPORT_ICONS = {
   "social-fitness": "💪",
   walking: "🚶",
   cricket: "🏏",
+  "martial-arts": "🥋",
+  swimming: "🏊",
+  "water-sports": "🚣",
+  cycling: "🚴",
+  netball: "🏐",
+  golf: "⛳",
   other: "🎯",
 };
 
@@ -80,6 +94,12 @@ export const CANONICAL_SPORTS = [
   { slug: "social-fitness", name: "Social Fitness" },
   { slug: "walking", name: "Walking" },
   { slug: "cricket", name: "Cricket" },
+  { slug: "martial-arts", name: "Martial Arts" },
+  { slug: "swimming", name: "Swimming" },
+  { slug: "water-sports", name: "Water Sports" },
+  { slug: "cycling", name: "Cycling" },
+  { slug: "netball", name: "Netball" },
+  { slug: "golf", name: "Golf" },
   { slug: "other", name: "Other Sports" },
 ].map((sport) => ({ ...sport, icon: SPORT_ICONS[sport.slug] }));
 

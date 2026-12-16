@@ -326,6 +326,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
     adapter,
     venueResolver,
     geminiClient: options.geminiClient || null,
+    decisionClient: options.decisionClient || null,
     noLlm: Boolean(options.noLlm),
     logger
   });
@@ -542,7 +543,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       needsFirestore: !isDryRunArg,
       needsGemini: true
     },
-    async ({ logger: rtLogger, firestoreEnv, adapter: runtimeAdapter, effectiveDryRun: runtimeDryRun, geminiClient }) => {
+    async ({ logger: rtLogger, firestoreEnv, adapter: runtimeAdapter, effectiveDryRun: runtimeDryRun, geminiClient, decisionClient }) => {
       const targetCrawler = getCliFlagValue(args, 'crawler') || 'all';
       const targetProject = getCliFlagValue(args, 'project') || (env.FIREBASE_PROJECT_ID || 'myplaydex');
       const rawMinExpected = getCliFlagValue(args, 'min-expected') ?? getCliFlagValue(args, 'min-expected-listings');
@@ -586,6 +587,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
           minExpectedListings,
           concurrency,
           geminiClient,
+          decisionClient,
           noLlm,
           logger: rtLogger
         }

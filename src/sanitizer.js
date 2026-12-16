@@ -51,6 +51,9 @@ export function slugify(str = '') {
 
 const CATEGORY_ALIAS_RULES = [
   { category: 'sports', patterns: [/\bmartial\s+arts?\b/] },
+  { category: 'business', patterns: [/\bbusiness\b/, /\bnetworking\b/, /\bconference\b/, /\bcareer\b/] },
+  { category: 'markets', patterns: [/\bmarkets?\b/, /\bfestivals?\b/, /\bexpos?\b/, /\bfairs?\b/] },
+  { category: 'social', patterns: [/\bnightlife\b/, /\bsocial\b/, /\bpart(?:y|ies)\b/, /\bquiz\s+night\b/, /\btrivia\b/, /\bspeed\s+dating\b/] },
   { category: 'community', patterns: [/\bcommunity\b/] },
   { category: 'health', patterns: [/\bhealth\b/, /\bwellness\b/] },
   { category: 'arts', patterns: [/\barts?\b/, /\bperforming\b/, /\bvisual\s+arts?\b/, /\bculture\b/] },
@@ -58,8 +61,9 @@ const CATEGORY_ALIAS_RULES = [
   { category: 'family', patterns: [/\bfamily\b/, /\beducation\b/] },
   { category: 'food', patterns: [/\bfood\b/, /\bdrink\b/] },
   { category: 'hobbies', patterns: [/\bhobb(?:y|ies)\b/, /\bspecial\s+interest\b/, /\bcrafts?\b/] },
-  { category: 'travel', patterns: [/\btravel\b/, /\boutdoors?\b/] },
-  { category: 'sports', patterns: [/\bsports?\b/, /\bfitness\b/, /\brecreation\b/] }
+  { category: 'outdoors', patterns: [/\btravel\b/, /\boutdoors?\b/, /\bnature\b/] },
+  { category: 'sports', patterns: [/\bsports?\b/, /\bfitness\b/, /\brecreation\b/] },
+  { category: 'other', patterns: [/\bother\b/] }
 ];
 
 function matchCanonicalCategory(rawCategory = '') {
@@ -100,37 +104,35 @@ export function hasExplicitOrganizerName(raw = {}) {
 }
 
 /**
- * Normalizes an input category string into one of the 9 canonical categories.
- * Defaults to `'sports'` when missing or unrecognized.
+ * Normalizes an input category string into one of the 13 canonical categories.
+ * Defaults to `'other'` when missing or unrecognized.
  *
  * @param {string} [rawCategory='']
  * @returns {string}
  */
 export function normalizeCategory(rawCategory = '', options = {}) {
-  const defaultCategory = options.defaultCategory !== undefined ? options.defaultCategory : 'sports';
+  const defaultCategory = options.defaultCategory !== undefined ? options.defaultCategory : 'other';
   return matchCanonicalCategory(rawCategory) || defaultCategory;
 }
 
 /**
  * Resolves an Activity's subcategory:
- * - Concrete matched sport slug when present (`soccer`, `running`, etc.)
- * - Canonical `category` slug for non-sport categories
- * - `'other'` for unclassified `sports` Activities
+ * - Concrete matched sport slug (or `'other'`) when `category === 'sports'`
+ * - Canonical `category` slug for all non-sport categories
  *
  * @param {string} [rawSubcategory='']
- * @param {string} [category='sports']
+ * @param {string} [category='other']
  * @returns {string}
  */
-export function resolveActivitySubcategory(rawSubcategory = '', category = 'sports') {
-  const matchedSport = normalizeSport(rawSubcategory);
-  if (matchedSport !== 'other') {
-    return matchedSport;
+export function resolveActivitySubcategory(rawSubcategory = '', category = 'other') {
+  if (category !== 'sports') {
+    return category;
   }
-  return category !== 'sports' ? category : 'other';
+  return normalizeSport(rawSubcategory);
 }
 
 /**
- * Normalizes input sport names/aliases to canonical MVP taxonomy.
+ * Normalizes input sport names/aliases to canonical sport taxonomy.
  *
  * @param {string} rawSport
  * @returns {string} Normalized sport slug
@@ -152,6 +154,55 @@ export function normalizeSport(rawSport = '') {
   if (sport.includes('basket') || sport.includes('hoop')) return 'basketball';
   if (sport.includes('tennis')) return 'tennis';
   if (sport.includes('pickleball')) return 'pickleball';
+  if (sport.includes('netball')) return 'netball';
+  if (sport.includes('golf')) return 'golf';
+  if (
+    sport.includes('martial art') ||
+    sport.includes('karate') ||
+    sport.includes('jiu-jitsu') ||
+    sport.includes('jiu jitsu') ||
+    sport.includes('bjj') ||
+    sport.includes('judo') ||
+    sport.includes('jodo') ||
+    sport.includes('taekwondo') ||
+    sport.includes('muay thai') ||
+    sport.includes('kung fu') ||
+    sport.includes('kickboxing') ||
+    sport.includes('mma') ||
+    sport.includes('self defense') ||
+    sport.includes('self-defense') ||
+    sport.includes('aikido') ||
+    sport.includes('kendo') ||
+    /\bboxing\b/.test(sport)
+  ) {
+    return 'martial-arts';
+  }
+  if (sport.includes('swim') || sport.includes('aquatic')) return 'swimming';
+  if (
+    sport.includes('rowing') ||
+    sport.includes('regatta') ||
+    sport.includes('sailing') ||
+    sport.includes('kayak') ||
+    sport.includes('canoe') ||
+    sport.includes('paddle') ||
+    sport.includes('surf') ||
+    sport.includes('windsurf') ||
+    sport.includes('kitesurf') ||
+    sport.includes('dragon boat') ||
+    sport.includes('water polo') ||
+    sport.includes('snorkel') ||
+    /\bdiving\b/.test(sport)
+  ) {
+    return 'water-sports';
+  }
+  if (
+    sport.includes('cycling') ||
+    sport.includes('bicycle') ||
+    sport.includes('mountain bike') ||
+    /\b(?:bike|mtb|bmx|velodrome)\b/.test(sport)
+  ) {
+    return 'cycling';
+  }
   if (sport.includes('run')) return 'running';
   if (sport.includes('fitness') || sport.includes('bootcamp') || sport.includes('crossfit') || sport.includes('hiit')) {
     return 'social-fitness';
@@ -917,6 +968,10 @@ export function mergeActivityDocuments(prevDoc, nextDoc) {
     }
   }
 
+  if (prevDoc.classification_meta && !nextDoc.classification_meta) {
+    merged.classification_meta = prevDoc.classification_meta;
+  }
+
   return applyCuratedFieldsPreservation(
     prevDoc,
     nextDoc,
@@ -976,6 +1031,10 @@ export function mergeEntityDocuments(prevDoc, nextDoc) {
     };
   }
 
+  if (prevDoc.classification_meta && !nextDoc.classification_meta) {
+    merged.classification_meta = prevDoc.classification_meta;
+  }
+
   return applyCuratedFieldsPreservation(
     prevDoc,
     nextDoc,
@@ -1000,22 +1059,28 @@ export function extractCanonicalEntities(activity, raw = {}) {
 
   const category = normalizeCategory(activity.category || raw.category);
   const rawSubInput = extractRawSubcategoryInput(raw);
-  const activitySubcategory = (activity.subcategory && activity.subcategory !== 'other')
-    ? activity.subcategory
-    : resolveActivitySubcategory(rawSubInput, category);
-  const sportSubcategories = normalizeSubcategories(
-    {
-      subcategories: raw.subcategories || activity.subcategories,
-      sports: raw.sports,
-      subcategory: activitySubcategory
-    },
-    activitySubcategory
-  );
-  const hasConcreteSport = sportSubcategories.some(s => s !== 'other');
-  const primarySubcategory = hasConcreteSport
-    ? sportSubcategories[0]
-    : resolveActivitySubcategory('', category);
-  const subcategories = hasConcreteSport ? sportSubcategories : [primarySubcategory];
+  const activitySubcategory = category !== 'sports'
+    ? category
+    : (activity.subcategory && activity.subcategory !== 'other'
+      ? activity.subcategory
+      : resolveActivitySubcategory(rawSubInput, category));
+  const sportSubcategories = category === 'sports'
+    ? normalizeSubcategories(
+        {
+          subcategories: raw.subcategories || activity.subcategories,
+          sports: raw.sports,
+          subcategory: activitySubcategory
+        },
+        activitySubcategory
+      )
+    : [category];
+  const hasConcreteSport = category === 'sports' && sportSubcategories.some(s => s !== 'other');
+  const primarySubcategory = category !== 'sports'
+    ? category
+    : (hasConcreteSport ? sportSubcategories[0] : 'other');
+  const subcategories = category !== 'sports'
+    ? [category]
+    : (hasConcreteSport ? sportSubcategories : ['other']);
 
   const activityVerified = activity.verified !== false;
   const verifiedReferralUrl = activityVerified ? (activity.source_url || raw.external_url || null) : null;
@@ -1257,7 +1322,10 @@ export function sanitizeActivity(raw = {}, options = {}) {
   const { source_url: sourceUrl, raw_source_url: rawSourceUrl, verified } = resolveVerificationFields(raw);
   const description = typeof raw.description === 'string' ? raw.description.trim() : '';
 
-  const category = normalizeCategory(raw.category);
+  const hasConcreteRawSport = !raw.category && (raw.sport || raw.sports) && normalizeSport(
+    raw.sport || (Array.isArray(raw.sports) ? raw.sports[0] : '')
+  ) !== 'other';
+  const category = normalizeCategory(raw.category, { defaultCategory: hasConcreteRawSport ? 'sports' : 'other' });
   const subcategory = resolveActivitySubcategory(extractRawSubcategoryInput(raw), category);
 
   // Venue extraction
@@ -1321,6 +1389,9 @@ export function sanitizeActivity(raw = {}, options = {}) {
     },
     demographics,
     verified,
+    ...(raw.classification_meta && typeof raw.classification_meta === 'object'
+      ? { classification_meta: raw.classification_meta }
+      : {}),
     created_at: createdAt,
     updated_at: updatedAt
   };

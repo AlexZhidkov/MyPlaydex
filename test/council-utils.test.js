@@ -86,12 +86,12 @@ test('mapCouncilCategory maps council tags across all 9 canonical categories', (
   assert.equal(mapCouncilCategory('Kids & Family'), 'family');
   assert.equal(mapCouncilCategory('School Holidays'), 'family');
   assert.equal(mapCouncilCategory('Childrens Program'), 'family');
-  assert.equal(mapCouncilCategory('Food & Markets'), 'food');
+  assert.equal(mapCouncilCategory('Food & Markets'), 'markets');
   assert.equal(mapCouncilCategory('Cooking Class'), 'food');
   assert.equal(mapCouncilCategory('Craft & Hobbies'), 'hobbies');
   assert.equal(mapCouncilCategory('Gardening Workshop'), 'hobbies');
-  assert.equal(mapCouncilCategory('Nature & Outdoors'), 'travel');
-  assert.equal(mapCouncilCategory('Guided Walk & Tour'), 'travel');
+  assert.equal(mapCouncilCategory('Nature & Outdoors'), 'outdoors');
+  assert.equal(mapCouncilCategory('Guided Walk & Tour'), 'outdoors');
   // Unrecognized generic council tag defaults to community rather than sports
   assert.equal(mapCouncilCategory('General'), 'community');
   assert.equal(mapCouncilCategory(''), 'community');

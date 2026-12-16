@@ -177,7 +177,7 @@ test('Seam 3: Stirling Crawler does not fabricate crawl execution timestamp when
   assert.equal(sanitizedHuman.schedule.start_time, '07:30');
   assert.equal(sanitizedHuman.schedule.end_time, '11:30');
   assert.equal(sanitizedHuman.schedule.day_of_week, 0);
-  assert.equal(sanitizedHuman.category, 'food');
+  assert.equal(sanitizedHuman.category, 'markets');
 });
 
 test('Seam 3: Stirling Crawler throws descriptive error on HTTP failure', async () => {

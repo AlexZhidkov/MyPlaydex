@@ -834,12 +834,22 @@ function resolveExpirationRef(options = {}) {
  * @param {boolean} [options.applyExpiration=true]
  * @returns {Array<object>} Filtered listings
  */
+function normalizeCategorySlug(value) {
+  if (typeof value !== 'string') return '';
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return '';
+  return normalized === 'travel' ? 'outdoors' : normalized;
+}
+
 export function filterListings(listings = [], filters = {}, options = {}) {
   const { categories, sport, sports, freeOnly, gender, age, fromDate } = filters;
   const expirationRef = resolveExpirationRef(options);
   const applyExpiration = options.applyExpiration !== false;
   const effectiveFromDate = applyExpiration ? normalizeFromDate(fromDate, expirationRef) : null;
-  const hasCategoryFilter = Array.isArray(categories) && categories.length > 0;
+  const normalizedCategories = Array.isArray(categories)
+    ? categories.map(normalizeCategorySlug).filter(Boolean)
+    : [];
+  const hasCategoryFilter = normalizedCategories.length > 0;
   const hasSportArrayFilter = Array.isArray(sports) && sports.length > 0;
 
   return listings.filter((item) => {
@@ -853,12 +863,11 @@ export function filterListings(listings = [], filters = {}, options = {}) {
     }
 
     // Two-tier category & sport subcategory facets
-    const itemCategory = typeof item.category === 'string' && item.category.trim()
-      ? item.category.trim().toLowerCase()
-      : 'sports';
+    const rawCategorySlug = normalizeCategorySlug(item.category);
+    const itemCategory = rawCategorySlug || (extractListingSports(item).some((s) => s !== 'other') ? 'sports' : 'other');
 
     if (hasCategoryFilter) {
-      if (!categories.includes(itemCategory)) {
+      if (!normalizedCategories.includes(itemCategory)) {
         return false;
       }
       if (itemCategory === 'sports' && hasSportArrayFilter) {

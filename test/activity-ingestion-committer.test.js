@@ -342,4 +342,55 @@ describe('createActivityIngestionCommitter', () => {
     assert.equal(dryRes.upsertedVenues, 0);
     assert.equal(dryAdapter.venues.size, 0);
   });
+
+  it('classifies new Activities via decisionClient, reuses unchanged input_hash on re-crawl, and respects noLlm', async () => {
+    const adapter = createMemoryFirestoreAdapter();
+    let apiCalls = 0;
+    const decisionClient = {
+      model: 'gemini-decision-2',
+      isCircuitOpen: () => false,
+      async createDecision() {
+        apiCalls += 1;
+        return {
+          answers: {
+            category: { type: 'choice', choice: 'business', confidence: 0.93 },
+            sport_subcategory: { type: 'choice', choice: 'other', confidence: 0.9 }
+          }
+        };
+      }
+    };
+
+    const rawAct = makeActivity({
+      id: 'eventbrite_bni_1',
+      source: 'eventbrite',
+      source_id: 'bni_1',
+      title: 'BNI Networking Breakfast',
+      description: 'Weekly business referral meeting',
+      category: 'other',
+      subcategory: 'other'
+    });
+
+    const committer1 = createActivityIngestionCommitter({
+      activitiesCatalog: [],
+      adapter,
+      decisionClient
+    });
+
+    const first = await committer1.commit({ activities: [rawAct] });
+    assert.equal(apiCalls, 1);
+    assert.equal(first.activitiesToUpsert[0].category, 'business');
+    assert.equal(first.activitiesToUpsert[0].subcategory, 'business');
+    assert.ok(first.activitiesToUpsert[0].classification_meta?.input_hash);
+    assert.equal(committer1.getStats().classification.classified, 1);
+
+    const committer2 = createActivityIngestionCommitter({
+      activitiesCatalog: first.activitiesToUpsert,
+      adapter,
+      decisionClient
+    });
+    const second = await committer2.commit({ activities: [{ ...rawAct, category: 'other', subcategory: 'other' }] });
+    assert.equal(apiCalls, 1);
+    assert.equal(second.activitiesToUpsert[0].category, 'business');
+    assert.equal(committer2.getStats().classification.reused, 1);
+  });
 });

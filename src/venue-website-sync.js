@@ -73,9 +73,12 @@ const TEXT_CATEGORY_RULES = [
   { category: 'arts', pattern: /\b(art|arts|theatre|theater|comedy|ballet|opera|musical|cabaret|circus|gallery|exhibition|play)\b/i },
   { category: 'family', pattern: /\b(kids|children|family|toddler|pantomime|disney|wiggles|school holiday)\b/i },
   { category: 'food', pattern: /\b(wine|food|dinner|tasting|brunch|cooking|supper|feast|beer|gin|whisky|culinary)\b/i },
-  { category: 'hobbies', pattern: /\b(board\s*games?|chess|expo|comic\s*con|craft|pottery|book\s*club|photography)\b/i },
-  { category: 'travel', pattern: /\b(hike|hiking|trail|tour|expedition|outdoor\s+adventure)\b/i },
-  { category: 'community', pattern: /\b(community|festival|market|charity|gala|civic|forum|conference)\b/i }
+  { category: 'hobbies', pattern: /\b(board\s*games?|chess|comic\s*con|craft|pottery|book\s*club|photography)\b/i },
+  { category: 'outdoors', pattern: /\b(hike|hiking|trail|tour|expedition|outdoor\s+adventure)\b/i },
+  { category: 'business', pattern: /\b(business|networking|conference|symposium|forum|career|bni)\b/i },
+  { category: 'markets', pattern: /\b(markets?|festival|expo|fair)\b/i },
+  { category: 'social', pattern: /\b(party|rave|quiz\s+night|trivia|speed\s+dating|nightlife)\b/i },
+  { category: 'community', pattern: /\b(community|charity|gala|civic)\b/i }
 ];
 
 function getArgValue(argv, flag) {
@@ -632,6 +635,7 @@ export async function runVenueWebsiteSync({
     activitiesCatalog: existingActivities,
     adapter,
     geminiClient,
+    decisionClient: options.decisionClient || null,
     noLlm: Boolean(options.noLlm),
     dryRun,
     logger
@@ -701,7 +705,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         return Boolean(parseCliArgs(argv, env).firecrawlUrl);
       }
     },
-    async ({ logger, adapter, effectiveDryRun, geminiClient, flags }) => {
+    async ({ logger, adapter, effectiveDryRun, geminiClient, decisionClient, flags }) => {
       const parsedArgs = parseCliArgs(argv, env);
       const sharedCacheStore = options.cacheStore || createFileCacheStore(DEFAULT_VENUE_WEBSITE_CACHE_PATH, { flushEvery: 5 });
       const detailCacheStore = options.detailCacheStore !== undefined ? options.detailCacheStore : sharedCacheStore;
@@ -740,6 +744,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         detailCacheStore,
         options: {
           ...parsedArgs,
+          decisionClient,
           dryRun: effectiveDryRun,
           ...(flags.maxMarkdownChars !== undefined ? { maxMarkdownChars: flags.maxMarkdownChars } : {})
         },

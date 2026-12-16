@@ -325,8 +325,11 @@ export function inferCategoryForOtherFeed(title = '') {
   if (/\b(kids|children|storytime|story\s*time|rhyme\s*time|lego|school|family|toddler)\b/.test(lower)) return 'family';
   if (/\b(wine|food|dinner|tasting|brunch|cooking|supper|feast)\b/.test(lower)) return 'food';
   if (/\b(board\s*games?|chess|dungeons|knit|knitting|crochet|book\s*club|sewing|mahjong)\b/.test(lower)) return 'hobbies';
-  if (/\b(hike|hiking|trail|tour|kayak|paddle)\b/.test(lower)) return 'travel';
-  return 'community';
+  if (/\b(hike|hiking|trail|tour|kayak|paddle)\b/.test(lower)) return 'outdoors';
+  if (/\b(business|networking|conference|symposium|career|startup|bni)\b/.test(lower)) return 'business';
+  if (/\b(markets?|festival|expo|fair|fete)\b/.test(lower)) return 'markets';
+  if (/\b(party|rave|quiz\s*night|trivia|speed\s*dating|singles|nightlife)\b/.test(lower)) return 'social';
+  return 'other';
 }
 
 /**

@@ -32,7 +32,7 @@ export const HUMANITIX_PERTH_FEEDS = Object.freeze([
   { slug: 'familyAndEducation', humanitixCategory: 'familyAndEducation', category: 'family', priority: 1 },
   { slug: 'foodAndDrink', humanitixCategory: 'foodAndDrink', category: 'food', priority: 1 },
   { slug: 'hobbiesAndSpecialInterest', humanitixCategory: 'hobbiesAndSpecialInterest', category: 'hobbies', priority: 1 },
-  { slug: 'travelAndOutdoor', humanitixCategory: 'travelAndOutdoor', category: 'travel', priority: 1 },
+  { slug: 'travelAndOutdoor', humanitixCategory: 'travelAndOutdoor', category: 'outdoors', priority: 1 },
   { slug: 'other', humanitixCategory: 'other', category: undefined, priority: 0 }
 ]);
 

@@ -263,7 +263,7 @@ export function parseEditFormValues(entityType, formValues = {}) {
     : false;
 
   const regionId = asTrimmedString(formValues.region_id) || 'perth';
-  const category = normalizeChoice(formValues.category, CANONICAL_CATEGORIES, 'sports');
+  const category = normalizeChoice(formValues.category, CANONICAL_CATEGORIES, 'other');
 
   if (entityType === 'activities') {
     const title = asTrimmedString(formValues.title);

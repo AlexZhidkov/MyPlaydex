@@ -12,8 +12,34 @@ export const CANONICAL_CATEGORIES = Object.freeze([
   'family',
   'food',
   'hobbies',
-  'travel'
+  'outdoors',
+  'business',
+  'markets',
+  'social',
+  'other'
 ]);
+
+export const CANONICAL_SPORT_SLUGS = Object.freeze([
+  'soccer',
+  'volleyball',
+  'basketball',
+  'afl',
+  'tennis',
+  'pickleball',
+  'running',
+  'social-fitness',
+  'walking',
+  'cricket',
+  'martial-arts',
+  'swimming',
+  'water-sports',
+  'cycling',
+  'netball',
+  'golf',
+  'other'
+]);
+
+export const CATEGORY_TAXONOMY_VERSION = 'v2-13cat-17sport';
 
 export const CANONICAL_GENDERS = Object.freeze([
   'all',

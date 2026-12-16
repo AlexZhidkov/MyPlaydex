@@ -142,7 +142,7 @@ test('Visit Perth Crawler maps 9 canonical categories, deterministic visit_perth
 
   assert.equal(sanitizeActivity(items[2]).category, 'family');
   assert.equal(sanitizeActivity(items[3]).category, 'hobbies');
-  assert.equal(sanitizeActivity(items[4]).category, 'travel');
+  assert.equal(sanitizeActivity(items[4]).category, 'outdoors');
   assert.equal(sanitizeActivity(items[5]).category, 'sports');
   assert.equal(sanitizeActivity(items[6]).category, 'community');
 });

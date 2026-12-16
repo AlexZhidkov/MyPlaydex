@@ -11,6 +11,11 @@ import {
   reconcileStaleWeeklyActivities,
   reviewStagedActivities
 } from './activity-deduplicator.js';
+import {
+  accumulateClassificationStats,
+  classifyActivitiesBatch,
+  createEmptyClassificationStats
+} from './activity-classifier.js';
 import { extractCanonicalEntities } from './sanitizer.js';
 
 function createEmptyLlmStats() {
@@ -134,6 +139,7 @@ export function createActivityIngestionCommitter(options = {}) {
     venueResolver = null,
     persistSideEffectEntities = true,
     geminiClient = null,
+    decisionClient = null,
     noLlm = false,
     dryRun = false,
     autoFlushSize = 0,
@@ -153,6 +159,10 @@ export function createActivityIngestionCommitter(options = {}) {
 
   const persistedVenueIds = new Set();
   const llmDuplicateReview = createEmptyLlmStats();
+  const classificationStats = createEmptyClassificationStats();
+  const preExistingById = new Map(
+    catalog.filter(a => a?.id).map(a => [a.id, a])
+  );
   let upsertedCount = 0;
   let upsertedVenuesCount = 0;
   let deletedCount = 0;
@@ -168,6 +178,26 @@ export function createActivityIngestionCommitter(options = {}) {
   const pendingStageBatch = [];
   const pendingCanonicalEntities = new Map();
   const committedActivities = [];
+
+  async function classifyOutgoingActivities(list = []) {
+    if (!list.length || !decisionClient || noLlm) {
+      return list;
+    }
+    const { activities: classified, stats } = await classifyActivitiesBatch(list, {
+      decisionClient,
+      existingById: preExistingById,
+      logger,
+      now
+    });
+    accumulateClassificationStats(classificationStats, stats);
+    for (const act of classified) {
+      if (act?.id) {
+        upsertInList(catalog, act);
+        preExistingById.set(act.id, act);
+      }
+    }
+    return classified;
+  }
 
   function drainNewVenues(explicitVenues = []) {
     const candidates = [
@@ -322,7 +352,10 @@ export function createActivityIngestionCommitter(options = {}) {
         new Set([...staleDeleteIds, ...llmDeleteIds])
       ).filter(id => id && !reviewedIds.has(id));
 
-      const activitiesToWrite = [...reviewedActivities, ...prunedToApply];
+      const activitiesToWrite = await classifyOutgoingActivities([
+        ...reviewedActivities,
+        ...prunedToApply
+      ]);
       const { organizers, regions } = collectSideEffectEntities(activitiesToWrite, entitiesById);
       const venuesToWrite = drainNewVenues(venues);
 
@@ -395,17 +428,18 @@ export function createActivityIngestionCommitter(options = {}) {
           }
         }
       }
-      for (const updated of reviewed.activitiesToUpsert) {
+      const classifiedStaged = await classifyOutgoingActivities(reviewed.activitiesToUpsert);
+      for (const updated of classifiedStaged) {
         upsertInList(committedActivities, updated);
       }
 
       const { organizers, regions } = collectSideEffectEntities(
-        reviewed.activitiesToUpsert,
+        classifiedStaged,
         batchEntities
       );
 
       return persistBatch({
-        activitiesToWrite: reviewed.activitiesToUpsert,
+        activitiesToWrite: classifiedStaged,
         sideEffectOrganizers: organizers,
         sideEffectRegions: regions,
         venuesToWrite,
@@ -469,7 +503,8 @@ export function createActivityIngestionCommitter(options = {}) {
       upsertedVenuesCount,
       deletedCount,
       prunedCount,
-      llmDuplicateReview: { ...llmDuplicateReview }
+      llmDuplicateReview: { ...llmDuplicateReview },
+      classification: { ...classificationStats }
     })
   };
 }

@@ -1313,6 +1313,7 @@ export async function runOrganizerWebsiteSync({
     venueResolver,
     persistSideEffectEntities: false,
     geminiClient,
+    decisionClient: options.decisionClient || null,
     noLlm: Boolean(options.noLlm),
     dryRun,
     logger
@@ -1415,7 +1416,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         return Boolean(parseCliArgs(argv, env).firecrawlUrl);
       }
     },
-    async ({ logger, adapter, effectiveDryRun, geminiClient, flags }) => {
+    async ({ logger, adapter, effectiveDryRun, geminiClient, decisionClient, flags }) => {
       const parsedArgs = parseCliArgs(argv, env);
       const firecrawlClient = options.firecrawlClient !== undefined
         ? options.firecrawlClient
@@ -1459,6 +1460,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         ...(rawFetchFn !== undefined ? { fetchFn: rawFetchFn } : {}),
         options: {
           ...parsedArgs,
+          decisionClient,
           dryRun: effectiveDryRun,
           ...(flags.maxMarkdownChars !== undefined ? { maxMarkdownChars: flags.maxMarkdownChars } : {}),
           ...(options.now !== undefined ? { now: options.now } : {})

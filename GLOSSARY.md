@@ -43,3 +43,11 @@ _Avoid_: Mirror, Alias, External Copy, Child Listing
 **Admin**:
 An authenticated platform operator authorized to review, verify, edit, and remove published Listings.
 _Avoid_: Curator, Moderator, Staff
+
+**Category**:
+The single primary top-level vertical assigned to a Listing (such as `sports`, `arts`, `music`, `business`, `markets`, `social`, `outdoors`, or `other`) used for discovery filtering.
+_Avoid_: Vertical, Type, Genre, Tag
+
+**Subcategory**:
+A finer-grained classification within a Category — specifically a concrete sport slug (or `other` for unlisted sports) under `sports`, or the Category slug itself for non-sport Listings.
+_Avoid_: Sport Tag, Secondary Category

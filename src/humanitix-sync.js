@@ -356,6 +356,7 @@ export async function runHumanitixSync({
     dryRun,
     skipUrlVerification: options.skipUrlVerification ?? true,
     geminiClient: geminiClient || options.geminiClient || null,
+    decisionClient: options.decisionClient || null,
     noLlm: Boolean(options.noLlm),
     logger
   });
@@ -380,7 +381,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       needsGemini: true,
       defaultDryRun: false
     },
-    async ({ logger, adapter, effectiveDryRun, geminiClient }) => {
+    async ({ logger, adapter, effectiveDryRun, geminiClient, decisionClient }) => {
       const parsedArgs = parseCliArgs(argv, env);
       logger.log?.(`[Humanitix Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh}, max-fetches: ${parsedArgs.maxFetches}, max-pages: ${parsedArgs.maxPages}, delay-ms: ${parsedArgs.delayMs})`);
       const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_HUMANITIX_CACHE_PATH, { flushEvery: 10 });
@@ -393,6 +394,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         sleepFn: options.sleepFn,
         randomFn: options.randomFn,
         options: {
+          decisionClient,
           dryRun: effectiveDryRun,
           refresh: parsedArgs.refresh,
           noLlm: parsedArgs.noLlm,

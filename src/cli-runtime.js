@@ -10,6 +10,7 @@ import path from 'node:path';
 import { resolveCliLogger } from './crawler-reporter.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { GEMINI_SERVICE_TIERS, createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
+import { createGeminiDecisionClientFromEnv } from './gemini-decision-client.js';
 
 /**
  * Loads environment variables from a `.env` file into `targetEnv` without overwriting
@@ -179,6 +180,35 @@ export function createGeminiClientForCli({
 }
 
 /**
+ * Creates a `--no-llm`-aware Gemini Decisions API client (`gemini-decision-2`) for CLI entrypoints.
+ *
+ * @param {object} [params={}]
+ * @returns {object|null}
+ */
+export function createGeminiDecisionClientForCli({
+  argv = [],
+  env = process.env,
+  options = {},
+  logger = console,
+  sharedFlags
+} = {}) {
+  if (options.decisionClient !== undefined) {
+    return options.decisionClient;
+  }
+
+  const shared = sharedFlags || parseSharedCliFlags(argv, env);
+  if (shared.noLlm) {
+    return null;
+  }
+
+  return createGeminiDecisionClientFromEnv(env, {
+    ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
+    ...(options.sleepFn !== undefined ? { sleepFn: options.sleepFn } : {}),
+    logger
+  });
+}
+
+/**
  * Runs a CLI handler with standardized `.env` loading, logger setup, shared flag parsing,
  * Firestore adapter initialization, `--no-llm`-aware Gemini client creation, and
  * guaranteed `db.terminate()` cleanup in `finally` for owned Firestore clients.
@@ -195,6 +225,7 @@ export async function withCliRuntime(
     options = {},
     needsFirestore = true,
     needsGemini = false,
+    needsDecisionClassifier = false,
     defaultDryRun = true,
     defaultGeminiModel,
     terminateInjectedFirestore = false
@@ -250,6 +281,16 @@ export async function withCliRuntime(
       })
     : null;
 
+  const decisionClient = (needsGemini || needsDecisionClassifier || options.needsDecisionClassifier)
+    ? createGeminiDecisionClientForCli({
+        argv,
+        env,
+        options,
+        logger,
+        sharedFlags: flags
+      })
+    : null;
+
   try {
     return await fn({
       logger,
@@ -257,6 +298,7 @@ export async function withCliRuntime(
       adapter,
       effectiveDryRun,
       geminiClient,
+      decisionClient,
       flags
     });
   } finally {

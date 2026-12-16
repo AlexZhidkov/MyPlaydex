@@ -25,7 +25,7 @@ const BASE_SEARCH_INPUT_SCHEMA = {
   lat: z.number().optional().describe('Explicit latitude (must be paired with lng).'),
   lng: z.number().optional().describe('Explicit longitude (must be paired with lat).'),
   radius_km: z.union([z.number().positive(), z.literal('all')]).optional().describe('Search radius in km (default 10) or "all".'),
-  category: z.enum(CANONICAL_CATEGORIES).optional().describe('Canonical listing category.'),
+  category: z.enum([...CANONICAL_CATEGORIES, 'travel']).optional().describe('Canonical listing category (legacy "travel" maps to "outdoors").'),
   subcategory: z.string().optional().describe('Sport or activity subcategory slug (e.g. "tennis", "pickleball").'),
   limit: z.number().int().min(1).max(25).optional().describe('Maximum results to return (default 10, max 25).')
 };

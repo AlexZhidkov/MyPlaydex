@@ -623,12 +623,14 @@ async function ingestExtractedEvent(ev, { venueResolver, organizersCatalog, pare
 
   const eventSubcategory = ev.subcategory || ev.sport || normalizeSport(`${ev.title || ''} ${ev.description || ''}`);
   const effectiveParentOrganizer = isOneHop ? null : parentOrganizer;
+  const resolvedCategory = ev.category || (eventSubcategory !== 'other' ? 'sports' : (effectiveParentOrganizer?.category || 'other'));
   const resolved = await venueResolver.resolveActivity({
     ...ev,
     source: 'facebook',
     source_id: ev.source_id,
     source_url: ev.source_url,
     verified: true,
+    category: resolvedCategory,
     subcategory: eventSubcategory,
     schedule
   }, {
@@ -803,6 +805,7 @@ export async function runFacebookSync({
     adapter,
     venueResolver,
     geminiClient: geminiClient || options.geminiClient || null,
+    decisionClient: options.decisionClient || null,
     noLlm: Boolean(options.noLlm),
     dryRun,
     autoFlushSize: upsertBatchSize,
@@ -1065,7 +1068,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       defaultDryRun: false,
       terminateInjectedFirestore: true
     },
-    async ({ logger, adapter, effectiveDryRun, geminiClient }) => {
+    async ({ logger, adapter, effectiveDryRun, geminiClient, decisionClient }) => {
       const parsedArgs = parseCliArgs(argv, env);
       logger.log?.(`[Facebook Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh})`);
       const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_FACEBOOK_CACHE_PATH, { flushEvery: 25 });
@@ -1077,6 +1080,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         geminiClient,
         env,
         options: {
+          decisionClient,
           url: parsedArgs.url,
           input: parsedArgs.input,
           organizer: parsedArgs.organizer,
