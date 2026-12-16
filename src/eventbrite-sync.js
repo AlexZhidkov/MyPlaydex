@@ -18,6 +18,7 @@ import {
 import { resolveCliLogger } from './crawler-reporter.js';
 import { runDripSyncPersistence } from './crawler-runner.js';
 import { createFileCacheStore } from './file-cache.js';
+import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 
 export const DEFAULT_EVENTBRITE_CACHE_PATH = path.resolve(process.cwd(), '.scratch/eventbrite-sync-cache.json');
@@ -256,6 +257,7 @@ export async function runEventbriteSync({
     skipUrlVerification: options.skipUrlVerification ?? true,
     geminiClient: geminiClient || options.geminiClient || null,
     decisionClient: options.decisionClient || null,
+    placesVenueLookup: options.placesVenueLookup || null,
     noLlm: Boolean(options.noLlm),
     logger
   });
@@ -284,6 +286,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       const parsedArgs = parseCliArgs(argv, env);
       logger.log?.(`[Eventbrite Sync] Initializing run (project: ${parsedArgs.project}, dry-run: ${parsedArgs.dryRun}, refresh: ${parsedArgs.refresh}, max-fetches: ${parsedArgs.maxFetches}, max-pages: ${parsedArgs.maxPages}, delay-ms: ${parsedArgs.delayMs})`);
       const cacheStore = options.cacheStore || createFileCacheStore(DEFAULT_EVENTBRITE_CACHE_PATH, { flushEvery: 10 });
+      const placesVenueLookup = options.placesVenueLookup !== undefined
+        ? options.placesVenueLookup
+        : createPlacesVenueLookupFromEnv(env, { logger });
 
       return runEventbriteSync({
         adapter,
@@ -294,6 +299,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         randomFn: options.randomFn,
         options: {
           decisionClient,
+          placesVenueLookup,
           dryRun: effectiveDryRun,
           refresh: parsedArgs.refresh,
           noLlm: parsedArgs.noLlm,

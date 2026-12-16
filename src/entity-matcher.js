@@ -6,6 +6,7 @@
 
 import { slugify } from './sanitizer.js';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
+import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 
 const LEGAL_SUFFIX_TOKENS = new Set(['inc', 'incorporated', 'ltd', 'pty', 'llc', 'co', 'wa', 'au']);
 const ORGANIZER_STOP_TOKENS = new Set(['of', 'the', 'and', 'for']);
@@ -14,6 +15,88 @@ const VENUE_CONFIDENT_CONTAINED_KM = 0.5;
 const VENUE_UNCERTAIN_EXACT_KM = 5.0;
 const VENUE_UNCERTAIN_PARTIAL_KM = 2.5;
 const VENUE_UNCERTAIN_CLOSE_KM = 0.15;
+
+const GENERIC_VENUE_TYPE_TOKENS = new Set([
+  'community', 'centre', 'center', 'recreation', 'leisure', 'aquatic',
+  'sports', 'sporting', 'civic', 'cultural', 'youth', 'senior', 'seniors',
+  'citizens', 'neighbourhood', 'neighborhood', 'town', 'city', 'shire',
+  'council', 'public', 'local', 'main', 'memorial', 'function', 'event',
+  'events', 'venue', 'hall', 'club', 'clubhouse', 'pavilion', 'park',
+  'reserve', 'oval', 'ground', 'grounds', 'field', 'fields', 'library',
+  'studio', 'gym', 'dojo', 'arena', 'stadium', 'complex', 'pool', 'court',
+  'courts', 'church', 'school', 'college', 'hub', 'precinct', 'theatre',
+  'theater', 'house', 'room', 'facility', 'building', 'site', 'perth',
+  'wa', 'the', 'of', 'and'
+]);
+
+const STREET_TYPE_ABBREVIATIONS = Object.freeze({
+  st: 'street',
+  rd: 'road',
+  ave: 'avenue',
+  av: 'avenue',
+  dr: 'drive',
+  pde: 'parade',
+  pl: 'place',
+  cres: 'crescent',
+  cr: 'crescent',
+  tce: 'terrace',
+  hwy: 'highway',
+  ct: 'court',
+  ln: 'lane',
+  bvd: 'boulevard',
+  blvd: 'boulevard',
+  cct: 'circuit',
+  cl: 'close',
+  gdns: 'gardens',
+  gr: 'grove',
+  wy: 'way'
+});
+
+const STREET_TYPE_CANONICAL_SET = new Set([
+  ...Object.values(STREET_TYPE_ABBREVIATIONS),
+  'esplanade',
+  'promenade',
+  'square',
+  'mall',
+  'mews',
+  'loop',
+  'rise',
+  'view',
+  'walk',
+  'green',
+  'row',
+  'pass',
+  'track',
+  'trail'
+]);
+
+const ADDRESS_STATE_OR_COUNTRY_TOKENS = new Set([
+  'wa',
+  'western',
+  'australia',
+  'au'
+]);
+
+const SPECIFIC_PERTH_SUBURBS = PERTH_SUBURBS
+  .map(s => String(s?.name || '').trim().toLowerCase())
+  .filter(name => name && name !== 'perth')
+  .sort((a, b) => b.length - a.length)
+  .map(name => ({
+    name,
+    regex: new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i')
+  }));
+
+function extractSuburbsFromAddress(address = '') {
+  const lower = String(address || '').toLowerCase();
+  if (!lower) return [];
+  const found = [];
+  for (const entry of SPECIFIC_PERTH_SUBURBS) {
+    if (entry.regex.test(lower)) {
+      found.push(entry.name);
+    }
+  }
+  return found;
+}
 
 const TRAILING_PAREN_SUB_SPACE_RE = /\s*\(\s*(?:(?:main|upper|lower|ground|first|second|third|upstairs|downstairs|mezzanine)\s+)?(?:floor|level|room|studio|court|mat|ring|lane|hall|foyer|deck|turf|poolside|area|zone)(?:\s+#?[a-z0-9]{1,4})?\s*\)\s*$/i;
 const TRAILING_DELIMITED_SUB_SPACE_RE = /\s*(?:[-–—/|,]|\bat\b)\s*(?:(?:(?:main|upper|lower|ground|first|second|third)\s+)?(?:floor|level|room|studio|court|mat|ring|lane|hall|foyer|deck|turf|poolside|area|zone)(?:\s+#?[a-z0-9]{1,4})?|upstairs|downstairs|mezzanine|ground\s+floor|first\s+floor|second\s+floor)\s*$/i;
@@ -52,6 +135,145 @@ export function tokenizeNormalized(name = '') {
   const slug = slugify(name);
   if (!slug) return [];
   return slug.split('_').filter(Boolean);
+}
+
+/**
+ * Returns true when a Venue name consists solely of generic facility/location words
+ * (e.g. "Community Centre", "Town Hall", "Perth Venue") with no distinguishing proper noun.
+ *
+ * @param {string} [name='']
+ * @returns {boolean}
+ */
+export function isGenericVenueName(name = '') {
+  const cleaned = stripVenueSubSpace(name);
+  const tokens = tokenizeNormalized(cleaned);
+  if (tokens.length === 0) return true;
+  return tokens.every(token => GENERIC_VENUE_TYPE_TOKENS.has(token));
+}
+
+function normalizeStreetToken(token) {
+  return STREET_TYPE_ABBREVIATIONS[token] || token;
+}
+
+/**
+ * Extracts a normalized street address signature (`streetNumber`, `streetTokens`, `postcode`)
+ * from a street address string, or `null` when no street number + street name is present.
+ *
+ * @param {string} [address='']
+ * @returns {{ streetNumber: string, streetTokens: Array<string>, postcode: string | null } | null}
+ */
+export function extractStreetAddressSignature(address = '') {
+  const raw = String(address || '').trim();
+  if (!raw) return null;
+
+  const postcodeMatch = raw.match(/\b(6\d{3})\b/);
+  const postcode = postcodeMatch ? postcodeMatch[1] : null;
+
+  // Strip leading unit/suite/shop/lot/level prefixes before the street number (e.g. "Unit 2/99 Loftus St" -> "99 Loftus St")
+  const withoutUnitPrefix = raw
+    .replace(/^(?:unit|u|suite|ste|shop|lot|level|lvl|floor|fl|room|rm|apt|flat)\s+[a-z0-9-]+\s*[,/]\s*/i, '')
+    .replace(/^\d+[a-z]?\s*\/\s*(?=\d)/i, '');
+
+  const firstSegment = withoutUnitPrefix.split(',')[0].trim();
+  const streetMatch = firstSegment.match(/(?:^|\s)(\d+(?:\s*-\s*\d+)?[a-z]?)\s+(.+)$/i)
+    || withoutUnitPrefix.match(/(?:^|\s)(\d+(?:\s*-\s*\d+)?[a-z]?)\s+([^,]+)$/i);
+
+  if (!streetMatch) return null;
+
+  const streetNumber = streetMatch[1].replace(/\s+/g, '').toLowerCase();
+  const streetRestRaw = streetMatch[2];
+  const streetRestTokens = tokenizeNormalized(streetRestRaw)
+    .map(normalizeStreetToken)
+    .filter(token => !/^\d+$/.test(token) && !ADDRESS_STATE_OR_COUNTRY_TOKENS.has(token));
+
+  const nonTypeTokens = streetRestTokens.filter(t => !STREET_TYPE_CANONICAL_SET.has(t));
+  if (!streetNumber || nonTypeTokens.length === 0) {
+    return null;
+  }
+
+  return {
+    streetNumber,
+    streetTokens: streetRestTokens,
+    postcode
+  };
+}
+
+function areStreetTokenListsCompatible(tokensA = [], tokensB = []) {
+  const nonTypeA = tokensA.filter(t => !STREET_TYPE_CANONICAL_SET.has(t));
+  const nonTypeB = tokensB.filter(t => !STREET_TYPE_CANONICAL_SET.has(t));
+  if (nonTypeA.length === 0 || nonTypeB.length === 0) return false;
+
+  const setA = new Set(tokensA);
+  const setB = new Set(tokensB);
+  const smallerNonType = nonTypeA.length <= nonTypeB.length ? nonTypeA : nonTypeB;
+  const largerSet = nonTypeA.length <= nonTypeB.length ? setB : setA;
+
+  if (!smallerNonType.every(t => largerSet.has(t))) {
+    return false;
+  }
+
+  // If both specify a street type (e.g. street vs road), require them to match
+  const typesA = tokensA.filter(t => STREET_TYPE_CANONICAL_SET.has(t));
+  const typesB = tokensB.filter(t => STREET_TYPE_CANONICAL_SET.has(t));
+  if (typesA.length > 0 && typesB.length > 0 && !typesA.some(t => typesB.includes(t))) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Returns true when two parsed street address signatures refer to the same
+ * street number, compatible street name tokens, and compatible postcodes.
+ *
+ * @param {object | null} sigA
+ * @param {object | null} sigB
+ * @returns {boolean}
+ */
+export function areStreetAddressSignaturesCompatible(sigA, sigB) {
+  if (!sigA || !sigB) return false;
+  if (sigA.streetNumber !== sigB.streetNumber) return false;
+  if (sigA.postcode && sigB.postcode && sigA.postcode !== sigB.postcode) return false;
+  return areStreetTokenListsCompatible(sigA.streetTokens, sigB.streetTokens);
+}
+
+/**
+ * Matches a street address string against `/venues` candidates that have a matching
+ * street number, street name, and compatible postcode. Returns `'matched'` only when
+ * there is a unique matching candidate.
+ *
+ * @param {string} [address='']
+ * @param {Array<object>} [venuesCatalog=[]]
+ * @returns {{ status: 'matched' | 'unmatched', candidate: object | null }}
+ */
+export function matchVenueByAddress(address = '', venuesCatalog = []) {
+  const targetSig = extractStreetAddressSignature(address);
+  if (!targetSig || !Array.isArray(venuesCatalog) || venuesCatalog.length === 0) {
+    return { status: 'unmatched', candidate: null };
+  }
+  const targetSuburbs = extractSuburbsFromAddress(address);
+
+  const matches = [];
+  for (const candidate of venuesCatalog) {
+    if (!candidate || !candidate.id || !candidate.address) continue;
+    const candSig = extractStreetAddressSignature(candidate.address);
+    if (!areStreetAddressSignaturesCompatible(targetSig, candSig)) continue;
+
+    if (targetSuburbs.length > 0) {
+      const candSuburbs = extractSuburbsFromAddress(candidate.address);
+      if (candSuburbs.length > 0 && !targetSuburbs.some(s => candSuburbs.includes(s))) {
+        continue;
+      }
+    }
+
+    matches.push(candidate);
+  }
+
+  if (matches.length === 1) {
+    return { status: 'matched', candidate: matches[0] };
+  }
+
+  return { status: 'unmatched', candidate: null };
 }
 
 function stripOrganizerNoise(tokens = []) {
@@ -159,17 +381,23 @@ export function matchVenueCandidate(rawVenue = {}, venuesCatalog = []) {
  *
  * @param {string} venueName
  * @param {Array<object>} [venuesCatalog=[]]
+ * @param {{ filterCandidate?: Function }} [options={}]
  * @returns {{ status: 'matched' | 'uncertain' | 'unmatched', candidate: object | null }}
  */
-export function matchVenueByNameOnly(venueName, venuesCatalog = []) {
+export function matchVenueByNameOnly(venueName, venuesCatalog = [], options = {}) {
   const normalizedName = stripVenueSubSpace(venueName);
   const targetSlug = slugify(normalizedName);
   const targetTokens = tokenizeNormalized(normalizedName);
-  if (!targetSlug || targetTokens.length === 0 || !Array.isArray(venuesCatalog) || venuesCatalog.length === 0) {
+  const filterCandidate = typeof options?.filterCandidate === 'function' ? options.filterCandidate : null;
+  const filteredCatalog = Array.isArray(venuesCatalog)
+    ? (filterCandidate ? venuesCatalog.filter(v => v && filterCandidate(v)) : venuesCatalog)
+    : [];
+
+  if (!targetSlug || targetTokens.length === 0 || filteredCatalog.length === 0) {
     return { status: 'unmatched', candidate: null };
   }
 
-  const exactMatches = venuesCatalog.filter(v => v && v.name && slugify(v.name) === targetSlug);
+  const exactMatches = filteredCatalog.filter(v => v && v.name && slugify(v.name) === targetSlug);
   if (exactMatches.length === 1) {
     return { status: 'matched', candidate: exactMatches[0] };
   }
@@ -177,10 +405,14 @@ export function matchVenueByNameOnly(venueName, venuesCatalog = []) {
     return { status: 'uncertain', candidate: exactMatches[0] };
   }
 
+  if (isGenericVenueName(normalizedName)) {
+    return { status: 'unmatched', candidate: null };
+  }
+
   // Disambiguate multi-branch venues sharing a brand name (e.g. "ATI Martial Arts"
   // in Joondalup vs Claremont) when targetTokens are fully covered by name + address.
   const addressQualifiedMatches = [];
-  for (const candidate of venuesCatalog) {
+  for (const candidate of filteredCatalog) {
     if (!candidate || !candidate.name || !candidate.address) continue;
     const candNameTokens = tokenizeNormalized(candidate.name);
     const nameSim = computeTokenSimilarity(targetTokens, candNameTokens);
@@ -197,21 +429,27 @@ export function matchVenueByNameOnly(venueName, venuesCatalog = []) {
   }
 
   let best = null;
-  for (const candidate of venuesCatalog) {
+  let tiedCount = 0;
+  for (const candidate of filteredCatalog) {
     if (!candidate || !candidate.name) continue;
     const candTokens = tokenizeNormalized(candidate.name);
     const { jaccard, sharedCount, allSmallerContained } = computeTokenSimilarity(targetTokens, candTokens);
     if (allSmallerContained || jaccard >= 0.6) {
       const score = jaccard * 10 + sharedCount;
-      if (!best || score > best.score) {
+      if (!best || score > best.score + 1e-9) {
         best = { candidate, score };
+        tiedCount = 1;
+      } else if (Math.abs(score - best.score) <= 1e-9) {
+        tiedCount += 1;
       }
     }
   }
 
-  return best
-    ? { status: 'uncertain', candidate: best.candidate }
-    : { status: 'unmatched', candidate: null };
+  if (!best || tiedCount > 1) {
+    return { status: 'unmatched', candidate: null };
+  }
+
+  return { status: 'uncertain', candidate: best.candidate };
 }
 
 /**

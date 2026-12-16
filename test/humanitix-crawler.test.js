@@ -263,4 +263,9 @@ test('Humanitix Crawler: paginates via POST /api/search and falls back gracefull
   assert.deepEqual(apiBodies[0].categories, ['sportsAndFitness']);
   assert.equal(apiBodies[0].stateKey, 'state-abc-123');
   assert.ok(buildHumanitixSearchApiBody({ feed: feeds[0], page: 1, stateKey: 'k', geobox: { name: 'Perth' } }));
+
+  const mapped = mapHumanitixEventToListing(makeHumanitixEvent(), { defaultCategory: 'sports', now: '2026-11-27T00:00:00Z' });
+  assert.equal(mapped.coordinates, undefined);
+  assert.ok(mapped.fallback_centroid);
+  assert.equal(mapped.suburb, 'Leederville');
 });

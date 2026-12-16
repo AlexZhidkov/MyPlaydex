@@ -323,3 +323,113 @@ test('Humanitix Sync: skips Firestore upsert when liveFetches is 0 and refresh i
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Humanitix Sync: forwards placesVenueLookup so unmatched Humanitix venues resolve and auto-merge with council listings', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'humanitix-places-'));
+  const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+  const now = new Date('2026-11-27T00:00:00Z');
+  const feeds = [{ slug: 'familyAndEducation', humanitixCategory: 'familyAndEducation', category: 'family', priority: 1 }];
+
+  const html = buildHumanitixHtml([makeRawEvent({
+    _id: 'hx_science_1',
+    name: 'Supersonic Science',
+    slug: 'supersonic-science',
+    dates: [{
+      _id: 'd1',
+      startDate: '2027-01-19T06:00:00.000Z',
+      endDate: '2027-01-19T07:00:00.000Z'
+    }],
+    eventLocation: {
+      type: 'address',
+      venueName: 'Community Centre',
+      address: '99 Loftus St, Leederville WA 6007',
+      addressComponents: [
+        { types: ['locality'], long_name: 'Leederville', short_name: 'Leederville' },
+        { types: ['administrative_area_level_1'], long_name: 'Western Australia', short_name: 'WA' },
+        { types: ['postal_code'], long_name: '6007', short_name: '6007' }
+      ]
+    }
+  })]);
+
+  const baseAdapter = createMemoryAdapter();
+  const existingVincent = {
+    id: 'vincent_3764',
+    source: 'vincent',
+    source_id: '3764',
+    source_key: 'vincent_3764',
+    title: 'Supersonic Science',
+    category: 'family',
+    schedule: {
+      recurrence: 'none',
+      start_date: '2027-01-19',
+      end_date: '2027-01-19',
+      start_time: '14:00',
+      end_time: '15:00'
+    },
+    venue: {
+      id: 'venue_loftus_places',
+      name: 'Loftus Community Centre',
+      coordinates: { lat: -31.9383, lng: 115.8442 },
+      google_place_id: 'ChIJ_loftus_places'
+    },
+    organizer: { id: 'org_city_of_vincent', name: 'City of Vincent' },
+    sources: [{ source: 'vincent', source_id: '3764', source_key: 'vincent_3764', source_url: 'https://www.vincent.wa.gov.au/events/supersonic-science/3764', verified: true }],
+    source_keys: ['vincent_3764']
+  };
+
+  let placesLookups = 0;
+  let flushed = false;
+  const adapter = {
+    ...baseAdapter,
+    async scanActivities() {
+      return [existingVincent];
+    }
+  };
+
+  try {
+    const summary = await runHumanitixSync({
+      adapter,
+      cacheStore,
+      sleepFn: async () => {},
+      options: {
+        feeds,
+        maxPages: 1,
+        maxFetches: 2,
+        delayMs: 0,
+        now,
+        placesVenueLookup: {
+          async lookupVenue() {
+            placesLookups += 1;
+            return {
+              status: 'created',
+              isNew: true,
+              venue: {
+                id: 'venue_loftus_places',
+                name: 'Loftus Community Centre',
+                address: '99 Loftus St, Leederville WA 6007',
+                coordinates: { lat: -31.9383, lng: 115.8442 },
+                geohash: 'qd66d4abc',
+                google_place_id: 'ChIJ_loftus_places'
+              }
+            };
+          },
+          async flushCache() {
+            flushed = true;
+          }
+        }
+      },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => html
+      }),
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.equal(placesLookups, 1);
+    assert.equal(flushed, true);
+    assert.equal(summary.upserted, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

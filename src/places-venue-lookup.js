@@ -8,7 +8,14 @@
 
 import path from 'node:path';
 import { createFileCacheStore } from './file-cache.js';
-import { computeTokenSimilarity, stripVenueSubSpace, tokenizeNormalized } from './entity-matcher.js';
+import {
+  areStreetAddressSignaturesCompatible,
+  computeTokenSimilarity,
+  extractStreetAddressSignature,
+  isGenericVenueName,
+  stripVenueSubSpace,
+  tokenizeNormalized
+} from './entity-matcher.js';
 import { PRO_TIER_FIELD_MASK, resolveVenueCategory } from './places-sync.js';
 import { normalizeSubcategories, sanitizeVenue, slugify } from './sanitizer.js';
 import { PERTH_CENTROID, isNonWaText, isWithinPerthRadius } from './venue-resolver.js';
@@ -55,6 +62,10 @@ export function isEligibleVenueLookupCandidate(venueName = '', context = {}) {
 
   const cleanedSlug = slugify(cleaned);
   if (!cleanedSlug) return false;
+
+  if (isGenericVenueName(cleaned)) {
+    return Boolean(extractStreetAddressSignature(context.address || ''));
+  }
 
   const titleSlug = context.title ? slugify(context.title) : '';
   const hasFacilityCue = FACILITY_OR_ADDRESS_CUE_REGEX.test(cleaned);
@@ -113,11 +124,21 @@ export function evaluatePlaceMatch(queryName, place, context = {}) {
     return { plausible: false, score: 0, outOfRegion };
   }
 
-  const combinedPlaceTokens = tokenizeNormalized(`${placeName} ${place.formattedAddress || ''}`);
-  const combinedSim = computeTokenSimilarity(queryTokens, combinedPlaceTokens);
   const addressLower = String(place.formattedAddress || '').toLowerCase();
   const suburbLower = String(context.suburb || '').trim().toLowerCase();
   const suburbMatchesAddress = Boolean(suburbLower && addressLower.includes(suburbLower));
+
+  if (isGenericVenueName(cleanedQuery)) {
+    const queryAddressSig = extractStreetAddressSignature(context.address || '');
+    const placeAddressSig = extractStreetAddressSignature(place.formattedAddress || '');
+    if (areStreetAddressSignaturesCompatible(queryAddressSig, placeAddressSig)) {
+      return { plausible: true, score: 90 + (suburbMatchesAddress ? 5 : 0), outOfRegion: false };
+    }
+    return { plausible: false, score: 0, outOfRegion: false };
+  }
+
+  const combinedPlaceTokens = tokenizeNormalized(`${placeName} ${place.formattedAddress || ''}`);
+  const combinedSim = computeTokenSimilarity(queryTokens, combinedPlaceTokens);
 
   if (exactSlug) {
     return { plausible: true, score: 100 + (suburbMatchesAddress ? 5 : 0), outOfRegion: false };
@@ -171,8 +192,14 @@ export function buildCrawlerVenueFromPlace(place) {
   });
 }
 
-function buildLookupCacheKey(cleanedName, suburb = '') {
+function buildLookupCacheKey(cleanedName, suburb = '', address = '') {
   const nameSlug = slugify(cleanedName);
+  if (isGenericVenueName(cleanedName) && address) {
+    const addressSlug = slugify(address);
+    if (addressSlug) {
+      return `places_text:${nameSlug}:${addressSlug}`;
+    }
+  }
   const suburbSlug = slugify(suburb || '');
   return suburbSlug && !nameSlug.includes(suburbSlug)
     ? `places_text:${nameSlug}:${suburbSlug}`
@@ -308,12 +335,12 @@ export function createPlacesVenueLookup({
     venuesCatalog = []
   } = {}) {
     const cleanedName = stripVenueSubSpace(venueName);
-    if (!isEligibleVenueLookupCandidate(cleanedName, { title, suburb })) {
+    if (!isEligibleVenueLookupCandidate(cleanedName, { title, suburb, address })) {
       stats.skippedIneligible += 1;
       return { status: 'skipped', reason: 'ineligible', venue: null, isNew: false };
     }
 
-    const cacheKey = buildLookupCacheKey(cleanedName, suburb);
+    const cacheKey = buildLookupCacheKey(cleanedName, suburb, address);
     const nowMs = getNowMs();
 
     if (cacheStore) {
@@ -406,7 +433,7 @@ export function createPlacesVenueLookup({
     let best = null;
     let outOfRegionMatch = null;
     for (const place of places) {
-      const evaluation = evaluatePlaceMatch(cleanedName, place, { suburb });
+      const evaluation = evaluatePlaceMatch(cleanedName, place, { suburb, address });
       if (evaluation.plausible && (!best || evaluation.score > best.score)) {
         best = { place, score: evaluation.score };
       } else if (!best && evaluation.outOfRegion && !outOfRegionMatch) {

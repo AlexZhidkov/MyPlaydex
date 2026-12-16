@@ -6,7 +6,9 @@
 
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import {
+  isGenericVenueName,
   matchOrganizerCandidate,
+  matchVenueByAddress,
   matchVenueByNameOnly,
   reconcileListingWithCatalog,
   stripVenueSubSpace
@@ -384,26 +386,37 @@ function buildVenueOverride(candidate, fallbackGeohash = null) {
 
 function resolveCatalogVenueMatch(raw, venuesCatalog, suppliedFallback) {
   const venueName = String(raw.venue_name || raw.venue?.name || '').trim();
-  if (!venueName) return null;
+  const rawAddress = String(raw.venue_address || raw.address || raw.venue?.address || '').trim();
+  if (!venueName && !rawAddress) return null;
 
-  const nameMatch = matchVenueByNameOnly(venueName, venuesCatalog);
-  if (!nameMatch.candidate || !nameMatch.candidate.coordinates) {
+  const isGeoConsistent = (cand) => Boolean(cand?.coordinates)
+    && isWithinPerthRadius(cand.coordinates)
+    && isNameOnlyVenueMatchGeographicallyConsistent(cand.coordinates, raw, suppliedFallback);
+
+  let matchResult = venueName
+    ? matchVenueByNameOnly(venueName, venuesCatalog, { filterCandidate: isGeoConsistent })
+    : { status: 'unmatched', candidate: null };
+
+  if (matchResult.status === 'unmatched' && venueName && !isGenericVenueName(venueName)) {
+    const unfiltered = matchVenueByNameOnly(venueName, venuesCatalog);
+    if (unfiltered.candidate?.coordinates && !isWithinPerthRadius(unfiltered.candidate.coordinates)) {
+      return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
+    }
+  }
+
+  if (matchResult.status === 'unmatched' && rawAddress) {
+    matchResult = matchVenueByAddress(rawAddress, venuesCatalog.filter(isGeoConsistent));
+  }
+
+  if (!matchResult.candidate || !matchResult.candidate.coordinates) {
     return null;
   }
 
-  if (!isWithinPerthRadius(nameMatch.candidate.coordinates)) {
-    return { outOfArea: true, outOfRegionReason: 'explicit_out_of_region' };
-  }
-
-  if (!isNameOnlyVenueMatchGeographicallyConsistent(nameMatch.candidate.coordinates, raw, suppliedFallback)) {
-    return null;
-  }
-
-  const { geohash, venueOverride } = buildVenueOverride(nameMatch.candidate);
-  return resolvedVenueResult(nameMatch.candidate.coordinates, {
+  const { geohash, venueOverride } = buildVenueOverride(matchResult.candidate);
+  return resolvedVenueResult(matchResult.candidate.coordinates, {
     geohash,
     venueOverride,
-    fallbackReviewReason: nameMatch.status === 'uncertain' ? 'uncertain_venue_match' : null
+    fallbackReviewReason: matchResult.status === 'uncertain' ? 'uncertain_venue_match' : null
   });
 }
 
@@ -544,17 +557,22 @@ export function createVenueResolver({
       placesVenueLookup?.lookupVenue &&
       (!resolved || resolved.fallbackReviewReason === 'unmatched_venue')
     ) {
+      const inferredSuburb = rawActivity.suburb || extractListingSuburbsForVenueGuard(rawActivity)[0]?.name || '';
       const lookupResult = await placesVenueLookup.lookupVenue({
         venueName: rawVenueName,
         address: rawActivity.venue_address || rawActivity.address || rawActivity.venue?.address || '',
-        suburb: rawActivity.suburb || '',
+        suburb: inferredSuburb,
         title: rawActivity.title || '',
         venuesCatalog: internalVenuesCatalog
       });
       if (lookupResult?.status === 'out_of_region') {
         return { status: 'out_of_region', reason: 'explicit_out_of_region', activity: null };
       }
-      if (lookupResult?.venue && isWithinPerthRadius(lookupResult.venue.coordinates)) {
+      if (
+        lookupResult?.venue &&
+        isWithinPerthRadius(lookupResult.venue.coordinates) &&
+        isNameOnlyVenueMatchGeographicallyConsistent(lookupResult.venue.coordinates, rawActivity, suppliedFallback)
+      ) {
         const foundVenue = lookupResult.venue;
         if (!internalVenuesCatalog.some(v => v && v.id === foundVenue.id)) {
           internalVenuesCatalog.push(foundVenue);

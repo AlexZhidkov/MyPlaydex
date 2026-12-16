@@ -2332,5 +2332,57 @@ test('Issue #133: runCrawlerHarness resolves via createVenueResolver, keeps Plac
   assert.equal(pickleball.verified, true);
 });
 
+test('runDripSyncPersistence forwards placesVenueLookup and flushes its cache via runCrawlerHarness', async () => {
+  const { runDripSyncPersistence } = await import('../src/crawler-runner.js');
+  let lookupCalled = false;
+  let cacheFlushed = false;
+
+  const mockAdapter = createMemoryFirestoreAdapter();
+  const summary = await runDripSyncPersistence({
+    crawlerName: 'humanitix',
+    logPrefix: '[Humanitix Sync]',
+    listings: [{
+      source: 'humanitix',
+      source_id: 'hx_test_1',
+      source_url: 'https://events.humanitix.com/supersonic-science',
+      title: 'Supersonic Science',
+      category: 'family',
+      venue_name: 'Community Centre',
+      address: '99 Loftus St, Leederville WA 6007',
+      suburb: 'Leederville',
+      fallback_centroid: { lat: -31.9383, lng: 115.8442 },
+      start_date: '2027-01-19',
+      start_time: '14:00'
+    }],
+    adapter: mockAdapter,
+    stats: { cacheHits: 0, liveFetches: 1, successfulFetches: 1, rateLimitedResponses: 0, circuitBreakerTripped: false },
+    placesVenueLookup: {
+      async lookupVenue() {
+        lookupCalled = true;
+        return {
+          status: 'created',
+          isNew: true,
+          venue: {
+            id: 'venue_loftus_places',
+            name: 'Loftus Community Centre',
+            address: '99 Loftus St, Leederville WA 6007',
+            coordinates: { lat: -31.9383, lng: 115.8442 },
+            geohash: 'qd66d4abc',
+            google_place_id: 'ChIJ_loftus_places'
+          }
+        };
+      },
+      async flushCache() {
+        cacheFlushed = true;
+      }
+    },
+    logger: { log() {}, warn() {}, error() {} }
+  });
+
+  assert.equal(lookupCalled, true);
+  assert.equal(cacheFlushed, true);
+  assert.equal(summary.upserted, 1);
+});
+
 
 

@@ -647,3 +647,124 @@ test('createVenueResolver Step 2 guard: enforces geographic consistency with sub
   assert.equal(closeFallback.activity.venue.id, 'venue_main_street_piazza_qd66d1');
   assert.equal(closeFallback.activity.review_reason, null);
 });
+
+test('createVenueResolver: guards generic Community Centre, resolves by street address, and rejects out-of-suburb Places matches', async () => {
+  const vincentLgaCentroid = { lat: -31.9366, lng: 115.8431 };
+  const venuesCatalog = [
+    {
+      id: 'venue_atwell_community_centre',
+      name: 'Atwell Community Centre',
+      address: '9 Lombe Gardens, Atwell WA 6164, Australia',
+      coordinates: { lat: -32.1422, lng: 115.8622 },
+      geohash: 'qd63m4abc',
+      google_place_id: 'ChIJ_atwell'
+    },
+    {
+      id: 'venue_loftus_community_centre',
+      name: 'Loftus Community Centre',
+      address: '99 Loftus Street, Leederville WA 6007, Australia',
+      coordinates: { lat: -31.9383, lng: 115.8442 },
+      geohash: 'qd66d4abc',
+      google_place_id: 'ChIJ_loftus'
+    }
+  ];
+
+  // 1. Generic "Community Centre" with Vincent LGA fallback and no street address stays unmatched_venue (never matches Atwell)
+  const resolverNoPlaces = createVenueResolver({ venuesCatalog });
+  const genericBare = await resolverNoPlaces.resolveActivity(
+    {
+      source: 'vincent',
+      source_id: 'vincent_3764',
+      title: 'Supersonic Science',
+      venue_name: 'Community Centre',
+      organizer_name: 'Community Development'
+    },
+    { fallbackCentroid: vincentLgaCentroid }
+  );
+  assert.equal(genericBare.status, 'resolved');
+  assert.equal(genericBare.activity.venue.id, null);
+  assert.equal(genericBare.activity.review_reason, 'unmatched_venue');
+  assert.deepEqual(genericBare.activity.venue.coordinates, vincentLgaCentroid);
+
+  // 2. Generic "Community Centre" with street address matches Loftus Community Centre from catalog (Step 2)
+  const genericWithAddress = await resolverNoPlaces.resolveActivity(
+    {
+      source: 'humanitix',
+      source_id: 'humanitix_1',
+      title: 'Supersonic Science',
+      venue_name: 'Community Centre',
+      address: '99 Loftus St, Leederville WA 6007',
+      suburb: 'Leederville',
+      fallback_centroid: { lat: -31.9383, lng: 115.8442 }
+    }
+  );
+  assert.equal(genericWithAddress.status, 'resolved');
+  assert.equal(genericWithAddress.activity.venue.id, 'venue_loftus_community_centre');
+  assert.equal(genericWithAddress.activity.venue.google_place_id, 'ChIJ_loftus');
+
+  // 3. When absent from catalog, Step 5 Places lookup resolves it with inferred suburb
+  const placesCalls = [];
+  const resolverWithPlaces = createVenueResolver({
+    venuesCatalog: [],
+    placesVenueLookup: {
+      async lookupVenue(args) {
+        placesCalls.push(args);
+        return {
+          status: 'created',
+          isNew: true,
+          venue: {
+            id: 'venue_loftus_places',
+            name: 'Loftus Community Centre',
+            address: '99 Loftus St, Leederville WA 6007',
+            coordinates: { lat: -31.9383, lng: 115.8442 },
+            geohash: 'qd66d4abc',
+            google_place_id: 'ChIJ_loftus_places'
+          }
+        };
+      }
+    }
+  });
+  const viaPlaces = await resolverWithPlaces.resolveActivity({
+    source: 'humanitix',
+    source_id: 'humanitix_2',
+    title: 'Supersonic Science',
+    venue_name: 'Community Centre',
+    address: '99 Loftus St, Leederville WA 6007'
+  });
+  assert.equal(placesCalls.length, 1);
+  assert.equal(placesCalls[0].suburb, 'Leederville');
+  assert.equal(viaPlaces.activity.venue.id, 'venue_loftus_places');
+
+  // 4. Places result in a conflicting suburb is rejected by the geographic guard
+  const resolverConflictingPlaces = createVenueResolver({
+    venuesCatalog: [],
+    placesVenueLookup: {
+      async lookupVenue() {
+        return {
+          status: 'created',
+          isNew: true,
+          venue: {
+            id: 'venue_wrong_suburb',
+            name: 'Atwell Community Centre',
+            address: '9 Lombe Gardens, Atwell WA 6164',
+            coordinates: { lat: -32.1422, lng: 115.8622 },
+            geohash: 'qd63m4abc',
+            google_place_id: 'ChIJ_wrong'
+          }
+        };
+      }
+    }
+  });
+  const rejectedPlaces = await resolverConflictingPlaces.resolveActivity(
+    {
+      source: 'vincent',
+      source_id: 'vincent_wrong',
+      title: 'Supersonic Science',
+      venue_name: 'Community Centre',
+      suburb: 'Leederville'
+    },
+    { fallbackCentroid: vincentLgaCentroid }
+  );
+  assert.equal(rejectedPlaces.activity.venue.id, null);
+  assert.equal(rejectedPlaces.activity.review_reason, 'unmatched_venue');
+});

@@ -233,19 +233,35 @@ export function resolveHumanitixLocation(item = {}) {
   const rawVenueName = typeof loc.venueName === 'string' ? loc.venueName.trim() : '';
 
   let coords = null;
+  let resolvedSuburb = '';
   if (locality.long) {
     const match = getSuburbByPostcodeOrName(locality.long);
-    if (match) coords = { lat: match.lat, lng: match.lng };
+    if (match) {
+      coords = { lat: match.lat, lng: match.lng };
+      if (match.name && match.name.toLowerCase() !== 'perth') {
+        resolvedSuburb = match.name;
+      }
+    } else if (locality.long.toLowerCase() !== 'perth') {
+      resolvedSuburb = locality.long;
+    }
   }
   if (!coords && postalCode.short) {
     const match = getSuburbByPostcodeOrName(postalCode.short);
-    if (match) coords = { lat: match.lat, lng: match.lng };
+    if (match) {
+      coords = { lat: match.lat, lng: match.lng };
+      if (!resolvedSuburb && match.name && match.name.toLowerCase() !== 'perth') {
+        resolvedSuburb = match.name;
+      }
+    }
   }
   if (!coords) {
     const combinedLower = `${rawAddress} ${rawVenueName}`.toLowerCase();
     for (const suburb of SUBURBS_BY_LENGTH) {
       if (combinedLower.includes(suburb.name.toLowerCase())) {
         coords = { lat: suburb.lat, lng: suburb.lng };
+        if (!resolvedSuburb && suburb.name.toLowerCase() !== 'perth') {
+          resolvedSuburb = suburb.name;
+        }
         break;
       }
     }
@@ -266,6 +282,7 @@ export function resolveHumanitixLocation(item = {}) {
   return {
     venueName: rawVenueName || locality.long || rawAddress || 'Perth Venue',
     address: rawAddress || rawVenueName,
+    suburb: resolvedSuburb,
     coordinates: coords
   };
 }
@@ -391,7 +408,8 @@ export function mapHumanitixEventToListing(item, options = {}) {
     subcategory,
     venue_name: location.venueName,
     address: location.address,
-    coordinates: location.coordinates,
+    ...(location.suburb ? { suburb: location.suburb } : {}),
+    fallback_centroid: location.coordinates,
     recurrence: schedule.recurrence,
     start_date: schedule.start_date,
     end_date: schedule.end_date,

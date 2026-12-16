@@ -12,6 +12,7 @@ import { createVenueResolver } from './venue-resolver.js';
 import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
 import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import { createFirestoreAdapter } from './firestore-adapter.js';
+import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { createUrlVerifier } from './url-verifier.js';
 import { createStirlingCrawler } from './crawlers/stirling-crawler.js';
 import { createVisitPerthCrawler } from './crawlers/visit-perth-crawler.js';
@@ -335,23 +336,27 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   if (activeCrawlers.length > 0) {
     let nextIndex = 0;
     const workerCount = Math.min(concurrency, activeCrawlers.length);
-    const workers = Array.from({ length: workerCount }, async () => {
-      while (nextIndex < activeCrawlers.length) {
-        const idx = nextIndex++;
-        results[idx] = await executeCrawler({
-          crawler: activeCrawlers[idx],
-          urlVerifier,
-          venueResolver,
-          venuesCatalog,
-          organizersCatalog,
-          committer,
-          options,
-          logger
-        });
-      }
-    });
-    await Promise.all(workers);
-    await committer.flush();
+    try {
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIndex < activeCrawlers.length) {
+          const idx = nextIndex++;
+          results[idx] = await executeCrawler({
+            crawler: activeCrawlers[idx],
+            urlVerifier,
+            venueResolver,
+            venuesCatalog,
+            organizersCatalog,
+            committer,
+            options,
+            logger
+          });
+        }
+      });
+      await Promise.all(workers);
+      await committer.flush();
+    } finally {
+      await options.placesVenueLookup?.flushCache?.();
+    }
   }
 
   let totalRaw = 0;
@@ -474,6 +479,8 @@ export async function runDripSyncPersistence({
   dryRun = false,
   skipUrlVerification = true,
   geminiClient = null,
+  decisionClient = null,
+  placesVenueLookup = null,
   noLlm = false,
   logger = console
 }) {
@@ -509,6 +516,8 @@ export async function runDripSyncPersistence({
       minExpectedListings: 0,
       skipUrlVerification,
       geminiClient,
+      decisionClient,
+      placesVenueLookup,
       noLlm,
       logger
     }
@@ -579,6 +588,10 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         includeDlgsc
       });
 
+      const placesVenueLookup = options.placesVenueLookup !== undefined
+        ? options.placesVenueLookup
+        : createPlacesVenueLookupFromEnv(env, { logger: rtLogger });
+
       const runSummary = await runCrawlerHarness({
         crawlers,
         adapter,
@@ -588,6 +601,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
           concurrency,
           geminiClient,
           decisionClient,
+          placesVenueLookup,
           noLlm,
           logger: rtLogger
         }

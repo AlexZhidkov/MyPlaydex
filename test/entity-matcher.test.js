@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  isGenericVenueName,
   matchVenueCandidate,
+  matchVenueByAddress,
   matchVenueByNameOnly,
   matchOrganizerCandidate,
   reconcileListingWithCatalog,
@@ -273,4 +275,66 @@ test('Entity Matcher (ADR 0020): stripVenueSubSpace strips room/floor/studio qua
   const claremontBranch = matchVenueByNameOnly('ATI Martial Arts Claremont', multiBranchCatalog);
   assert.equal(claremontBranch.status, 'matched');
   assert.equal(claremontBranch.candidate.id, 'venue_ati_martial_arts_qd664e');
+});
+
+test('Entity Matcher: guards generic venue names, resolves ties safely, and matches by street address', () => {
+  assert.equal(isGenericVenueName('Community Centre'), true);
+  assert.equal(isGenericVenueName('Town Hall'), true);
+  assert.equal(isGenericVenueName('Recreation Centre'), true);
+  assert.equal(isGenericVenueName('Perth Venue'), true);
+  assert.equal(isGenericVenueName('Atwell Community Centre'), false);
+  assert.equal(isGenericVenueName('Loftus Community Centre'), false);
+
+  const communityCatalog = [
+    {
+      id: 'venue_atwell_community_centre',
+      name: 'Atwell Community Centre',
+      address: '9 Lombe Gardens, Atwell WA 6164, Australia',
+      coordinates: { lat: -32.1422, lng: 115.8622 },
+      geohash: 'qd63m4abc'
+    },
+    {
+      id: 'venue_loftus_community_centre',
+      name: 'Loftus Community Centre',
+      address: '99 Loftus Street, Leederville WA 6007, Australia',
+      coordinates: { lat: -31.9383, lng: 115.8442 },
+      geohash: 'qd66d4abc'
+    }
+  ];
+
+  // Generic "Community Centre" must never falsely match Atwell Community Centre
+  const genericMatch = matchVenueByNameOnly('Community Centre', communityCatalog);
+  assert.equal(genericMatch.status, 'unmatched');
+  assert.equal(genericMatch.candidate, null);
+
+  // filterCandidate selects the geographically consistent candidate even when another exists elsewhere
+  const filteredMatch = matchVenueByNameOnly('Community Centre', communityCatalog, {
+    filterCandidate: (v) => v.id === 'venue_loftus_community_centre'
+  });
+  assert.equal(filteredMatch.status, 'unmatched');
+
+  const multiClubCatalog = [
+    { id: 'venue_a', name: 'Perth North Squash Club', coordinates: { lat: -31.80, lng: 115.80 } },
+    { id: 'venue_b', name: 'Perth South Squash Club', coordinates: { lat: -32.10, lng: 115.85 } }
+  ];
+  const geoFiltered = matchVenueByNameOnly('Squash Club', multiClubCatalog, {
+    filterCandidate: (v) => v.coordinates.lat > -31.90
+  });
+  assert.equal(geoFiltered.status, 'uncertain');
+  assert.equal(geoFiltered.candidate.id, 'venue_a');
+
+  // Tied partial scores return unmatched instead of picking arbitrarily
+  const tiedMatch = matchVenueByNameOnly('Squash Club', multiClubCatalog);
+  assert.equal(tiedMatch.status, 'unmatched');
+  assert.equal(tiedMatch.candidate, null);
+
+  // Street address matching resolves Loftus Community Centre
+  const addressMatch = matchVenueByAddress('99 Loftus St, Leederville WA 6007', communityCatalog);
+  assert.equal(addressMatch.status, 'matched');
+  assert.equal(addressMatch.candidate.id, 'venue_loftus_community_centre');
+
+  // Bare suburb-only string must not match by address
+  const bareSuburb = matchVenueByAddress('Atwell WA 6164', communityCatalog);
+  assert.equal(bareSuburb.status, 'unmatched');
+  assert.equal(bareSuburb.candidate, null);
 });

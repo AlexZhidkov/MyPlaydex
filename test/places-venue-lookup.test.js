@@ -531,4 +531,79 @@ describe('On-Demand Google Places Venue Lookup (ADR 0020)', () => {
     assert.equal(transientStep, 3);
     assert.equal(transientWarnings.length, 2);
   });
+
+  it('guards generic names without street address, verifies street address on Place, and isolates cache keys by address', async () => {
+    assert.equal(isEligibleVenueLookupCandidate('Community Centre', {}), false);
+    assert.equal(isEligibleVenueLookupCandidate('Community Centre', { suburb: 'Leederville' }), false);
+    assert.equal(
+      isEligibleVenueLookupCandidate('Community Centre', { address: '99 Loftus St, Leederville WA 6007' }),
+      true
+    );
+
+    const loftusPlace = {
+      id: 'ChIJ_loftus',
+      displayName: { text: 'Loftus Community Centre' },
+      formattedAddress: '99 Loftus St, Leederville WA 6007, Australia',
+      location: { latitude: -31.9383, longitude: 115.8442 },
+      primaryType: 'community_center',
+      types: ['community_center'],
+      businessStatus: 'OPERATIONAL'
+    };
+    const atwellPlace = {
+      id: 'ChIJ_atwell',
+      displayName: { text: 'Atwell Community Centre' },
+      formattedAddress: '9 Lombe Gardens, Atwell WA 6164, Australia',
+      location: { latitude: -32.1422, longitude: 115.8622 },
+      primaryType: 'community_center',
+      types: ['community_center'],
+      businessStatus: 'OPERATIONAL'
+    };
+
+    assert.equal(
+      evaluatePlaceMatch('Community Centre', loftusPlace, { address: '99 Loftus St, Leederville WA 6007' }).plausible,
+      true
+    );
+    assert.equal(
+      evaluatePlaceMatch('Community Centre', atwellPlace, { address: '99 Loftus St, Leederville WA 6007' }).plausible,
+      false
+    );
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'places-generic-cache-'));
+    try {
+      const cachePath = path.join(tmpDir, 'cache.json');
+      const cache = createFileCacheStore(cachePath, { flushEvery: 1 });
+      let apiCalls = 0;
+      const lookup = createPlacesVenueLookup({
+        apiKey: 'test-key',
+        cacheStore: cache,
+        fetchFn: async (_url, init) => {
+          apiCalls += 1;
+          const q = JSON.parse(init.body).textQuery;
+          if (q.includes('99 Loftus St')) {
+            return { ok: true, json: async () => ({ places: [loftusPlace] }) };
+          }
+          return { ok: true, json: async () => ({ places: [atwellPlace] }) };
+        },
+        logger: { warn() {} }
+      });
+
+      const first = await lookup.lookupVenue({
+        venueName: 'Community Centre',
+        address: '99 Loftus St, Leederville WA 6007',
+        suburb: 'Leederville',
+        venuesCatalog: []
+      });
+      const second = await lookup.lookupVenue({
+        venueName: 'Community Centre',
+        address: '9 Lombe Gardens, Atwell WA 6164',
+        suburb: 'Atwell',
+        venuesCatalog: []
+      });
+      assert.equal(apiCalls, 2);
+      assert.equal(first.venue.google_place_id, 'ChIJ_loftus');
+      assert.equal(second.venue.google_place_id, 'ChIJ_atwell');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
