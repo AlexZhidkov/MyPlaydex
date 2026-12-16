@@ -611,15 +611,6 @@ export function createFirestoreAdapter(options = {}) {
       return scanCollection(venuesCollectionName, scanOptions);
     },
 
-    async scanListings(scanOptions = {}) {
-      const [activities, organizers, venues] = await Promise.all([
-        scanCollection(collectionName, scanOptions),
-        scanCollection(organizersCollectionName, scanOptions),
-        scanCollection(venuesCollectionName, scanOptions)
-      ]);
-      return [...activities, ...organizers, ...venues];
-    },
-
     batchUpdateActivityUrls(updates = []) {
       return batchUpdateUrls(updates, collectionName);
     },

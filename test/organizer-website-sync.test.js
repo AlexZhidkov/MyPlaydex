@@ -27,33 +27,27 @@ import {
   selectCanonicalOrganizerForSharedHost,
   selectDripOrganizerTargets
 } from '../src/organizer-website-sync.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 const okDnsLookup = async () => ({ address: '93.184.216.34', family: 4 });
 
 function createMemoryAdapter({ organizers = [], venues = [], activities = [] } = {}) {
+  const adapter = createMemoryFirestoreAdapter({ organizers, venues, activities });
   const upsertedBatches = [];
   const upsertedVenueBatches = [];
-  return {
-    upsertedBatches,
-    upsertedVenueBatches,
-    async scanOrganizers() {
-      return organizers;
-    },
-    async scanVenues() {
-      return venues;
-    },
-    async scanActivities() {
-      return activities;
-    },
-    async batchUpsertVenues(batch) {
-      upsertedVenueBatches.push(batch);
-      return { upserted: batch.length };
-    },
-    async batchUpsertActivities(items) {
-      upsertedBatches.push(items);
-      return { upserted: items.length };
-    }
+  const origUpsertActivities = adapter.batchUpsertActivities.bind(adapter);
+  const origUpsertVenues = adapter.batchUpsertVenues.bind(adapter);
+  adapter.upsertedBatches = upsertedBatches;
+  adapter.upsertedVenueBatches = upsertedVenueBatches;
+  adapter.batchUpsertActivities = async (items = []) => {
+    upsertedBatches.push(items);
+    return origUpsertActivities(items);
   };
+  adapter.batchUpsertVenues = async (batch = []) => {
+    upsertedVenueBatches.push(batch);
+    return origUpsertVenues(batch);
+  };
+  return adapter;
 }
 
 describe('Organizer Website Drip Sync (Issue #53)', () => {

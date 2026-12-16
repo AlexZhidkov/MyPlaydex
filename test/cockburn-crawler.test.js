@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 import {
   COCKBURN_CONFIG,
   COCKBURN_ENDPOINT,
@@ -367,13 +368,11 @@ test('Cockburn crawler integrates with runCrawlerHarness suburb centroid fallbac
   });
 
   let written = [];
-  const mockAdapter = {
-    async scanVenues() { return []; },
-    async scanOrganizers() { return []; },
-    async batchUpsertListings(items) {
-      written = items;
-      return { upserted: items.length };
-    }
+  const mockAdapter = createMemoryFirestoreAdapter();
+  const origUpsert = mockAdapter.batchUpsertActivities.bind(mockAdapter);
+  mockAdapter.batchUpsertActivities = async (items = []) => {
+    written = items;
+    return origUpsert(items);
   };
 
   const summary = await runCrawlerHarness({

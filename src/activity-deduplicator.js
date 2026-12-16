@@ -8,6 +8,11 @@
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { computeTokenSimilarity, tokenizeNormalized } from './entity-matcher.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
+import {
+  DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  reviewCatalogBorderlineDuplicates,
+  reviewIngestionBorderlineDuplicates
+} from './duplicate-activity-reviewer.js';
 import { mergeActivityDocuments, slugify } from './sanitizer.js';
 
 const SOURCE_PRIORITY = {
@@ -86,7 +91,7 @@ function normalizeSourceReference(ref = {}) {
  * @param {object} [activity={}]
  * @returns {Array<object>}
  */
-export function extractSourceReferences(activity = {}) {
+function extractSourceReferences(activity = {}) {
   const byKey = new Map();
   const existingSources = Array.isArray(activity.sources) ? activity.sources : [];
 
@@ -349,11 +354,8 @@ function resolveRemainingReviewReason(doc) {
   if (doc?.review_reason && doc.review_reason !== 'possible_duplicate') {
     return doc.review_reason;
   }
-  if (doc?.venue?.resolution_status === 'unmatched') return 'unmatched_venue';
-  if (doc?.venue?.resolution_status === 'fallback_centroid') return 'fallback_venue';
-  if (doc?.organizer?.resolution_status === 'unmatched') return 'unmatched_organizer';
-  if (doc?.organizer?.resolution_status === 'uncertain') return 'uncertain_organizer_match';
   if (isFallbackVenueOrCentroid({ ...doc, review_reason: null })) return 'unmatched_venue';
+  if (!doc?.organizer?.id) return 'unmatched_organizer';
   if (!doc?.schedule?.start_time) return 'missing_start_time';
   return null;
 }
@@ -365,7 +367,7 @@ function resolveRemainingReviewReason(doc) {
  * @param {object} doc
  * @returns {object}
  */
-export function clearPossibleDuplicateFlag(doc) {
+function clearPossibleDuplicateFlag(doc) {
   const next = {
     ...doc,
     duplicate_candidate_id: null,
@@ -546,7 +548,7 @@ function isCanonicalOrganizerMatch(a, b) {
   return true;
 }
 
-export function isSuppressedDuplicatePair(a, b) {
+function isSuppressedDuplicatePair(a, b) {
   const listA = Array.isArray(a?.not_duplicate_of) ? a.not_duplicate_of : [];
   const listB = Array.isArray(b?.not_duplicate_of) ? b.not_duplicate_of : [];
   if (listA.length === 0 && listB.length === 0) return false;
@@ -1067,7 +1069,7 @@ function flagBorderlineDoc(doc, candidate, dirtyIds, borderlinePairs) {
   return updatedDoc;
 }
 
-export function mergeClusterPair(survivor, doc) {
+function mergeClusterPair(survivor, doc) {
   const survivorCuratedCount = Array.isArray(survivor.curated_fields) ? survivor.curated_fields.length : 0;
   const docCuratedCount = Array.isArray(doc.curated_fields) ? doc.curated_fields.length : 0;
   const preferDocAsCuratedAnchor =
@@ -1102,7 +1104,7 @@ export function mergeClusterPair(survivor, doc) {
  * @param {Array<object>} [existingActivities=[]]
  * @returns {object} Deduplication plan with clusters, borderlinePairs, updates, deletes, and stats
  */
-export function compareActivitySurvivorOrder(a, b) {
+function compareActivitySurvivorOrder(a, b) {
   const aMs = toCreatedAtMillis(a?.created_at);
   const bMs = toCreatedAtMillis(b?.created_at);
   if (aMs !== bMs) return aMs < bMs ? -1 : 1;
@@ -1230,5 +1232,120 @@ export function planActivityDeduplication(existingActivities = []) {
       staleFlagsCleared,
       unchanged: catalog.length - dirtyIds.size
     }
+  };
+}
+
+const REVIEW_OPS = {
+  clearPossibleDuplicateFlag,
+  compareActivitySurvivorOrder,
+  extractSourceReferences,
+  isSuppressedDuplicatePair,
+  mergeClusterPair
+};
+
+/**
+ * Runs deterministic catalog deduplication followed by optional LLM borderline review.
+ *
+ * @param {object} [params={}]
+ * @returns {Promise<object>}
+ */
+export async function deduplicateCatalog({
+  existingActivities = [],
+  geminiClient = null,
+  noLlm = false,
+  recheck = false,
+  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  now = () => new Date().toISOString(),
+  logger = console
+} = {}) {
+  const basePlan = planActivityDeduplication(existingActivities);
+  const activeGeminiClient = noLlm ? null : geminiClient;
+  return reviewCatalogBorderlineDuplicates({
+    plan: basePlan,
+    activities: existingActivities,
+    geminiClient: activeGeminiClient,
+    recheck,
+    batchSize,
+    now,
+    logger,
+    ops: REVIEW_OPS
+  });
+}
+
+/**
+ * Runs deterministic ingestion deduplication followed by optional LLM borderline review,
+ * returning one uniform `merges` / `activitiesToUpsert` / `deleteIds` delta.
+ *
+ * @param {object} [params={}]
+ * @returns {Promise<object>}
+ */
+export async function deduplicateAndReviewIngestion({
+  incoming = [],
+  catalog = [],
+  persistedIds = [],
+  geminiClient = null,
+  noLlm = false,
+  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  now = () => new Date().toISOString(),
+  logger = console
+} = {}) {
+  const dedupResult = deduplicateActivities(incoming, catalog);
+  const reviewed = await reviewIngestionBorderlineDuplicates({
+    activitiesToUpsert: dedupResult.activitiesToUpsert,
+    catalog: dedupResult.catalog,
+    existingIds: persistedIds,
+    geminiClient,
+    noLlm,
+    batchSize,
+    now,
+    logger,
+    ops: REVIEW_OPS
+  });
+
+  return {
+    catalog: reviewed.catalog,
+    activitiesToUpsert: reviewed.activitiesToUpsert,
+    deleteIds: reviewed.activityIdsToDelete,
+    merges: [...dedupResult.merges, ...reviewed.merges],
+    stats: dedupResult.stats,
+    llmReview: reviewed.llmReview
+  };
+}
+
+/**
+ * Runs optional LLM borderline review over already-staged Activities (e.g. during committer flush),
+ * returning the same uniform `merges` / `activitiesToUpsert` / `deleteIds` delta.
+ *
+ * @param {object} [params={}]
+ * @returns {Promise<object>}
+ */
+export async function reviewStagedActivities({
+  stagedActivities = [],
+  catalog = [],
+  persistedIds = [],
+  geminiClient = null,
+  noLlm = false,
+  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  now = () => new Date().toISOString(),
+  logger = console
+} = {}) {
+  const reviewed = await reviewIngestionBorderlineDuplicates({
+    activitiesToUpsert: stagedActivities,
+    catalog,
+    existingIds: persistedIds,
+    geminiClient,
+    noLlm,
+    batchSize,
+    now,
+    logger,
+    ops: REVIEW_OPS
+  });
+
+  return {
+    catalog: reviewed.catalog,
+    activitiesToUpsert: reviewed.activitiesToUpsert,
+    deleteIds: reviewed.activityIdsToDelete,
+    merges: reviewed.merges,
+    llmReview: reviewed.llmReview
   };
 }

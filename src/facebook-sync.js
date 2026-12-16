@@ -801,6 +801,7 @@ export async function runFacebookSync({
   const committer = createActivityIngestionCommitter({
     activitiesCatalog: initialActivities,
     adapter,
+    venueResolver,
     geminiClient: geminiClient || options.geminiClient || null,
     noLlm: Boolean(options.noLlm),
     dryRun,
@@ -1010,10 +1011,6 @@ export async function runFacebookSync({
     if (!dryRun && clearedOrganizerIds.length > 0 && adapter?.batchClearOrganizerFacebook) {
       const clearRes = await adapter.batchClearOrganizerFacebook(clearedOrganizerIds);
       clearedTargets = clearRes?.updated ?? clearedOrganizerIds.length;
-    }
-    const createdVenues = venueResolver.getCreatedVenues();
-    if (!dryRun && createdVenues.length > 0 && adapter?.batchUpsertVenues) {
-      await adapter.batchUpsertVenues(createdVenues);
     }
     await cacheStore?.flush?.();
     await committer.flush();

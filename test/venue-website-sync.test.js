@@ -26,22 +26,18 @@ import {
   runVenueWebsiteSync,
   selectVenueSeeds
 } from '../src/venue-website-sync.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 function createMemoryAdapter({ venues = [], activities = [] } = {}) {
+  const adapter = createMemoryFirestoreAdapter({ venues, activities });
   const upsertedBatches = [];
-  return {
-    upsertedBatches,
-    async scanVenues() {
-      return venues;
-    },
-    async scanActivities() {
-      return activities;
-    },
-    async batchUpsertActivities(items) {
-      upsertedBatches.push(items);
-      return { upserted: items.length };
-    }
+  const origUpsert = adapter.batchUpsertActivities.bind(adapter);
+  adapter.upsertedBatches = upsertedBatches;
+  adapter.batchUpsertActivities = async (items = []) => {
+    upsertedBatches.push(items);
+    return origUpsert(items);
   };
+  return adapter;
 }
 
 function createSilentLogger() {

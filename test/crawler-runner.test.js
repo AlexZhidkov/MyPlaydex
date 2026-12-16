@@ -10,6 +10,7 @@ import { runCrawlerHarness, formatStepSummaryTable, writeStepSummary, getDefault
 const execFileAsync = promisify(execFile);
 import { createFirestoreAdapter } from '../src/firestore-adapter.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 test('Seam 4: runCrawlerHarness executes crawlers, sanitizes items, and batches to adapter', async () => {
   const mockCrawlerA = {
@@ -558,11 +559,7 @@ test('Seam 7: getDefaultCrawlers registers the 14 scheduled crawlers and exclude
 });
 
 test('Seam 7: runCrawlerHarness targets dlgsc, volleyball_wa, eventbrite, and meetup individually', async () => {
-  const mockAdapter = {
-    async batchUpsertActivities(items) {
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: true };
-    }
-  };
+  const mockAdapter = createMemoryFirestoreAdapter({ dryRun: true });
 
   const executed = [];
   const testCrawlers = [
@@ -700,21 +697,13 @@ test('Seam 4: runCrawlerHarness executes pre-write URL verification, degrades un
   ]);
 
   let upsertedActivities = [];
-  const mockAdapter = {
-    isDryRun() { return false; },
-    async getActivities(ids) {
-      const res = new Map();
-      for (const id of ids) {
-        if (existingStore.has(id)) {
-          res.set(id, existingStore.get(id));
-        }
-      }
-      return res;
-    },
-    async batchUpsertActivities(items) {
-      upsertedActivities = [...items];
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    }
+  const mockAdapter = createMemoryFirestoreAdapter({
+    activities: Array.from(existingStore.values())
+  });
+  const origUpsert = mockAdapter.batchUpsertActivities.bind(mockAdapter);
+  mockAdapter.batchUpsertActivities = async (items = []) => {
+    upsertedActivities = [...items];
+    return origUpsert(items);
   };
 
   const mockCrawler = {
@@ -1501,32 +1490,23 @@ test('Seam 4 (Issue #31): runCrawlerHarness suppresses standalone Organizer crea
     regions: new Map()
   };
 
-  const adapter = {
-    async loadCatalog() {
-      return {
-        venues: Array.from(store.venues.values()),
-        organizers: Array.from(store.organizers.values())
-      };
-    },
-    async batchUpsertListings(items) {
-      for (const item of items) {
-        store.activities.set(item.id, item);
-      }
-      return { upserted: items.length };
-    },
-    async batchUpsertOrganizers(organizers) {
-      for (const org of organizers) {
-        if (org?.id) store.organizers.set(org.id, org);
-      }
-      return { upserted: organizers.length };
-    },
-    async batchUpsertRegions(regions) {
-      for (const reg of regions) {
-        if (reg?.id) store.regions.set(reg.id, reg);
-      }
-      return { upserted: regions.length };
-    }
+  const adapter = createMemoryFirestoreAdapter({
+    venues: Array.from(store.venues.values())
+  });
+  const storeRef = {
+    venues: adapter.venues,
+    organizers: adapter.organizers,
+    activities: adapter.activities,
+    regions: adapter.regions
   };
+  adapter.loadCatalog = async () => ({
+    venues: Array.from(adapter.venues.values()),
+    organizers: Array.from(adapter.organizers.values())
+  });
+  // Keep `store` alias for downstream assertions
+  store.activities = storeRef.activities;
+  store.organizers = storeRef.organizers;
+  store.regions = storeRef.regions;
 
   const crawler = {
     name: 'eventbrite',
@@ -1602,26 +1582,17 @@ test('Seam 4 (Issue #35): runCrawlerHarness resolves 4-step Venue and coordinate
     ])
   };
 
-  const adapter = {
-    async scanVenues() {
-      return Array.from(store.venues.values());
-    },
-    async scanOrganizers() {
-      return [
-        {
-          id: 'org_city_of_stirling',
-          name: 'City of Stirling',
-          coordinates: { lat: -31.8942, lng: 115.7571 }
-        }
-      ];
-    },
-    async batchUpsertListings(listings) {
-      for (const item of listings) {
-        store.activities.set(item.id, item);
+  const adapter = createMemoryFirestoreAdapter({
+    venues: Array.from(store.venues.values()),
+    organizers: [
+      {
+        id: 'org_city_of_stirling',
+        name: 'City of Stirling',
+        coordinates: { lat: -31.8942, lng: 115.7571 }
       }
-      return { upserted: listings.length };
-    }
-  };
+    ]
+  });
+  store.activities = adapter.activities;
 
   const lgaCentroid = { lat: -31.8942, lng: 115.7571 };
   const crawler = {
@@ -1766,20 +1737,31 @@ test('Seam 4 (Issue #35): runCrawlerHarness resolves 4-step Venue and coordinate
     }
   };
 
+  const orgAdapter = createMemoryFirestoreAdapter({
+    venues: Array.from(store.venues.values()),
+    organizers: [
+      {
+        id: 'org_city_of_stirling',
+        name: 'City of Stirling',
+        coordinates: { lat: -31.8942, lng: 115.7571 }
+      }
+    ]
+  });
+
   const orgSummary = await runCrawlerHarness({
     crawlers: [orgOnlyCrawler],
-    adapter,
+    adapter: orgAdapter,
     options: { skipUrlVerification: true }
   });
   assert.equal(orgSummary.successfulCrawlers, 1);
   assert.equal(orgSummary.totalValid, 1);
   assert.equal(orgSummary.totalInvalid, 0);
-  const step4Org = store.activities.get('org_fallback_step4_org');
+  const step4Org = orgAdapter.activities.get('org_fallback_step4_org');
   assert.equal(step4Org.venue.id, null);
   assert.deepEqual(step4Org.venue.coordinates, { lat: -31.8942, lng: 115.7571 });
   assert.equal(step4Org.needs_review, true);
   assert.equal(step4Org.review_reason, 'unmatched_venue');
-  assert.equal(store.activities.has('org_fallback_sydney_skip'), false);
+  assert.equal(orgAdapter.activities.has('org_fallback_sydney_skip'), false);
 });
 
 test('Issue #37: --crawler=councils runs all council-grouped crawlers and is selectable in crawler-harness.yml', async () => {
@@ -2011,17 +1993,17 @@ test('Issue #121: runCrawlerHarness preserves deterministic result order and sum
 
 test('Issue #121: runCrawlerHarness isolates fetch, zero-yield, schema-drift, and commit errors under concurrent execution', async () => {
   const persistedBySource = [];
-  const adapter = {
-    async batchUpsertListings(items) {
-      const source = items[0]?.source;
-      if (source === 'commit_fail') {
-        const err = new Error('Firestore batch write failed');
-        err.code = 'ERR_FIRESTORE_WRITE';
-        throw err;
-      }
-      persistedBySource.push(source);
-      return { upserted: items.length };
+  const adapter = createMemoryFirestoreAdapter();
+  const origUpsertActivities = adapter.batchUpsertActivities.bind(adapter);
+  adapter.batchUpsertActivities = async (items = []) => {
+    const source = items[0]?.source;
+    if (source === 'commit_fail') {
+      const err = new Error('Firestore batch write failed');
+      err.code = 'ERR_FIRESTORE_WRITE';
+      throw err;
     }
+    persistedBySource.push(source);
+    return origUpsertActivities(items);
   };
 
   const makeValid = (source, id) => ({
@@ -2183,34 +2165,21 @@ test('Issue #133: runCrawlerHarness resolves via createVenueResolver, keeps Plac
   ];
 
   const makeHarnessFixtures = () => {
-    const writtenDocs = new Map();
     const upsertedVenues = [];
-    const adapter = {
-      async scanVenues() {
-        return existingVenues;
+    const adapter = createMemoryFirestoreAdapter({ venues: existingVenues });
+    const origUpsertVenues = adapter.batchUpsertVenues.bind(adapter);
+    adapter.batchUpsertVenues = async (venues = []) => {
+      upsertedVenues.push(...venues);
+      return origUpsertVenues(venues);
+    };
+    const writtenDocs = {
+      has: (key) => {
+        const [col, id] = key.split('/');
+        return adapter[col]?.has(id) ?? false;
       },
-      async scanOrganizers() {
-        return [];
-      },
-      async scanActivities() {
-        return [];
-      },
-      async batchUpsertListings(listings) {
-        for (const item of listings) {
-          const col = item.id?.startsWith('org_') ? 'organizers' : 'activities';
-          writtenDocs.set(`${col}/${item.id}`, item);
-        }
-        return { upserted: listings.length };
-      },
-      async batchUpsertOrganizers(organizers) {
-        for (const org of organizers) {
-          if (org?.id) writtenDocs.set(`organizers/${org.id}`, org);
-        }
-        return { upserted: organizers.length };
-      },
-      async batchUpsertVenues(venues) {
-        upsertedVenues.push(...venues);
-        return { upserted: venues.length };
+      get: (key) => {
+        const [col, id] = key.split('/');
+        return adapter[col]?.get(id);
       }
     };
 

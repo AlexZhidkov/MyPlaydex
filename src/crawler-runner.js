@@ -324,6 +324,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
   const committer = createActivityIngestionCommitter({
     activitiesCatalog,
     adapter,
+    venueResolver,
     geminiClient: options.geminiClient || null,
     noLlm: Boolean(options.noLlm),
     logger
@@ -349,11 +350,7 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
       }
     });
     await Promise.all(workers);
-
-    const createdVenues = venueResolver.getCreatedVenues();
-    if (createdVenues.length > 0 && typeof adapter?.batchUpsertVenues === 'function') {
-      await adapter.batchUpsertVenues(createdVenues);
-    }
+    await committer.flush();
   }
 
   let totalRaw = 0;

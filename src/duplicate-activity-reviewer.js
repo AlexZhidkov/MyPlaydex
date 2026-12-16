@@ -6,13 +6,6 @@
  */
 
 import { mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
-import {
-  clearPossibleDuplicateFlag,
-  compareActivitySurvivorOrder,
-  extractSourceReferences,
-  isSuppressedDuplicatePair,
-  mergeClusterPair
-} from './activity-deduplicator.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
 export const DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE = 10;
@@ -225,14 +218,17 @@ function flagLowConfidencePair({ doc, candidate, verdict, reason, model, reviewe
   });
 }
 
-function applyDuplicateVerdict({ pairId, doc, candidate, confidence, reason, state }) {
-  const [survivor, redundant] = compareActivitySurvivorOrder(doc, candidate) <= 0
+function applyDuplicateVerdict({ pairId, doc, candidate, confidence, reason, state, ops }) {
+  const [survivor, redundant] = ops.compareActivitySurvivorOrder(doc, candidate) <= 0
     ? [doc, candidate]
     : [candidate, doc];
 
-  let merged = mergeClusterPair(survivor, redundant);
+  const survivorCurated = Array.isArray(survivor.curated_fields) ? survivor.curated_fields : [];
+  const survivorWasCurated = survivor.needs_review === false || survivorCurated.includes('organizer');
+
+  let merged = ops.mergeClusterPair(survivor, redundant);
   if (merged.review_reason === 'possible_duplicate' || merged.duplicate_candidate_id === redundant.id) {
-    merged = clearPossibleDuplicateFlag(merged);
+    merged = ops.clearPossibleDuplicateFlag(merged);
   }
 
   state.catalogById.set(survivor.id, merged);
@@ -241,6 +237,12 @@ function applyDuplicateVerdict({ pairId, doc, candidate, confidence, reason, sta
   state.updatesById.delete(redundant.id);
   state.deleteIds.add(redundant.id);
   state.mergedInto.set(redundant.id, survivor.id);
+  state.merges.push({
+    incomingId: redundant.id,
+    survivorId: survivor.id,
+    survivorWasCurated,
+    reason: 'llm_duplicate'
+  });
 
   state.llmClusters.push({
     survivorId: survivor.id,
@@ -249,7 +251,7 @@ function applyDuplicateVerdict({ pairId, doc, candidate, confidence, reason, sta
     primarySourceUrl: merged.source_url || null,
     verified: Boolean(merged.verified),
     recurrence: merged.schedule?.recurrence || 'none',
-    sources: merged.sources || extractSourceReferences(merged),
+    sources: merged.sources || ops.extractSourceReferences(merged),
     sourceKeys: merged.source_keys || [],
     resolvedByLlm: true
   });
@@ -267,9 +269,9 @@ function applyDuplicateVerdict({ pairId, doc, candidate, confidence, reason, sta
   });
 }
 
-function applyDistinctVerdict({ pairId, doc, candidate, confidence, reason, state }) {
+function applyDistinctVerdict({ pairId, doc, candidate, confidence, reason, state, ops }) {
   const clearedDoc = (doc.review_reason === 'possible_duplicate' || doc.duplicate_candidate_id === candidate.id)
-    ? clearPossibleDuplicateFlag(doc)
+    ? ops.clearPossibleDuplicateFlag(doc)
     : { ...doc, duplicate_review: null };
   clearedDoc.not_duplicate_of = mergeNotDuplicateIds(doc.not_duplicate_of, candidate.id, doc.id);
 
@@ -277,7 +279,7 @@ function applyDistinctVerdict({ pairId, doc, candidate, confidence, reason, stat
     candidate.duplicate_candidate_id === doc.id ||
     (candidate.review_reason === 'possible_duplicate' && !candidate.duplicate_candidate_id);
   const updatedCandidate = shouldClearCandidateFlag
-    ? clearPossibleDuplicateFlag(candidate)
+    ? ops.clearPossibleDuplicateFlag(candidate)
     : { ...candidate };
   updatedCandidate.not_duplicate_of = mergeNotDuplicateIds(candidate.not_duplicate_of, doc.id, candidate.id);
 
@@ -298,36 +300,9 @@ function applyDistinctVerdict({ pairId, doc, candidate, confidence, reason, stat
   });
 }
 
-/**
- * Runs a batched Gemini structured-JSON review pass over borderline `possible_duplicate`
- * pairs from a deduplication plan, applying tiered autonomy verdicts.
- *
- * @param {object} params
- * @param {object} params.plan - Output from `planActivityDeduplication`
- * @param {Array<object>} [params.activities=[]] - Original scanned /activities
- * @param {object|null} [params.geminiClient=null] - Gemini Flash client
- * @param {boolean} [params.recheck=false] - Re-evaluate pairs with persisted `duplicate_review`
- * @param {number} [params.batchSize=10] - Pairs per Gemini request
- * @param {Function} [params.now] - Returns ISO timestamp string
- * @param {object} [params.logger=console]
- * @returns {Promise<object>} Updated plan + `llmReview` summary
- */
-export async function reviewBorderlineDuplicatePairs({
-  plan,
-  activities = [],
-  geminiClient = null,
-  recheck = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
-  now = () => new Date().toISOString(),
-  logger = console
-} = {}) {
-  const baseBorderline = Array.isArray(plan?.borderlinePairs) ? plan.borderlinePairs : [];
-  const baseUpdates = Array.isArray(plan?.activitiesToUpdate) ? plan.activitiesToUpdate : [];
-  const baseDeletes = Array.isArray(plan?.activityIdsToDelete) ? plan.activityIdsToDelete : [];
-  const baseClusters = Array.isArray(plan?.clusters) ? plan.clusters : [];
-
-  const stats = {
-    candidates: baseBorderline.length,
+function createEmptyStats(candidatesCount = 0) {
+  return {
+    candidates: candidatesCount,
     evaluated: 0,
     batches: 0,
     failedBatches: 0,
@@ -337,10 +312,32 @@ export async function reviewBorderlineDuplicatePairs({
     flaggedForAdmin: 0,
     noVerdict: 0
   };
+}
 
-  if (!geminiClient || baseBorderline.length === 0) {
+/**
+ * Shared internal runner for batched Gemini structured-JSON review of borderline pairs.
+ */
+async function runBorderlineReviewPass({
+  borderlinePairs = [],
+  catalog = [],
+  initialUpdates = [],
+  initialDeletes = [],
+  geminiClient = null,
+  recheck = false,
+  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  now = () => new Date().toISOString(),
+  logger = console,
+  ops
+}) {
+  const stats = createEmptyStats(borderlinePairs.length);
+
+  if (!geminiClient || borderlinePairs.length === 0) {
     return {
-      ...plan,
+      updates: initialUpdates,
+      deleteIds: initialDeletes,
+      catalog,
+      llmClusters: [],
+      merges: [],
       llmReview: {
         enabled: Boolean(geminiClient),
         model: geminiClient?.model || null,
@@ -354,21 +351,22 @@ export async function reviewBorderlineDuplicatePairs({
   }
 
   const catalogById = new Map();
-  for (const act of activities) {
+  for (const act of catalog) {
     if (act?.id) catalogById.set(act.id, { ...act });
   }
-  for (const upd of baseUpdates) {
+  for (const upd of initialUpdates) {
     if (upd?.id) catalogById.set(upd.id, { ...upd });
   }
-  for (const delId of baseDeletes) {
+  for (const delId of initialDeletes) {
     catalogById.delete(delId);
   }
 
   const state = {
     catalogById,
-    updatesById: new Map(baseUpdates.filter(u => u?.id).map(u => [u.id, { ...u }])),
-    deleteIds: new Set(baseDeletes),
+    updatesById: new Map(initialUpdates.filter(u => u?.id).map(u => [u.id, { ...u }])),
+    deleteIds: new Set(initialDeletes),
     mergedInto: new Map(),
+    merges: [],
     llmClusters: [],
     stats
   };
@@ -387,7 +385,7 @@ export async function reviewBorderlineDuplicatePairs({
   const eligiblePairs = [];
   const seenUnorderedPairs = new Set();
 
-  for (const pair of baseBorderline) {
+  for (const pair of borderlinePairs) {
     const activityId = pair?.activityId;
     const candidateId = pair?.candidateId;
     if (!activityId || !candidateId || activityId === candidateId) continue;
@@ -398,7 +396,7 @@ export async function reviewBorderlineDuplicatePairs({
 
     const doc = state.catalogById.get(activityId);
     const candidate = state.catalogById.get(candidateId);
-    if (!doc || !candidate || isSuppressedDuplicatePair(doc, candidate)) continue;
+    if (!doc || !candidate || ops.isSuppressedDuplicatePair(doc, candidate)) continue;
 
     const pairId = buildDuplicatePairId(activityId, candidateId);
     if (!recheck && hasExistingDuplicateReview(doc, candidate, activityId, candidateId)) {
@@ -499,61 +497,53 @@ export async function reviewBorderlineDuplicatePairs({
           (confidence !== 'high' && confidence !== 'medium' && confidence !== 'low')
         ) {
           stats.noVerdict += 1;
-        pairResults.push(buildPairResult({ pairId: pair.pairId, doc, candidate, action: 'no_verdict' }));
-        continue;
-      }
+          pairResults.push(buildPairResult({ pairId: pair.pairId, doc, candidate, action: 'no_verdict' }));
+          continue;
+        }
 
-      stats.evaluated += 1;
+        stats.evaluated += 1;
 
-      if (confidence === 'low') {
-        pairResults.push(flagLowConfidencePair({
-          doc,
-          candidate,
-          verdict,
-          reason,
-          model: geminiClient.model,
-          reviewedAt,
-          state
-        }));
-      } else if (verdict === 'duplicate') {
-        pairResults.push(applyDuplicateVerdict({
-          pairId: pair.pairId,
-          doc,
-          candidate,
-          confidence,
-          reason,
-          state
-        }));
-      } else {
-        pairResults.push(applyDistinctVerdict({
-          pairId: pair.pairId,
-          doc,
-          candidate,
-          confidence,
-          reason,
-          state
-        }));
+        if (confidence === 'low') {
+          pairResults.push(flagLowConfidencePair({
+            doc,
+            candidate,
+            verdict,
+            reason,
+            model: geminiClient.model,
+            reviewedAt,
+            state
+          }));
+        } else if (verdict === 'duplicate') {
+          pairResults.push(applyDuplicateVerdict({
+            pairId: pair.pairId,
+            doc,
+            candidate,
+            confidence,
+            reason,
+            state,
+            ops
+          }));
+        } else {
+          pairResults.push(applyDistinctVerdict({
+            pairId: pair.pairId,
+            doc,
+            candidate,
+            confidence,
+            reason,
+            state,
+            ops
+          }));
+        }
       }
     }
   }
-  }
-
-  const finalClusters = [...baseClusters, ...state.llmClusters];
-  const finalUpdates = Array.from(state.updatesById.values());
-  const finalDeleteIds = Array.from(state.deleteIds);
 
   return {
-    ...plan,
-    clusters: finalClusters,
-    activitiesToUpdate: finalUpdates,
-    activityIdsToDelete: finalDeleteIds,
-    stats: {
-      ...(plan?.stats || {}),
-      clusters: finalClusters.length,
-      mergedDocuments: finalDeleteIds.length,
-      deletedDocuments: finalDeleteIds.length,
-      unchanged: Math.max(0, state.catalogById.size - state.updatesById.size)
-    },
+    updates: Array.from(state.updatesById.values()),
+    deleteIds: Array.from(state.deleteIds),
+    catalog: Array.from(state.catalogById.values()),
+    llmClusters: state.llmClusters,
+    merges: state.merges,
     llmReview: {
       enabled: true,
       model: geminiClient.model || null,
@@ -567,19 +557,57 @@ export async function reviewBorderlineDuplicatePairs({
 }
 
 /**
- * Runs an inline Gemini duplicate-review pass over newly flagged `possible_duplicate`
- * Activities at the end of an ingestion/sync pipeline, before Firestore writes.
- *
- * @param {object} [params={}]
- * @param {Array<object>} [params.activitiesToUpsert=[]]
- * @param {Array<object>} [params.catalog=[]]
- * @param {Set<string>|Array<string>} [params.existingIds=[]]
- * @param {object|null} [params.geminiClient=null]
- * @param {boolean} [params.noLlm=false]
- * @param {number} [params.batchSize=10]
- * @param {Function} [params.now]
- * @param {object} [params.logger=console]
- * @returns {Promise<{ activitiesToUpsert: Array<object>, activityIdsToDelete: Array<string>, catalog: Array<object>, llmReview: object }>}
+ * Internal catalog borderline review pass invoked by `deduplicateCatalog`.
+ */
+export async function reviewCatalogBorderlineDuplicates({
+  plan,
+  activities = [],
+  geminiClient = null,
+  recheck = false,
+  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  now = () => new Date().toISOString(),
+  logger = console,
+  ops
+} = {}) {
+  const baseBorderline = Array.isArray(plan?.borderlinePairs) ? plan.borderlinePairs : [];
+  const baseUpdates = Array.isArray(plan?.activitiesToUpdate) ? plan.activitiesToUpdate : [];
+  const baseDeletes = Array.isArray(plan?.activityIdsToDelete) ? plan.activityIdsToDelete : [];
+  const baseClusters = Array.isArray(plan?.clusters) ? plan.clusters : [];
+
+  const result = await runBorderlineReviewPass({
+    borderlinePairs: baseBorderline,
+    catalog: activities,
+    initialUpdates: baseUpdates,
+    initialDeletes: baseDeletes,
+    geminiClient,
+    recheck,
+    batchSize,
+    now,
+    logger,
+    ops
+  });
+
+  const finalClusters = [...baseClusters, ...result.llmClusters];
+
+  return {
+    ...plan,
+    clusters: finalClusters,
+    activitiesToUpdate: result.updates,
+    activityIdsToDelete: result.deleteIds,
+    stats: {
+      ...(plan?.stats || {}),
+      clusters: finalClusters.length,
+      mergedDocuments: result.deleteIds.length,
+      deletedDocuments: result.deleteIds.length,
+      unchanged: Math.max(0, result.catalog.length - result.updates.length)
+    },
+    llmReview: result.llmReview
+  };
+}
+
+/**
+ * Internal ingestion borderline review pass invoked by `deduplicateAndReviewIngestion`
+ * and `reviewStagedActivities`.
  */
 export async function reviewIngestionBorderlineDuplicates({
   activitiesToUpsert = [],
@@ -589,7 +617,8 @@ export async function reviewIngestionBorderlineDuplicates({
   noLlm = false,
   batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
   now = () => new Date().toISOString(),
-  logger = console
+  logger = console,
+  ops
 } = {}) {
   const catalogById = new Map();
   for (const doc of catalog) {
@@ -622,48 +651,26 @@ export async function reviewIngestionBorderlineDuplicates({
       ? geminiClient
       : null;
 
+  const result = await runBorderlineReviewPass({
+    borderlinePairs,
+    catalog,
+    geminiClient: activeClient,
+    recheck: false,
+    batchSize,
+    now,
+    logger,
+    ops
+  });
+
   if (!activeClient || borderlinePairs.length === 0) {
     return {
       activitiesToUpsert,
       activityIdsToDelete: [],
       catalog,
-      llmReview: {
-        enabled: Boolean(activeClient),
-        model: activeClient?.model || null,
-        circuitBreakerTripped: false,
-        circuitBreakerReason: null,
-        pairResults: [],
-        errors: [],
-        stats: {
-          candidates: borderlinePairs.length,
-          evaluated: 0,
-          batches: 0,
-          failedBatches: 0,
-          skippedExistingReview: 0,
-          merged: 0,
-          markedDistinct: 0,
-          flaggedForAdmin: 0,
-          noVerdict: 0
-        }
-      }
+      merges: [],
+      llmReview: result.llmReview
     };
   }
-
-  const reviewedPlan = await reviewBorderlineDuplicatePairs({
-    plan: {
-      borderlinePairs,
-      activitiesToUpdate: [],
-      activityIdsToDelete: [],
-      clusters: [],
-      stats: {}
-    },
-    activities: catalog,
-    geminiClient: activeClient,
-    recheck: false,
-    batchSize,
-    now,
-    logger
-  });
 
   const nextUpsertMap = new Map(
     activitiesToUpsert.filter(doc => doc?.id).map(doc => [doc.id, doc])
@@ -672,21 +679,21 @@ export async function reviewIngestionBorderlineDuplicates({
     catalog.filter(doc => doc?.id).map(doc => [doc.id, doc])
   );
 
-  for (const delId of reviewedPlan.activityIdsToDelete || []) {
+  for (const delId of result.deleteIds) {
     nextUpsertMap.delete(delId);
     nextCatalogMap.delete(delId);
   }
 
-  for (const updatedDoc of reviewedPlan.activitiesToUpdate || []) {
+  for (const updatedDoc of result.updates) {
     if (!updatedDoc?.id) continue;
     nextUpsertMap.set(updatedDoc.id, updatedDoc);
     nextCatalogMap.set(updatedDoc.id, updatedDoc);
   }
 
   const existingIdSet = existingIds instanceof Set ? existingIds : new Set(existingIds);
-  const activityIdsToDelete = (reviewedPlan.activityIdsToDelete || []).filter(id => existingIdSet.has(id));
+  const activityIdsToDelete = result.deleteIds.filter(id => existingIdSet.has(id));
 
-  const llmStats = reviewedPlan.llmReview?.stats || {};
+  const llmStats = result.llmReview?.stats || {};
   if ((llmStats.candidates ?? 0) > 0) {
     logger?.log?.(
       `[Dedupe LLM] Reviewed ${llmStats.evaluated ?? 0}/${llmStats.candidates} borderline pair(s): merged=${llmStats.merged ?? 0}, distinct=${llmStats.markedDistinct ?? 0}, admin=${llmStats.flaggedForAdmin ?? 0}, failedBatches=${llmStats.failedBatches ?? 0}`
@@ -697,6 +704,7 @@ export async function reviewIngestionBorderlineDuplicates({
     activitiesToUpsert: Array.from(nextUpsertMap.values()),
     activityIdsToDelete,
     catalog: Array.from(nextCatalogMap.values()),
-    llmReview: reviewedPlan.llmReview
+    merges: result.merges,
+    llmReview: result.llmReview
   };
 }

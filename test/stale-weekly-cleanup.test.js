@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { createFileCacheStore } from '../src/file-cache.js';
 import { buildDeterministicSourceId } from '../src/web-activity-extractor.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 import {
   reconcileStaleWeeklyActivities,
   runOrganizerWebsiteSync
@@ -307,21 +308,14 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
     };
 
     const appliedBatches = [];
-    const adapter = {
-      async scanOrganizers() { return organizers; },
-      async scanVenues() { return []; },
-      async scanActivities() { return existingActivities; },
-      async batchApplyActivityDeduplication(payload) {
-        appliedBatches.push(payload);
-        return {
-          updated: payload.updates.length,
-          deleted: payload.deleteIds.length,
-          failed: 0,
-          batches: 1,
-          errors: [],
-          dryRun: false
-        };
-      }
+    const adapter = createMemoryFirestoreAdapter({
+      organizers,
+      activities: existingActivities
+    });
+    const origApply = adapter.batchApplyActivityDeduplication.bind(adapter);
+    adapter.batchApplyActivityDeduplication = async (payload) => {
+      appliedBatches.push(payload);
+      return origApply(payload);
     };
 
     const drySummary = await runOrganizerWebsiteSync({
@@ -355,7 +349,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
     assert.equal(applySummary.prunedCount, 1);
     assert.equal(appliedBatches.length, 1);
     assert.deepEqual(appliedBatches[0].deleteIds, ['organizer_website_stale_single']);
-    const prunedUpdate = appliedBatches[0].updates.find(u => u.id === 'council_multi_1');
+    const prunedUpdate = adapter.activities.get('council_multi_1');
     assert.ok(prunedUpdate);
     assert.deepEqual(prunedUpdate.source_keys, ['council_multi_1']);
   });
@@ -405,21 +399,14 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
     ];
 
     const appliedBatches = [];
-    const adapter = {
-      async scanOrganizers() { return organizers; },
-      async scanVenues() { return []; },
-      async scanActivities() { return existingActivities; },
-      async batchApplyActivityDeduplication(payload) {
-        appliedBatches.push(payload);
-        return {
-          updated: payload.updates.length,
-          deleted: payload.deleteIds.length,
-          failed: 0,
-          batches: 1,
-          errors: [],
-          dryRun: false
-        };
-      }
+    const adapter = createMemoryFirestoreAdapter({
+      organizers,
+      activities: existingActivities
+    });
+    const origApply = adapter.batchApplyActivityDeduplication.bind(adapter);
+    adapter.batchApplyActivityDeduplication = async (payload) => {
+      appliedBatches.push(payload);
+      return origApply(payload);
     };
 
     const pdfSeeds = [

@@ -1310,6 +1310,7 @@ export async function runOrganizerWebsiteSync({
   const committer = createActivityIngestionCommitter({
     activitiesCatalog,
     adapter,
+    venueResolver,
     persistSideEffectEntities: false,
     geminiClient,
     noLlm: Boolean(options.noLlm),
@@ -1322,16 +1323,11 @@ export async function runOrganizerWebsiteSync({
   });
   const createdVenues = venueResolver.getCreatedVenues();
   const upsertedCount = commitResult.upserted;
+  const upsertedVenuesCount = commitResult.upsertedVenues;
   const deletedCount = commitResult.deleted;
   const prunedCount = commitResult.pruned;
   const deleteIds = commitResult.deleteIds;
   const prunedIds = commitResult.prunedIds;
-  let upsertedVenuesCount = 0;
-
-  if (!dryRun && createdVenues.length > 0 && adapter?.batchUpsertVenues) {
-    const venueWriteRes = await adapter.batchUpsertVenues(createdVenues);
-    upsertedVenuesCount = venueWriteRes?.upserted ?? createdVenues.length;
-  }
 
   const {
     dnsDeadDomains,

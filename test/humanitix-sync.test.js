@@ -13,6 +13,7 @@ import {
   runHumanitixSync
 } from '../src/humanitix-sync.js';
 import { HUMANITIX_API_SEARCH_URL } from '../src/crawlers/humanitix-crawler.js';
+import { createMemoryFirestoreAdapter as createMemoryAdapter } from './helpers/memory-firestore-adapter.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 function makeRawEvent(overrides = {}) {
@@ -67,26 +68,6 @@ function buildHumanitixHtml(initialEvents, stateKey = 'sk-1') {
       }
     }
   })}</script></body></html>`;
-}
-
-function createMemoryAdapter() {
-  const activities = new Map();
-  const organizers = new Map();
-  return {
-    activities,
-    organizers,
-    async getAllVenues() { return []; },
-    async getAllOrganizers() { return []; },
-    async batchUpsertActivities(items) {
-      for (const item of items) {
-        activities.set(item.id, item);
-      }
-      return { upserted: items.length };
-    },
-    async upsertOrganizer(org) {
-      organizers.set(org.id, org);
-    }
-  };
 }
 
 test('Humanitix Sync CLI: parseCliArgs applies defaults and parses drip flags', () => {

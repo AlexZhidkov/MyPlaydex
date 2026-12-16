@@ -13,6 +13,7 @@ import {
   parseCliArgs,
   runEventbriteSync
 } from '../src/eventbrite-sync.js';
+import { createMemoryFirestoreAdapter as createMemoryAdapter } from './helpers/memory-firestore-adapter.js';
 import { getDefaultCrawlers } from '../src/crawler-runner.js';
 
 function buildEventbriteHtml(events, pageCount = 1) {
@@ -32,26 +33,6 @@ function buildEventbriteHtml(events, pageCount = 1) {
       </body>
     </html>
   `;
-}
-
-function createMemoryAdapter() {
-  const activities = new Map();
-  const organizers = new Map();
-  return {
-    activities,
-    organizers,
-    async getAllVenues() { return []; },
-    async getAllOrganizers() { return []; },
-    async batchUpsertActivities(items) {
-      for (const item of items) {
-        activities.set(item.id, item);
-      }
-      return { upserted: items.length };
-    },
-    async upsertOrganizer(org) {
-      organizers.set(org.id, org);
-    }
-  };
 }
 
 test('Eventbrite Sync CLI: parseCliArgs applies defaults and parses drip flags', () => {

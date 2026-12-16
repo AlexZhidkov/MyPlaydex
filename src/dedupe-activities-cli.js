@@ -6,10 +6,9 @@
  */
 
 import { pathToFileURL } from 'node:url';
-import { planActivityDeduplication } from './activity-deduplicator.js';
+import { deduplicateCatalog } from './activity-deduplicator.js';
 import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import { resolveCliLogger } from './crawler-reporter.js';
-import { reviewBorderlineDuplicatePairs } from './duplicate-activity-reviewer.js';
 import { DEFAULT_GEMINI_FLASH_MODEL } from './gemini-flash-client.js';
 
 /**
@@ -155,12 +154,10 @@ export async function runActivityDeduplication({
     ? await adapter.scanActivities()
     : [];
 
-  const basePlan = planActivityDeduplication(activities);
-  const activeGeminiClient = noLlm ? null : geminiClient;
-  const plan = await reviewBorderlineDuplicatePairs({
-    plan: basePlan,
-    activities,
-    geminiClient: activeGeminiClient,
+  const plan = await deduplicateCatalog({
+    existingActivities: activities,
+    geminiClient,
+    noLlm,
     recheck,
     logger
   });

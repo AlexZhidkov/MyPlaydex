@@ -9,6 +9,7 @@ import {
   runActivityDeduplication
 } from '../src/dedupe-activities-cli.js';
 import { createFirestoreAdapter } from '../src/firestore-adapter.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 function makeActivity(overrides = {}) {
   return {
@@ -48,27 +49,14 @@ function makeActivity(overrides = {}) {
 }
 
 function createMockAdapter(activities, { dryRun = false } = {}) {
+  const adapter = createMemoryFirestoreAdapter({ activities, dryRun });
   const commits = [];
-  return {
-    commits,
-    adapter: {
-      isDryRun: () => dryRun,
-      async scanActivities() {
-        return activities.map(a => ({ ...a }));
-      },
-      async batchApplyActivityDeduplication(payload) {
-        commits.push(payload);
-        return {
-          updated: payload.updates.length,
-          deleted: payload.deleteIds.length,
-          failed: 0,
-          batches: 1,
-          errors: [],
-          dryRun
-        };
-      }
-    }
+  const origApply = adapter.batchApplyActivityDeduplication.bind(adapter);
+  adapter.batchApplyActivityDeduplication = async (payload) => {
+    commits.push(payload);
+    return origApply(payload);
   };
+  return { adapter, commits };
 }
 
 function createInMemoryFirestoreDb(initialActivities) {

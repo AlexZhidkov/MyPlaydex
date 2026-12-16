@@ -4,6 +4,7 @@ import { deduplicateActivities, getSourcePriority, mergeMatchedActivities, planA
 import { runCrawlerHarness } from '../src/crawler-runner.js';
 import { runFacebookSync } from '../src/facebook-sync.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 function makeActivity(overrides = {}) {
   return {
@@ -444,27 +445,22 @@ test('Slice 7: runCrawlerHarness deduplicates across crawlers and existing /acti
     })
   ];
 
-  const adapter = {
-    async scanVenues() {
-      return [
-        {
-          id: 'venue_bendat_123',
-          name: 'Bendat Basketball Centre',
-          coordinates: { lat: -31.9465, lng: 115.7924 },
-          geohash: 'qd66h1234'
-        }
-      ];
-    },
-    async scanOrganizers() {
-      return [{ id: 'org_perth_hoops', name: 'Perth Hoops' }];
-    },
-    async scanActivities() {
-      return existingActivities;
-    },
-    async batchUpsertListings(items) {
-      upsertedBatches.push(items);
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    }
+  const adapter = createMemoryFirestoreAdapter({
+    venues: [
+      {
+        id: 'venue_bendat_123',
+        name: 'Bendat Basketball Centre',
+        coordinates: { lat: -31.9465, lng: 115.7924 },
+        geohash: 'qd66h1234'
+      }
+    ],
+    organizers: [{ id: 'org_perth_hoops', name: 'Perth Hoops' }],
+    activities: existingActivities
+  });
+  const origUpsertActivities = adapter.batchUpsertActivities.bind(adapter);
+  adapter.batchUpsertActivities = async (items = []) => {
+    upsertedBatches.push(items);
+    return origUpsertActivities(items);
   };
 
   const crawlers = [
@@ -526,27 +522,22 @@ test('Slice 8: runFacebookSync deduplicates incoming Facebook Activities against
     })
   ];
 
-  const adapter = {
-    async scanVenues() {
-      return [
-        {
-          id: 'venue_bendat_123',
-          name: 'Bendat Basketball Centre',
-          coordinates: { lat: -31.9465, lng: 115.7924 },
-          geohash: 'qd66h1234'
-        }
-      ];
-    },
-    async scanOrganizers() {
-      return [{ id: 'org_perth_hoops', name: 'Perth Hoops' }];
-    },
-    async scanActivities() {
-      return existingActivities;
-    },
-    async batchUpsertActivities(items) {
-      upsertedBatches.push(items);
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    }
+  const adapter = createMemoryFirestoreAdapter({
+    venues: [
+      {
+        id: 'venue_bendat_123',
+        name: 'Bendat Basketball Centre',
+        coordinates: { lat: -31.9465, lng: 115.7924 },
+        geohash: 'qd66h1234'
+      }
+    ],
+    organizers: [{ id: 'org_perth_hoops', name: 'Perth Hoops' }],
+    activities: existingActivities
+  });
+  const origUpsertActivities = adapter.batchUpsertActivities.bind(adapter);
+  adapter.batchUpsertActivities = async (items = []) => {
+    upsertedBatches.push(items);
+    return origUpsertActivities(items);
   };
 
   const jsonLdHtml = `

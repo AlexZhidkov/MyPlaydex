@@ -1,42 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createActivityIngestionCommitter } from '../src/activity-ingestion-committer.js';
-
-function createInMemoryAdapter() {
-  const activities = [];
-  const listings = [];
-  const organizers = [];
-  const regions = [];
-  const deletions = [];
-
-  return {
-    activities,
-    listings,
-    organizers,
-    regions,
-    deletions,
-    async batchUpsertActivities(items = []) {
-      activities.push(...items);
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    },
-    async batchUpsertListings(items = []) {
-      listings.push(...items);
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    },
-    async batchUpsertOrganizers(items = []) {
-      organizers.push(...items);
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    },
-    async batchUpsertRegions(items = []) {
-      regions.push(...items);
-      return { total: items.length, upserted: items.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    },
-    async batchApplyActivityDeduplication({ updates = [], deleteIds = [] } = {}) {
-      deletions.push(...deleteIds);
-      return { updated: updates.length, deleted: deleteIds.length, failed: 0, batches: 1, errors: [], dryRun: false };
-    }
-  };
-}
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 function makeActivity(overrides = {}) {
   return {
@@ -73,7 +38,7 @@ function makeActivity(overrides = {}) {
 
 describe('createActivityIngestionCommitter', () => {
   it('deduplicates against catalog, extracts side-effect Organizers/Regions, and suppresses curated Organizer overwrites on merge', async () => {
-    const adapter = createInMemoryAdapter();
+    const adapter = createMemoryFirestoreAdapter();
     const existingCurated = makeActivity({
       id: 'act_existing',
       title: 'Morning Social Tennis',
@@ -116,19 +81,19 @@ describe('createActivityIngestionCommitter', () => {
     });
 
     assert.equal(res.upserted, 2);
-    assert.equal(adapter.activities.length, 2);
-    assert.ok(adapter.activities.some(a => a.id === 'act_existing'));
-    assert.ok(adapter.activities.some(a => a.id === 'act_distinct'));
+    assert.equal(adapter.activities.size, 2);
+    assert.ok(adapter.activities.has('act_existing'));
+    assert.ok(adapter.activities.has('act_distinct'));
 
     // Side-effect Organizer from the curated survivor's merge must be suppressed,
     // while the distinct Activity's Organizer and Region are persisted.
-    assert.deepEqual(adapter.organizers.map(o => o.id), ['org_badminton']);
-    assert.ok(adapter.regions.length >= 1);
-    assert.equal(adapter.regions[0].id, 'perth');
+    assert.deepEqual(Array.from(adapter.organizers.keys()), ['org_badminton']);
+    assert.ok(adapter.regions.size >= 1);
+    assert.ok(adapter.regions.has('perth'));
   });
 
   it('honors explicit canonicalEntitiesByActivityId overrides (including organizer: null)', async () => {
-    const adapter = createInMemoryAdapter();
+    const adapter = createMemoryFirestoreAdapter();
     const act = makeActivity({
       id: 'act_unattributed',
       organizer: { id: 'org_fallback', name: 'Fallback Org' }
@@ -149,13 +114,13 @@ describe('createActivityIngestionCommitter', () => {
       canonicalEntitiesByActivityId
     });
 
-    assert.equal(adapter.activities.length, 1);
-    assert.equal(adapter.organizers.length, 0);
-    assert.deepEqual(adapter.regions.map(r => r.id), ['reg_greater_perth']);
+    assert.equal(adapter.activities.size, 1);
+    assert.equal(adapter.organizers.size, 0);
+    assert.deepEqual(Array.from(adapter.regions.keys()), ['reg_greater_perth']);
   });
 
   it('runs inline LLM duplicate review: merges, deletes persisted redundant ID, and transfers/suppresses Organizer', async () => {
-    const adapter = createInMemoryAdapter();
+    const adapter = createMemoryFirestoreAdapter();
     const existing = makeActivity({
       id: 'act_survivor',
       title: 'Sunday Pickleball Social',
@@ -213,15 +178,18 @@ describe('createActivityIngestionCommitter', () => {
     });
 
     assert.equal(res.deleteIds.length, 0);
-    assert.equal(adapter.deletions.length, 0);
-    assert.equal(adapter.activities.length, 1);
-    assert.equal(adapter.activities[0].id, 'act_survivor');
-    assert.equal(adapter.organizers.length, 0);
+    assert.equal(
+      adapter.calls.filter(c => c.method === 'batchApplyActivityDeduplication').length,
+      0
+    );
+    assert.equal(adapter.activities.size, 1);
+    assert.ok(adapter.activities.has('act_survivor'));
+    assert.equal(adapter.organizers.size, 0);
     assert.equal(committer.getStats().llmDuplicateReview.merged, 1);
   });
 
   it('serializes concurrent commit() calls and persists nonActivityItems via batchUpsertListings', async () => {
-    const adapter = createInMemoryAdapter();
+    const adapter = createMemoryFirestoreAdapter();
     const committer = createActivityIngestionCommitter({
       adapter,
       noLlm: true,
@@ -236,7 +204,7 @@ describe('createActivityIngestionCommitter', () => {
       source_key: 'eventbrite:c2',
       source_url: 'https://eventbrite.com.au/e/2'
     });
-    const orgListing = { id: 'org_standalone', name: 'Standalone Club', listing_type: 'organizer' };
+    const orgListing = { id: 'org_standalone', name: 'Standalone Club', type: 'organizer' };
 
     const [r1, r2] = await Promise.all([
       committer.commit({ activities: [act1], nonActivityItems: [orgListing] }),
@@ -245,13 +213,16 @@ describe('createActivityIngestionCommitter', () => {
 
     assert.equal(r1.upserted, 2);
     assert.equal(r2.upserted, 1);
-    assert.equal(adapter.listings.length, 2);
-    assert.equal(adapter.activities.length, 1);
+    const listingCalls = adapter.calls.filter(c => c.method === 'batchUpsertListings');
+    assert.equal(listingCalls.length, 1);
+    assert.equal(listingCalls[0].args.length, 2);
+    assert.equal(adapter.activities.size, 1);
+    assert.ok(adapter.organizers.has('org_standalone'));
     assert.equal(committer.getCatalog().length, 1);
   });
 
   it('supports buffered stage() and flush() with autoFlushSize and dryRun', async () => {
-    const adapter = createInMemoryAdapter();
+    const adapter = createMemoryFirestoreAdapter();
     const committer = createActivityIngestionCommitter({
       adapter,
       noLlm: true,
@@ -266,12 +237,12 @@ describe('createActivityIngestionCommitter', () => {
     await committer.flush();
 
     assert.equal(committer.getCommittedActivities().length, 3);
-    assert.equal(adapter.activities.length, 0);
+    assert.equal(adapter.activities.size, 0);
     assert.equal(committer.getStats().upsertedCount, 0);
   });
 
   it('reconciles stale weekly Activities without clobbering freshly upserted IDs', async () => {
-    const adapter = createInMemoryAdapter();
+    const adapter = createMemoryFirestoreAdapter();
     const staleSingle = makeActivity({
       id: 'organizer_website_stale_weekly',
       title: 'Old Weekly Pilates',
@@ -317,8 +288,58 @@ describe('createActivityIngestionCommitter', () => {
     });
 
     assert.deepEqual(res.deleteIds, ['organizer_website_stale_weekly']);
-    assert.deepEqual(adapter.deletions, ['organizer_website_stale_weekly']);
-    assert.deepEqual(adapter.activities.map(a => a.id), ['organizer_website_fresh_weekly']);
+    const dedupCalls = adapter.calls.filter(c => c.method === 'batchApplyActivityDeduplication');
+    assert.deepEqual(dedupCalls.flatMap(c => c.args.deleteIds), ['organizer_website_stale_weekly']);
+    assert.deepEqual(Array.from(adapter.activities.keys()), ['organizer_website_fresh_weekly']);
     assert.deepEqual(committer.getCatalog().map(a => a.id), ['organizer_website_fresh_weekly']);
+  });
+
+  it('persists newly created Venues from venueResolver across commit() and flush(), deduplicated and dryRun-safe', async () => {
+    const adapter = createMemoryFirestoreAdapter();
+    const createdVenues = [
+      { id: 'venue_dojo_1', name: 'Perth Dojo', google_place_id: 'ChIJ_1', needs_review: true, review_reason: 'crawler_created' }
+    ];
+    const venueResolver = {
+      getCreatedVenues: () => [...createdVenues]
+    };
+
+    const committer = createActivityIngestionCommitter({
+      adapter,
+      venueResolver,
+      noLlm: true,
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    const firstCommit = await committer.commit({
+      activities: [makeActivity({ id: 'act_v1', title: 'Karate Beginners' })]
+    });
+    assert.equal(firstCommit.upsertedVenues, 1);
+    assert.equal(adapter.venues.size, 1);
+
+    // Repeating commit() with the same venue already in venueResolver must not re-upsert it
+    const secondCommit = await committer.commit({
+      activities: [makeActivity({ id: 'act_v2', title: 'Judo Beginners', source_key: 'council:act_v2', source_url: 'https://example.org/judo' })]
+    });
+    assert.equal(secondCommit.upsertedVenues, 0);
+
+    // Adding a second created venue and calling flush() (even with 0 staged activities) persists only the new one
+    createdVenues.push({ id: 'venue_dojo_2', name: 'Joondalup Dojo', google_place_id: 'ChIJ_2', needs_review: true, review_reason: 'crawler_created' });
+    const flushRes = await committer.flush();
+    assert.equal(flushRes.upsertedVenues, 1);
+    assert.deepEqual(Array.from(adapter.venues.keys()), ['venue_dojo_1', 'venue_dojo_2']);
+    assert.equal(committer.getStats().upsertedVenuesCount, 2);
+
+    // Dry-run must never write created Venues
+    const dryAdapter = createMemoryFirestoreAdapter();
+    const dryCommitter = createActivityIngestionCommitter({
+      adapter: dryAdapter,
+      venueResolver,
+      noLlm: true,
+      dryRun: true,
+      logger: { log() {}, warn() {}, error() {} }
+    });
+    const dryRes = await dryCommitter.flush();
+    assert.equal(dryRes.upsertedVenues, 0);
+    assert.equal(dryAdapter.venues.size, 0);
   });
 });

@@ -7,6 +7,7 @@ import {
 } from '../src/crawlers/visit-perth-crawler.js';
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { runCrawlerHarness, getDefaultCrawlers } from '../src/crawler-runner.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 const TEST_NOW = new Date('2026-11-01T08:00:00+08:00');
 
@@ -185,17 +186,16 @@ test('Visit Perth Crawler in runCrawlerHarness suppresses /organizers when unatt
 
   let writtenItems = [];
   let writtenOrganizers = [];
-  const mockAdapter = {
-    async scanVenues() { return []; },
-    async scanOrganizers() { return []; },
-    async batchUpsertListings(items) {
-      writtenItems = items;
-      return { upserted: items.length };
-    },
-    async batchUpsertOrganizers(organizers) {
-      writtenOrganizers = organizers;
-      return { upserted: organizers.length };
-    }
+  const mockAdapter = createMemoryFirestoreAdapter();
+  const origUpsertActivities = mockAdapter.batchUpsertActivities.bind(mockAdapter);
+  const origUpsertOrganizers = mockAdapter.batchUpsertOrganizers.bind(mockAdapter);
+  mockAdapter.batchUpsertActivities = async (items = []) => {
+    writtenItems = items;
+    return origUpsertActivities(items);
+  };
+  mockAdapter.batchUpsertOrganizers = async (organizers = []) => {
+    writtenOrganizers = organizers;
+    return origUpsertOrganizers(organizers);
   };
 
   const summary = await runCrawlerHarness({

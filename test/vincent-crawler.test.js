@@ -8,6 +8,7 @@ import {
 import { sanitizeActivity } from '../src/sanitizer.js';
 import { runCrawlerHarness, getDefaultCrawlers } from '../src/crawler-runner.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 const TEST_NOW = new Date('2026-11-01T08:00:00+08:00');
 
@@ -270,13 +271,11 @@ test('City of Vincent crawler integrates with runCrawlerHarness Venue/suburb/LGA
   });
 
   let written = [];
-  const adapter = {
-    async scanVenues() { return []; },
-    async scanOrganizers() { return []; },
-    async batchUpsertListings(items) {
-      written = items;
-      return { upserted: items.length };
-    }
+  const adapter = createMemoryFirestoreAdapter();
+  const origUpsert = adapter.batchUpsertActivities.bind(adapter);
+  adapter.batchUpsertActivities = async (items = []) => {
+    written = items;
+    return origUpsert(items);
   };
 
   const summary = await runCrawlerHarness({

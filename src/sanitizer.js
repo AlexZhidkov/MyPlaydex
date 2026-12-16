@@ -6,7 +6,7 @@
  */
 
 import { encodeGeohash } from './geohash.js';
-import { isGenericDirectoryFallbackUrl, normalizeFacebookUrl } from './url-utils.js';
+import { isGenericDirectoryFallbackUrl, resolveOrganizerFacebookUrl } from './url-utils.js';
 import {
   CANONICAL_CATEGORIES,
   computeActivityExpireAt,
@@ -21,7 +21,7 @@ function buildOrganizerContact(contactInput = {}, raw = {}, website = null) {
   return {
     email: contactInput?.email || raw.email || raw.organizer?.email || null,
     phone: contactInput?.phone || raw.phone || raw.organizer?.phone || null,
-    facebook: normalizeFacebookUrl(rawFacebook) || normalizeFacebookUrl(website)
+    facebook: resolveOrganizerFacebookUrl(rawFacebook) || resolveOrganizerFacebookUrl(website)
   };
 }
 

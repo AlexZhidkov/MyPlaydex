@@ -21,6 +21,7 @@ import {
 import { createFileCacheStore } from '../src/file-cache.js';
 import { deriveFacebookEventsTabUrl } from '../src/url-utils.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
+import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 describe('Facebook Public Events Sync CLI (Issue #20)', () => {
   const TEST_NOW = new Date('2026-12-01T10:00:00+08:00');
@@ -301,31 +302,30 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
 
     const upsertedBatches = [];
     const upsertedVenues = [];
-    const mockAdapter = {
-      async scanVenues() {
-        return [{
-          id: 'venue_bendat_qd66hx',
-          name: 'Bendat Basketball Centre',
-          coordinates: { lat: -31.9462, lng: 115.7924 },
-          geohash: 'qd66hx123',
-          google_place_id: 'ChIJ_bendat'
-        }];
-      },
-      async scanOrganizers() {
-        return [{
-          id: 'org_perth_redbacks',
-          name: 'Perth Redbacks',
-          coordinates: { lat: -31.9753, lng: 115.8978 },
-          contact: { facebook: 'https://www.facebook.com/perthredbacks' }
-        }];
-      },
-      async batchUpsertActivities(activities) {
-        upsertedBatches.push(activities);
-        return { upserted: activities.length };
-      },
-      async batchUpsertVenues(venues) {
-        upsertedVenues.push(venues);
-      }
+    const mockAdapter = createMemoryFirestoreAdapter({
+      venues: [{
+        id: 'venue_bendat_qd66hx',
+        name: 'Bendat Basketball Centre',
+        coordinates: { lat: -31.9462, lng: 115.7924 },
+        geohash: 'qd66hx123',
+        google_place_id: 'ChIJ_bendat'
+      }],
+      organizers: [{
+        id: 'org_perth_redbacks',
+        name: 'Perth Redbacks',
+        coordinates: { lat: -31.9753, lng: 115.8978 },
+        contact: { facebook: 'https://www.facebook.com/perthredbacks' }
+      }]
+    });
+    const origUpsertActivities = mockAdapter.batchUpsertActivities.bind(mockAdapter);
+    const origUpsertVenues = mockAdapter.batchUpsertVenues.bind(mockAdapter);
+    mockAdapter.batchUpsertActivities = async (activities = []) => {
+      upsertedBatches.push(activities);
+      return origUpsertActivities(activities);
+    };
+    mockAdapter.batchUpsertVenues = async (venues = []) => {
+      upsertedVenues.push(venues);
+      return origUpsertVenues(venues);
     };
 
     const result = await runFacebookSync({
@@ -467,36 +467,28 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
 
   it('Seam 4: runFacebookSync seeds from /organizers contact.facebook by default and respects --limit', async () => {
     const fetchedUrls = [];
-    const mockAdapter = {
-      async scanVenues() {
-        return [];
-      },
-      async scanOrganizers() {
-        return [
-          {
-            id: 'org_alpha',
-            name: 'Alpha Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/alphaclub' }
-          },
-          {
-            id: 'org_beta',
-            name: 'Beta Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/betaclub' }
-          },
-          {
-            id: 'org_no_fb',
-            name: 'No FB Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: null }
-          }
-        ];
-      },
-      async batchUpsertActivities(activities) {
-        return { upserted: activities.length };
-      }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      organizers: [
+        {
+          id: 'org_alpha',
+          name: 'Alpha Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/alphaclub' }
+        },
+        {
+          id: 'org_beta',
+          name: 'Beta Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/betaclub' }
+        },
+        {
+          id: 'org_no_fb',
+          name: 'No FB Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: null }
+        }
+      ]
+    });
 
     const res = await runFacebookSync({
       adapter: mockAdapter,
@@ -530,42 +522,34 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
 
   it('Seam 4 (Issue #21): runFacebookSync filters invalid contact.facebook URLs and filters by --organizer=<id>', async () => {
     const fetchedUrls = [];
-    const mockAdapter = {
-      async scanVenues() {
-        return [];
-      },
-      async scanOrganizers() {
-        return [
-          {
-            id: 'org_invalid_fb',
-            name: 'Invalid FB Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/login' }
-          },
-          {
-            id: 'org_ignored_deptlgsc',
-            name: 'KidSport Polluted Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/deptlgsc' }
-          },
-          {
-            id: 'org_alpha',
-            name: 'Alpha Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://m.facebook.com/alphaclub?fbclid=123' }
-          },
-          {
-            id: 'org_beta',
-            name: 'Beta Club',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/betaclub' }
-          }
-        ];
-      },
-      async batchUpsertActivities(activities) {
-        return { upserted: activities.length };
-      }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      organizers: [
+        {
+          id: 'org_invalid_fb',
+          name: 'Invalid FB Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/login' }
+        },
+        {
+          id: 'org_ignored_deptlgsc',
+          name: 'KidSport Polluted Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/deptlgsc' }
+        },
+        {
+          id: 'org_alpha',
+          name: 'Alpha Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://m.facebook.com/alphaclub?fbclid=123' }
+        },
+        {
+          id: 'org_beta',
+          name: 'Beta Club',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/betaclub' }
+        }
+      ]
+    });
 
     const makeFetch = () => async (url) => {
       fetchedUrls.push(url);
@@ -661,21 +645,15 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       throw new Error(`Unexpected URL: ${url}`);
     };
 
-    const mockAdapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() {
-        return [{
-          id: 'org_perth_vb',
-          name: 'Perth Volleyball',
-          subcategory: 'volleyball',
-          coordinates: { lat: -31.9505, lng: 115.8605 },
-          contact: { facebook: 'https://www.facebook.com/perthvolleyball' }
-        }];
-      },
-      async batchUpsertActivities(activities) {
-        return { upserted: activities.length };
-      }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      organizers: [{
+        id: 'org_perth_vb',
+        name: 'Perth Volleyball',
+        subcategory: 'volleyball',
+        coordinates: { lat: -31.9505, lng: 115.8605 },
+        contact: { facebook: 'https://www.facebook.com/perthvolleyball' }
+      }]
+    });
 
     const res = await runFacebookSync({
       adapter: mockAdapter,
@@ -741,27 +719,23 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       </head></html>
     `;
 
-    const mockAdapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() {
-        return [
-          {
-            id: 'org_perth_vb',
-            name: 'Perth Volleyball',
-            subcategory: 'volleyball',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/perthvolleyball' }
-          },
-          {
-            id: 'org_perth_redbacks',
-            name: 'Perth Redbacks',
-            subcategories: ['basketball'],
-            coordinates: { lat: -31.9753, lng: 115.8978 }
-          }
-        ];
-      },
-      async batchUpsertActivities(activities) { return { upserted: activities.length }; }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      organizers: [
+        {
+          id: 'org_perth_vb',
+          name: 'Perth Volleyball',
+          subcategory: 'volleyball',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/perthvolleyball' }
+        },
+        {
+          id: 'org_perth_redbacks',
+          name: 'Perth Redbacks',
+          subcategories: ['basketball'],
+          coordinates: { lat: -31.9753, lng: 115.8978 }
+        }
+      ]
+    });
 
     const res = await runFacebookSync({
       adapter: mockAdapter,
@@ -820,48 +794,43 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       </head></html>
     `;
 
-    const mockAdapter = {
-      async scanVenues() {
-        return [
-          {
-            id: 'venue_hall_north',
-            name: 'Community Sports Hall',
-            coordinates: { lat: -31.901, lng: 115.801 },
-            geohash: 'qd66n1111',
-            google_place_id: 'ChIJ_hall_1'
-          },
-          {
-            id: 'venue_hall_south',
-            name: 'Community Sports Hall',
-            coordinates: { lat: -32.011, lng: 115.851 },
-            geohash: 'qd66s2222',
-            google_place_id: 'ChIJ_hall_2'
-          },
-          {
-            id: 'venue_lords_subiaco',
-            name: 'Lords Recreation Centre Subiaco',
-            coordinates: { lat: -31.9445, lng: 115.8265 },
-            geohash: 'qd66h3333',
-            google_place_id: 'ChIJ_lords'
-          },
-          {
-            id: 'venue_robertson',
-            name: 'Robertson Park Tennis Centre',
-            coordinates: { lat: -31.9428, lng: 115.8601 },
-            geohash: 'qd66j4444',
-            google_place_id: 'ChIJ_robertson'
-          }
-        ];
-      },
-      async scanOrganizers() {
-        return [{
-          id: 'org_perth_redbacks',
-          name: 'Perth Redbacks',
-          coordinates: { lat: -31.9753, lng: 115.8978 }
-        }];
-      },
-      async batchUpsertActivities(activities) { return { upserted: activities.length }; }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      venues: [
+        {
+          id: 'venue_hall_north',
+          name: 'Community Sports Hall',
+          coordinates: { lat: -31.901, lng: 115.801 },
+          geohash: 'qd66n1111',
+          google_place_id: 'ChIJ_hall_1'
+        },
+        {
+          id: 'venue_hall_south',
+          name: 'Community Sports Hall',
+          coordinates: { lat: -32.011, lng: 115.851 },
+          geohash: 'qd66s2222',
+          google_place_id: 'ChIJ_hall_2'
+        },
+        {
+          id: 'venue_lords_subiaco',
+          name: 'Lords Recreation Centre Subiaco',
+          coordinates: { lat: -31.9445, lng: 115.8265 },
+          geohash: 'qd66h3333',
+          google_place_id: 'ChIJ_lords'
+        },
+        {
+          id: 'venue_robertson',
+          name: 'Robertson Park Tennis Centre',
+          coordinates: { lat: -31.9428, lng: 115.8601 },
+          geohash: 'qd66j4444',
+          google_place_id: 'ChIJ_robertson'
+        }
+      ],
+      organizers: [{
+        id: 'org_perth_redbacks',
+        name: 'Perth Redbacks',
+        coordinates: { lat: -31.9753, lng: 115.8978 }
+      }]
+    });
 
     const res = await runFacebookSync({
       adapter: mockAdapter,
@@ -903,28 +872,22 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
     const warnings = [];
     const logs = [];
 
-    const mockAdapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() {
-        return [
-          {
-            id: 'org_broken_fb',
-            name: 'Hunter Ballet Forte',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/hunter.balletforte' }
-          },
-          {
-            id: 'org_healthy_fb',
-            name: 'Perth Social Tennis',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/perthsocialtennis' }
-          }
-        ];
-      },
-      async batchUpsertActivities(activities) {
-        return { upserted: activities.length };
-      }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      organizers: [
+        {
+          id: 'org_broken_fb',
+          name: 'Hunter Ballet Forte',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/hunter.balletforte' }
+        },
+        {
+          id: 'org_healthy_fb',
+          name: 'Perth Social Tennis',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/perthsocialtennis' }
+        }
+      ]
+    });
 
     const mockFetch = async (url, init) => {
       fetchRequests.push({ url, headers: init?.headers || {} });
@@ -1424,46 +1387,40 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       throw new Error(`Unexpected URL: ${url}`);
     };
 
-    const mockAdapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() {
-        return [
-          {
-            id: 'org_page',
-            name: 'Page Org',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/pageok' }
-          },
-          {
-            id: 'org_group',
-            name: 'Group Org',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/groups/hoops' }
-          },
-          {
-            id: 'org_profile',
-            name: 'Profile Org',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/profile.php?id=998877' }
-          },
-          {
-            id: 'org_broken',
-            name: 'Broken Org',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/broken' }
-          },
-          {
-            id: 'org_events_home',
-            name: 'Events Home Org',
-            coordinates: { lat: -31.9505, lng: 115.8605 },
-            contact: { facebook: 'https://www.facebook.com/eventshomeorg' }
-          }
-        ];
-      },
-      async batchUpsertActivities(activities) {
-        return { upserted: activities.length };
-      }
-    };
+    const mockAdapter = createMemoryFirestoreAdapter({
+      organizers: [
+        {
+          id: 'org_page',
+          name: 'Page Org',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/pageok' }
+        },
+        {
+          id: 'org_group',
+          name: 'Group Org',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/groups/hoops' }
+        },
+        {
+          id: 'org_profile',
+          name: 'Profile Org',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/profile.php?id=998877' }
+        },
+        {
+          id: 'org_broken',
+          name: 'Broken Org',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/broken' }
+        },
+        {
+          id: 'org_events_home',
+          name: 'Events Home Org',
+          coordinates: { lat: -31.9505, lng: 115.8605 },
+          contact: { facebook: 'https://www.facebook.com/eventshomeorg' }
+        }
+      ]
+    });
 
     const res = await runFacebookSync({
       adapter: mockAdapter,
@@ -2531,15 +2488,15 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       { id: 'org_7', name: 'Org 7', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/org7' } }
     ];
 
+    const batchAdapter = createMemoryFirestoreAdapter({ organizers });
+    const origBatchUpsert = batchAdapter.batchUpsertActivities.bind(batchAdapter);
+    batchAdapter.batchUpsertActivities = async (batch = []) => {
+      upsertBatches.push(batch.map(a => a.id));
+      return origBatchUpsert(batch);
+    };
+
     const res = await runFacebookSync({
-      adapter: {
-        async scanVenues() { return []; },
-        async scanOrganizers() { return organizers; },
-        async batchUpsertActivities(batch) {
-          upsertBatches.push(batch.map(a => a.id));
-          return { upserted: batch.length };
-        }
-      },
+      adapter: batchAdapter,
       cacheStore,
       fetchFn: async (url) => {
         fetchCalls.push(url);
@@ -2911,14 +2868,11 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       { id: 'org_comet', name: 'Broken Comet Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/brokencomet' } },
       { id: 'org_healthy', name: 'Healthy Run Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/healthyrun' } }
     ];
-    const adapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() { return organizers; },
-      async batchUpsertActivities(items) { return { upserted: items.length }; },
-      async batchClearOrganizerFacebook(ids) {
-        clearedOrganizerIds.push(...ids);
-        return { total: ids.length, updated: ids.length, failed: 0, batches: 1, errors: [], dryRun: false };
-      }
+    const adapter = createMemoryFirestoreAdapter({ organizers });
+    const origClear = adapter.batchClearOrganizerFacebook.bind(adapter);
+    adapter.batchClearOrganizerFacebook = async (ids = []) => {
+      clearedOrganizerIds.push(...ids);
+      return origClear(ids);
     };
 
     const fetchFn = async (url) => {
@@ -3056,19 +3010,16 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
     let dormantHasRecovered = false;
     const clearedOrganizerIds = [];
     const fetchCalls = [];
-    const adapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() {
-        return [
-          { id: 'org_dormant', name: 'Dormant Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/dormantclub' } },
-          { id: 'org_active', name: 'Active Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/activeclub' } }
-        ];
-      },
-      async batchUpsertActivities(items) { return { upserted: items.length }; },
-      async batchClearOrganizerFacebook(ids) {
-        clearedOrganizerIds.push(...ids);
-        return { total: ids.length, updated: ids.length, failed: 0, batches: 1, errors: [], dryRun: false };
-      }
+    const adapter = createMemoryFirestoreAdapter({
+      organizers: [
+        { id: 'org_dormant', name: 'Dormant Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/dormantclub' } },
+        { id: 'org_active', name: 'Active Organizer', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/activeclub' } }
+      ]
+    });
+    const origClear = adapter.batchClearOrganizerFacebook.bind(adapter);
+    adapter.batchClearOrganizerFacebook = async (ids = []) => {
+      clearedOrganizerIds.push(...ids);
+      return origClear(ids);
     };
 
     const fetchFn = async (url) => {
@@ -3160,11 +3111,7 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       { id: 'org_profile', name: 'Profile Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/profile.php?id=556677' } },
       { id: 'org_broken_base', name: 'Broken Base Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/brokenbase' } }
     ];
-    const adapter = {
-      async scanVenues() { return []; },
-      async scanOrganizers() { return organizers; },
-      async batchUpsertActivities(items) { return { upserted: items.length }; }
-    };
+    const adapter = createMemoryFirestoreAdapter({ organizers });
 
     const fetchCalls = [];
     const fetchFn = async (url) => {
@@ -3340,30 +3287,25 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
 
     const makeAdapter = () => {
       const upsertedVenues = [];
-      return {
-        upsertedVenues,
-        async scanVenues() {
-          return venuesCatalog;
-        },
-        async scanOrganizers() {
-          return [
-            {
-              id: 'org_subiaco_tennis',
-              name: 'Subiaco Tennis Club',
-              google_place_id: 'ChIJ_subi_tennis',
-              coordinates: { lat: -31.9462, lng: 115.8234 },
-              contact: { facebook: 'https://www.facebook.com/subiacotennis' }
-            }
-          ];
-        },
-        async batchUpsertActivities(activities) {
-          return { upserted: activities.length };
-        },
-        async batchUpsertVenues(venues) {
-          upsertedVenues.push(...venues);
-          return { upserted: venues.length };
-        }
+      const adapter = createMemoryFirestoreAdapter({
+        venues: venuesCatalog,
+        organizers: [
+          {
+            id: 'org_subiaco_tennis',
+            name: 'Subiaco Tennis Club',
+            google_place_id: 'ChIJ_subi_tennis',
+            coordinates: { lat: -31.9462, lng: 115.8234 },
+            contact: { facebook: 'https://www.facebook.com/subiacotennis' }
+          }
+        ]
+      });
+      const origUpsertVenues = adapter.batchUpsertVenues.bind(adapter);
+      adapter.upsertedVenues = upsertedVenues;
+      adapter.batchUpsertVenues = async (venues = []) => {
+        upsertedVenues.push(...venues);
+        return origUpsertVenues(venues);
       };
+      return adapter;
     };
 
     const fetchFn = async (url) => {

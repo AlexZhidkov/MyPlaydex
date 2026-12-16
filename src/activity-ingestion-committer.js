@@ -5,8 +5,12 @@
  * reconciliation, serialized queueing, and Firestore batch persistence.
  */
 
-import { deduplicateActivities, reconcileStaleWeeklyActivities } from './activity-deduplicator.js';
-import { reviewIngestionBorderlineDuplicates } from './duplicate-activity-reviewer.js';
+import {
+  deduplicateActivities,
+  deduplicateAndReviewIngestion,
+  reconcileStaleWeeklyActivities,
+  reviewStagedActivities
+} from './activity-deduplicator.js';
 import { extractCanonicalEntities } from './sanitizer.js';
 
 function createEmptyLlmStats() {
@@ -47,12 +51,6 @@ function normalizeEntitiesMap(canonicalEntitiesByActivityId) {
   return map;
 }
 
-function isOrganizerCurated(doc) {
-  if (!doc) return false;
-  if (doc.needs_review === false) return true;
-  return Array.isArray(doc.curated_fields) && doc.curated_fields.includes('organizer');
-}
-
 function seedEntitiesForActivities(activities, explicitMap) {
   const result = new Map();
   for (const act of activities) {
@@ -80,31 +78,16 @@ function applyMergeEntityTransfers(entitiesById, merges = []) {
     const incomingEntities = merge.incomingId ? entitiesById.get(merge.incomingId) : null;
     const survivorEntities = entitiesById.get(merge.survivorId);
     const source = incomingEntities || survivorEntities;
-    if (!source) continue;
-
-    const next = {
-      organizer: merge.survivorWasCurated ? null : (source.organizer || null),
-      region: source.region || null
-    };
-    entitiesById.set(merge.survivorId, next);
-  }
-}
-
-function applyLlmMergeEntityTransfers(entitiesById, pairResults = [], reviewedActivities = []) {
-  const activityById = new Map(
-    reviewedActivities.filter(a => a?.id).map(a => [a.id, a])
-  );
-  for (const res of pairResults) {
-    if (res?.action !== 'merged' || !res.survivorId || !res.redundantId) continue;
-    const redundantEntities = entitiesById.get(res.redundantId);
-    if (!redundantEntities) continue;
-    const survivorDoc = activityById.get(res.survivorId);
-    const next = {
-      organizer: isOrganizerCurated(survivorDoc) ? null : (redundantEntities.organizer || null),
-      region: redundantEntities.region || null
-    };
-    entitiesById.set(res.survivorId, next);
-    entitiesById.delete(res.redundantId);
+    if (source) {
+      const next = {
+        organizer: merge.survivorWasCurated ? null : (source.organizer || null),
+        region: source.region || null
+      };
+      entitiesById.set(merge.survivorId, next);
+    }
+    if (merge.incomingId && merge.incomingId !== merge.survivorId) {
+      entitiesById.delete(merge.incomingId);
+    }
   }
 }
 
@@ -148,6 +131,7 @@ export function createActivityIngestionCommitter(options = {}) {
     activitiesCatalog = [],
     persistedActivityIds = null,
     adapter = null,
+    venueResolver = null,
     persistSideEffectEntities = true,
     geminiClient = null,
     noLlm = false,
@@ -167,8 +151,10 @@ export function createActivityIngestionCommitter(options = {}) {
       ? new Set(persistedActivityIds.filter(Boolean))
       : new Set(catalog.filter(a => a?.id).map(a => a.id));
 
+  const persistedVenueIds = new Set();
   const llmDuplicateReview = createEmptyLlmStats();
   let upsertedCount = 0;
+  let upsertedVenuesCount = 0;
   let deletedCount = 0;
   let prunedCount = 0;
 
@@ -183,110 +169,89 @@ export function createActivityIngestionCommitter(options = {}) {
   const pendingCanonicalEntities = new Map();
   const committedActivities = [];
 
+  function drainNewVenues(explicitVenues = []) {
+    const candidates = [
+      ...(venueResolver?.getCreatedVenues?.() || []),
+      ...(Array.isArray(explicitVenues) ? explicitVenues : [])
+    ];
+    const seen = new Map();
+    for (const venue of candidates) {
+      if (!venue?.id || persistedVenueIds.has(venue.id) || seen.has(venue.id)) continue;
+      seen.set(venue.id, venue);
+    }
+    return Array.from(seen.values());
+  }
+
   async function persistBatch({
     activitiesToWrite = [],
     nonActivityItems = [],
     sideEffectOrganizers = [],
     sideEffectRegions = [],
+    venuesToWrite = [],
     deleteIds = [],
     prunedActivitiesCount = 0
   }) {
-    let batchUpserted = 0;
-    let batchDeleted = 0;
-
     if (dryRun || !adapter) {
       return {
         upserted: 0,
+        upsertedVenues: 0,
         deleted: 0,
         pruned: 0
       };
     }
 
-    const combinedListings = [...activitiesToWrite, ...nonActivityItems];
-    const hasActivityUpsertMethod = typeof adapter.batchUpsertActivities === 'function'
-      || typeof adapter.batchUpsertListings === 'function';
+    let batchUpserted = 0;
+    let batchUpsertedVenues = 0;
+    let batchDeleted = 0;
 
-    if (
-      !hasActivityUpsertMethod &&
-      nonActivityItems.length === 0 &&
-      typeof adapter.batchApplyActivityDeduplication === 'function' &&
-      (activitiesToWrite.length > 0 || deleteIds.length > 0)
-    ) {
-      const dedupWriteRes = await adapter.batchApplyActivityDeduplication({
-        updates: activitiesToWrite,
+    if (nonActivityItems.length > 0) {
+      const combinedListings = [...activitiesToWrite, ...nonActivityItems];
+      const writeResult = await adapter.batchUpsertListings(combinedListings);
+      batchUpserted += writeResult?.upserted ?? combinedListings.length;
+    } else if (activitiesToWrite.length > 0) {
+      const writeResult = await adapter.batchUpsertActivities(activitiesToWrite);
+      batchUpserted += writeResult?.upserted ?? activitiesToWrite.length;
+    }
+
+    for (const act of activitiesToWrite) {
+      if (act?.id) persistedIds.add(act.id);
+    }
+
+    if (deleteIds.length > 0) {
+      const delResult = await adapter.batchApplyActivityDeduplication({
+        updates: [],
         deleteIds
       });
-      batchUpserted += dedupWriteRes?.updated ?? activitiesToWrite.length;
-      batchDeleted = dedupWriteRes?.deleted ?? deleteIds.length;
-      for (const act of activitiesToWrite) {
-        if (act?.id) persistedIds.add(act.id);
-      }
+      batchDeleted = delResult?.deleted ?? deleteIds.length;
       for (const delId of deleteIds) {
         persistedIds.delete(delId);
       }
-    } else {
-      if (combinedListings.length > 0) {
-        let writeResult = null;
-        if (nonActivityItems.length > 0 && typeof adapter.batchUpsertListings === 'function') {
-          writeResult = await adapter.batchUpsertListings(combinedListings);
-        } else if (activitiesToWrite.length > 0) {
-          if (typeof adapter.batchUpsertActivities === 'function') {
-            writeResult = await adapter.batchUpsertActivities(activitiesToWrite);
-          } else if (typeof adapter.batchUpsertListings === 'function') {
-            writeResult = await adapter.batchUpsertListings(activitiesToWrite);
-          }
-          if (nonActivityItems.length > 0 && typeof adapter.batchUpsertActivities === 'function') {
-            const nonActRes = await adapter.batchUpsertActivities(nonActivityItems);
-            batchUpserted += nonActRes?.upserted ?? nonActivityItems.length;
-          }
-        } else if (nonActivityItems.length > 0) {
-          if (typeof adapter.batchUpsertListings === 'function') {
-            writeResult = await adapter.batchUpsertListings(nonActivityItems);
-          } else if (typeof adapter.batchUpsertActivities === 'function') {
-            writeResult = await adapter.batchUpsertActivities(nonActivityItems);
-          }
-        }
-
-        if (writeResult) {
-          batchUpserted += writeResult.upserted ?? combinedListings.length;
-        }
-        for (const act of activitiesToWrite) {
-          if (act?.id) persistedIds.add(act.id);
-        }
-      }
-
-      if (deleteIds.length > 0) {
-        if (typeof adapter.batchApplyActivityDeduplication === 'function') {
-          const delResult = await adapter.batchApplyActivityDeduplication({
-            updates: [],
-            deleteIds
-          });
-          batchDeleted = delResult?.deleted ?? deleteIds.length;
-          for (const delId of deleteIds) {
-            persistedIds.delete(delId);
-          }
-        } else {
-          logger?.warn?.(
-            `[Ingestion Committer] Adapter lacks batchApplyActivityDeduplication; skipping ${deleteIds.length} deletion(s).`
-          );
-        }
-      }
     }
 
-    if (persistSideEffectEntities && sideEffectOrganizers.length > 0 && typeof adapter.batchUpsertOrganizers === 'function') {
+    if (persistSideEffectEntities && sideEffectOrganizers.length > 0) {
       await adapter.batchUpsertOrganizers(sideEffectOrganizers);
     }
 
-    if (persistSideEffectEntities && sideEffectRegions.length > 0 && typeof adapter.batchUpsertRegions === 'function') {
+    if (persistSideEffectEntities && sideEffectRegions.length > 0) {
       await adapter.batchUpsertRegions(sideEffectRegions);
     }
 
+    if (venuesToWrite.length > 0) {
+      const venueRes = await adapter.batchUpsertVenues(venuesToWrite);
+      batchUpsertedVenues = venueRes?.upserted ?? venuesToWrite.length;
+      for (const venue of venuesToWrite) {
+        if (venue?.id) persistedVenueIds.add(venue.id);
+      }
+    }
+
     upsertedCount += batchUpserted;
+    upsertedVenuesCount += batchUpsertedVenues;
     deletedCount += batchDeleted;
     prunedCount += prunedActivitiesCount;
 
     return {
       upserted: batchUpserted,
+      upsertedVenues: batchUpsertedVenues,
       deleted: batchDeleted,
       pruned: prunedActivitiesCount
     };
@@ -294,14 +259,15 @@ export function createActivityIngestionCommitter(options = {}) {
 
   /**
    * Deduplicates, runs inline LLM duplicate review, optionally reconciles stale weekly
-   * Activities, and persists Activities, non-Activity Listings, and side-effect entities.
+   * Activities, and persists Activities, non-Activity Listings, Venues, and side-effect entities.
    *
    * @param {object} [params={}]
-   * @returns {Promise<{ upserted: number, deleted: number, pruned: number, activitiesToUpsert: Array<object>, deleteIds: Array<string> }>}
+   * @returns {Promise<{ upserted: number, upsertedVenues: number, deleted: number, pruned: number, activitiesToUpsert: Array<object>, deleteIds: Array<string>, prunedIds: Array<string> }>}
    */
   function commit({
     activities = [],
     nonActivityItems = [],
+    venues = [],
     canonicalEntitiesByActivityId = null,
     staleWeeklyCleanUrlSourceKeys = null
   } = {}) {
@@ -313,13 +279,10 @@ export function createActivityIngestionCommitter(options = {}) {
       let llmDeleteIds = [];
 
       if (activities.length > 0) {
-        const dedupResult = deduplicateActivities(activities, catalog);
-        applyMergeEntityTransfers(entitiesById, dedupResult.merges);
-
-        const reviewed = await reviewIngestionBorderlineDuplicates({
-          activitiesToUpsert: dedupResult.activitiesToUpsert,
-          catalog: dedupResult.catalog,
-          existingIds: persistedIds,
+        const reviewed = await deduplicateAndReviewIngestion({
+          incoming: activities,
+          catalog,
+          persistedIds,
           geminiClient,
           noLlm: Boolean(noLlm),
           now,
@@ -328,13 +291,9 @@ export function createActivityIngestionCommitter(options = {}) {
 
         catalog = reviewed.catalog;
         reviewedActivities = reviewed.activitiesToUpsert;
-        llmDeleteIds = reviewed.activityIdsToDelete;
+        llmDeleteIds = reviewed.deleteIds;
 
-        applyLlmMergeEntityTransfers(
-          entitiesById,
-          reviewed.llmReview?.pairResults,
-          reviewedActivities
-        );
+        applyMergeEntityTransfers(entitiesById, reviewed.merges);
         accumulateLlmStats(llmDuplicateReview, reviewed.llmReview?.stats);
       }
 
@@ -365,12 +324,14 @@ export function createActivityIngestionCommitter(options = {}) {
 
       const activitiesToWrite = [...reviewedActivities, ...prunedToApply];
       const { organizers, regions } = collectSideEffectEntities(activitiesToWrite, entitiesById);
+      const venuesToWrite = drainNewVenues(venues);
 
       const persisted = await persistBatch({
         activitiesToWrite,
         nonActivityItems,
         sideEffectOrganizers: organizers,
         sideEffectRegions: regions,
+        venuesToWrite,
         deleteIds,
         prunedActivitiesCount: prunedToApply.length
       });
@@ -385,24 +346,30 @@ export function createActivityIngestionCommitter(options = {}) {
   }
 
   /**
-   * Flushes any buffered `stage()` Activities through LLM duplicate review and Firestore persistence.
+   * Flushes any buffered `stage()` Activities and newly created Venues through LLM duplicate
+   * review and Firestore persistence.
    *
-   * @returns {Promise<{ upserted: number, deleted: number, pruned: number }>}
+   * @returns {Promise<{ upserted: number, upsertedVenues: number, deleted: number, pruned: number }>}
    */
   function flush() {
     return enqueue(async () => {
+      const venuesToWrite = drainNewVenues();
+
       if (pendingStageBatch.length === 0) {
-        return { upserted: 0, deleted: 0, pruned: 0 };
+        if (venuesToWrite.length === 0) {
+          return { upserted: 0, upsertedVenues: 0, deleted: 0, pruned: 0 };
+        }
+        return persistBatch({ venuesToWrite });
       }
 
       const batch = pendingStageBatch.splice(0, pendingStageBatch.length);
       const batchEntities = new Map(pendingCanonicalEntities);
       pendingCanonicalEntities.clear();
 
-      const reviewed = await reviewIngestionBorderlineDuplicates({
-        activitiesToUpsert: batch,
+      const reviewed = await reviewStagedActivities({
+        stagedActivities: batch,
         catalog,
-        existingIds: persistedIds,
+        persistedIds,
         geminiClient,
         noLlm: Boolean(noLlm),
         now,
@@ -410,11 +377,7 @@ export function createActivityIngestionCommitter(options = {}) {
       });
 
       catalog = reviewed.catalog;
-      applyLlmMergeEntityTransfers(
-        batchEntities,
-        reviewed.llmReview?.pairResults,
-        reviewed.activitiesToUpsert
-      );
+      applyMergeEntityTransfers(batchEntities, reviewed.merges);
       accumulateLlmStats(llmDuplicateReview, reviewed.llmReview?.stats);
 
       const removedIds = new Set(
@@ -422,7 +385,7 @@ export function createActivityIngestionCommitter(options = {}) {
           .filter(item => item?.id && !reviewed.activitiesToUpsert.some(u => u.id === item.id))
           .map(item => item.id)
       );
-      for (const delId of reviewed.activityIdsToDelete) {
+      for (const delId of reviewed.deleteIds) {
         removedIds.add(delId);
       }
       if (removedIds.size > 0) {
@@ -445,7 +408,8 @@ export function createActivityIngestionCommitter(options = {}) {
         activitiesToWrite: reviewed.activitiesToUpsert,
         sideEffectOrganizers: organizers,
         sideEffectRegions: regions,
-        deleteIds: reviewed.activityIdsToDelete
+        venuesToWrite,
+        deleteIds: reviewed.deleteIds
       });
     });
   }
@@ -502,6 +466,7 @@ export function createActivityIngestionCommitter(options = {}) {
     getCommittedActivities: () => committedActivities,
     getStats: () => ({
       upsertedCount,
+      upsertedVenuesCount,
       deletedCount,
       prunedCount,
       llmDuplicateReview: { ...llmDuplicateReview }
