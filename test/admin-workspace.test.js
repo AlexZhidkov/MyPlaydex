@@ -252,9 +252,9 @@ test('createAdminFirestoreRepository.deleteListing deletes Activities, blocks re
 
   const repo = createAdminFirestoreRepository({ db: { name: 'mock-db' }, firestoreSdk });
 
-  // Activity deletes directly without querying linked activities
+  // Activity deletes and cascade-clears any referencing duplicate_candidate_id
   const actResult = await repo.deleteListing('activities', 'act_1');
-  assert.deepEqual(actResult, { deleted: true, blocked: false, linkedActivities: [] });
+  assert.deepEqual(actResult, { deleted: true, blocked: false, linkedActivities: [], clearedDuplicates: [] });
   assert.equal(deletedRefs.length, 1);
   assert.deepEqual(deletedRefs[0], { db: { name: 'mock-db' }, colName: 'activities', docId: 'act_1' });
 
@@ -1721,4 +1721,128 @@ test('applyListingApproved and applyDuplicateDismissed clear duplicateReview in 
   assert.equal(dismissedIn24h.duplicateCandidateId, null);
   assert.equal(dismissedIn24h.duplicateReview, null);
   assert.equal(dismissedIn24h.raw.duplicate_review, undefined);
+});
+
+test('createAdminFirestoreRepository.reconcileStaleDuplicateFlags and deleteListing cascade-clear with remaining-reason fallback', async () => {
+  const updates = [];
+  const deletedRefs = [];
+  const docsById = {
+    cand_alive: {
+      id: 'cand_alive',
+      title: 'Live Candidate',
+      needs_review: false
+    },
+    act_ref_fallback: {
+      id: 'act_ref_fallback',
+      title: 'U7 to U11 Training',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'cand_deleted',
+      duplicate_review: { verdict: 'duplicate', confidence: 'low', candidate_id: 'cand_deleted' },
+      venue: { id: 'venue_unmatched_1', name: 'Melville Roar', is_fallback: true },
+      organizer: { id: 'org_1', name: 'Org 1' },
+      schedule: { recurrence: 'weekly', day_of_week: 3, start_time: null }
+    },
+    act_ref_clean: {
+      id: 'act_ref_clean',
+      title: 'Clean Duplicate',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'cand_deleted',
+      venue: { id: 'venue_real', google_place_id: 'ChIJ_1', coordinates: { lat: -32.01, lng: 115.85 } },
+      organizer: { id: 'org_1', name: 'Org 1' },
+      schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:00' }
+    }
+  };
+
+  const firestoreSdk = {
+    collection(db, name) {
+      return { db, name };
+    },
+    documentId() {
+      return '__name__';
+    },
+    where(field, op, value) {
+      return { field, op, value };
+    },
+    query(colRef, constraint) {
+      return { colRef, constraint };
+    },
+    async getDocs(q) {
+      const { field, op, value } = q.constraint;
+      if (field === '__name__' && op === 'in') {
+        return {
+          docs: value
+            .filter((id) => docsById[id])
+            .map((id) => ({ id, data: () => docsById[id] }))
+        };
+      }
+      if (field === 'duplicate_candidate_id' && op === '==') {
+        return {
+          docs: Object.entries(docsById)
+            .filter(([, doc]) => doc.duplicate_candidate_id === value)
+            .map(([id, doc]) => ({ id, data: () => doc }))
+        };
+      }
+      return { docs: [] };
+    },
+    doc(db, colName, docId) {
+      return { db, colName, docId };
+    },
+    async updateDoc(docRef, payload) {
+      updates.push({ docId: docRef.docId, payload });
+    },
+    async deleteDoc(docRef) {
+      deletedRefs.push(docRef.docId);
+      delete docsById[docRef.docId];
+    },
+    deleteField() {
+      return { __type: 'deleteField' };
+    },
+    serverTimestamp() {
+      return { __type: 'serverTimestamp' };
+    }
+  };
+
+  const repo = createAdminFirestoreRepository({ db: { name: 'mock-db' }, firestoreSdk });
+
+  const unreviewed = [
+    normalizeListingDoc('activities', 'act_ref_fallback', docsById.act_ref_fallback),
+    normalizeListingDoc('activities', 'act_ref_clean', docsById.act_ref_clean),
+    normalizeListingDoc('activities', 'act_ref_alive', {
+      id: 'act_ref_alive',
+      title: 'Still Valid Duplicate',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'cand_alive'
+    })
+  ];
+
+  const reconciled = await repo.reconcileStaleDuplicateFlags(unreviewed);
+  assert.equal(reconciled.clearedListings.length, 2);
+  assert.equal(reconciled.unreviewed.some((item) => item.docId === 'act_ref_clean'), false);
+  const fallbackUpdated = reconciled.unreviewed.find((item) => item.docId === 'act_ref_fallback');
+  assert.equal(fallbackUpdated.needsReview, true);
+  assert.equal(fallbackUpdated.reviewReason, 'unmatched_venue');
+  assert.equal(fallbackUpdated.duplicateCandidateId, null);
+  assert.equal(reconciled.unreviewed.some((item) => item.docId === 'act_ref_alive'), true);
+  assert.equal(updates.length, 2);
+
+  // Now test deleteListing cascade-clearing when cand_alive is deleted while act_ref_alive points to it
+  docsById.act_ref_alive = {
+    id: 'act_ref_alive',
+    title: 'Still Valid Duplicate',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'cand_alive',
+    venue: { id: 'venue_real', google_place_id: 'ChIJ_1', coordinates: { lat: -32.01, lng: 115.85 } },
+    organizer: { id: 'org_1', name: 'Org 1' },
+    schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:00' }
+  };
+  const delResult = await repo.deleteListing('activities', 'cand_alive');
+  assert.deepEqual(deletedRefs, ['cand_alive']);
+  assert.equal(delResult.clearedDuplicates.length, 1);
+  assert.equal(delResult.clearedDuplicates[0].docId, 'act_ref_alive');
+  assert.equal(delResult.clearedDuplicates[0].needsReview, false);
+  assert.equal(delResult.clearedDuplicates[0].duplicateCandidateId, null);
 });

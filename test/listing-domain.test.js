@@ -9,7 +9,10 @@ import {
   computeScheduleDayOfWeek,
   normalizeCuratedFields,
   mergeCuratedFields,
-  isValidHttpUrl
+  isValidHttpUrl,
+  isFallbackVenueOrCentroid,
+  resolveRemainingReviewReason,
+  clearPossibleDuplicateFlag
 } from '../public/shared/listing-domain.js';
 
 test('listing-domain exposes canonical constants', () => {
@@ -73,4 +76,74 @@ test('isValidHttpUrl accepts http/https URLs and rejects invalid or non-http sch
   assert.equal(isValidHttpUrl('not a url'), false);
   assert.equal(isValidHttpUrl(''), false);
   assert.equal(isValidHttpUrl(null), false);
+});
+
+test('isFallbackVenueOrCentroid detects unmatched venues and suburb centroids', () => {
+  assert.equal(isFallbackVenueOrCentroid({ review_reason: 'unmatched_venue' }), true);
+  assert.equal(isFallbackVenueOrCentroid({ venue: { is_fallback: true, id: 'v1' } }), true);
+  assert.equal(isFallbackVenueOrCentroid({ venue: { id: 'venue_unmatched_123' } }), true);
+  assert.equal(
+    isFallbackVenueOrCentroid({
+      venue: { id: 'v_suburb', coordinates: { lat: -31.9526, lng: 115.861 } }
+    }),
+    true
+  );
+  assert.equal(
+    isFallbackVenueOrCentroid({
+      venue: {
+        id: 'v_real',
+        google_place_id: 'ChIJ123',
+        coordinates: { lat: -31.9526, lng: 115.861 }
+      },
+      organizer: { id: 'org_1' },
+      schedule: { start_time: '18:00' }
+    }),
+    false
+  );
+});
+
+test('resolveRemainingReviewReason and clearPossibleDuplicateFlag preserve remaining reasons', () => {
+  const withFallbackVenueAndMissingTime = {
+    id: 'act_1',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'act_2',
+    duplicate_review: { verdict: 'duplicate', confidence: 'low' },
+    venue: { id: 'venue_unmatched_a', is_fallback: true },
+    organizer: { id: 'org_1' },
+    schedule: { start_time: null }
+  };
+
+  assert.equal(resolveRemainingReviewReason(withFallbackVenueAndMissingTime), 'unmatched_venue');
+  const clearedWithFallback = clearPossibleDuplicateFlag(withFallbackVenueAndMissingTime);
+  assert.equal(clearedWithFallback.needs_review, true);
+  assert.equal(clearedWithFallback.review_reason, 'unmatched_venue');
+  assert.equal(clearedWithFallback.duplicate_candidate_id, null);
+  assert.equal(clearedWithFallback.duplicate_review, null);
+
+  const missingTimeOnly = {
+    id: 'act_3',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'act_4',
+    venue: { id: 'v_real', google_place_id: 'ChIJ1', coordinates: { lat: -32.01, lng: 115.85 } },
+    organizer: { id: 'org_1' },
+    schedule: { start_time: '' }
+  };
+  assert.equal(resolveRemainingReviewReason(missingTimeOnly), 'missing_start_time');
+  assert.equal(clearPossibleDuplicateFlag(missingTimeOnly).review_reason, 'missing_start_time');
+
+  const cleanActivity = {
+    id: 'act_5',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'act_6',
+    venue: { id: 'v_real', google_place_id: 'ChIJ1', coordinates: { lat: -32.01, lng: 115.85 } },
+    organizer: { id: 'org_1' },
+    schedule: { start_time: '09:00' }
+  };
+  assert.equal(resolveRemainingReviewReason(cleanActivity), null);
+  const clearedClean = clearPossibleDuplicateFlag(cleanActivity);
+  assert.equal(clearedClean.needs_review, false);
+  assert.equal(clearedClean.review_reason, null);
 });

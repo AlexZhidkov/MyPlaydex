@@ -390,4 +390,74 @@ describe('createActivityIngestionCommitter', () => {
     assert.equal(second.activitiesToUpsert[0].category, 'business');
     assert.equal(committer2.getStats().classification.reused, 1);
   });
+
+  it('clears dangling possible_duplicate flags on stale weekly pruning and TTL-orphaned catalog entries', async () => {
+    const staleWeekly = makeActivity({
+      id: 'organizer_website_stale_1',
+      source: 'organizer_website',
+      source_id: 'stale_1',
+      source_key: 'organizer_website:stale_1',
+      source_url: 'https://organizer.org/sessions',
+      raw_source_url: 'https://organizer.org/sessions',
+      title: 'Old Wednesday Session',
+      schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:00' }
+    });
+    const survivingReferencingStale = makeActivity({
+      id: 'organizer_website_surv_2',
+      source: 'organizer_website',
+      source_id: 'surv_2',
+      source_key: 'organizer_website:surv_2',
+      source_url: 'https://organizer.org/sessions',
+      raw_source_url: 'https://organizer.org/sessions',
+      title: 'U7 to U11 Training',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'organizer_website_stale_1',
+      duplicate_review: { verdict: 'duplicate', confidence: 'low', candidate_id: 'organizer_website_stale_1' },
+      venue: { id: 'venue_unmatched_1', name: 'Melville Oval', is_fallback: true },
+      schedule: { recurrence: 'weekly', day_of_week: 3, start_time: null }
+    });
+    const orphanedByTtl = makeActivity({
+      id: 'eb_ttl_orphan_3',
+      source: 'eventbrite',
+      source_id: 'ttl_orphan_3',
+      title: 'Saturday Run',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'eb_expired_gone',
+      schedule: { recurrence: 'weekly', day_of_week: 6, start_time: '08:00' }
+    });
+
+    const adapter = createMemoryFirestoreAdapter({
+      activities: [staleWeekly, survivingReferencingStale, orphanedByTtl]
+    });
+    const committer = createActivityIngestionCommitter({
+      activitiesCatalog: [staleWeekly, survivingReferencingStale, orphanedByTtl],
+      adapter,
+      noLlm: true
+    });
+
+    // Re-crawl https://organizer.org/sessions with only survivingReferencingStale present
+    const cleanMap = new Map([
+      ['https://organizer.org/sessions', new Set([survivingReferencingStale.source_key])]
+    ]);
+
+    const res = await committer.commit({
+      activities: [survivingReferencingStale],
+      staleWeeklyCleanUrlSourceKeys: cleanMap
+    });
+
+    assert.equal(res.deleted, 1);
+    assert.equal(adapter.activities.has('organizer_website_stale_1'), false);
+
+    const updatedSurv = adapter.activities.get('organizer_website_surv_2');
+    assert.equal(updatedSurv.needs_review, true);
+    assert.equal(updatedSurv.review_reason, 'unmatched_venue');
+    assert.equal(updatedSurv.duplicate_candidate_id, null);
+
+    const updatedOrphan = adapter.activities.get('eb_ttl_orphan_3');
+    assert.equal(updatedOrphan.needs_review, false);
+    assert.equal(updatedOrphan.review_reason, null);
+    assert.equal(updatedOrphan.duplicate_candidate_id, null);
+  });
 });

@@ -721,15 +721,78 @@ export function applyDuplicateDismissed(
 }
 
 /**
+ * Applies cleared `possible_duplicate` flags (with remaining-reason fallback) to
+ * `unreviewed` and `newLast24h` in local state.
+ *
+ * @param {object} state
+ * @param {Array<object>} [clearedListings=[]]
+ * @param {number} [nowMs=Date.now()]
+ * @returns {object}
+ */
+export function applyPossibleDuplicateFlagsCleared(state, clearedListings = [], nowMs = Date.now()) {
+  const validCleared = Array.isArray(clearedListings)
+    ? clearedListings.filter((item) => item?.docId || item?.key)
+    : [];
+  if (validCleared.length === 0) return state;
+
+  const clearedByKey = new Map();
+  for (const item of validCleared) {
+    const key = item.key || `activities:${item.docId}`;
+    clearedByKey.set(key, {
+      ...item,
+      key,
+      updatedAtMs: nowMs
+    });
+  }
+
+  const nextUnreviewed = [];
+  for (const item of state.unreviewed || []) {
+    const updated = clearedByKey.get(item.key);
+    if (!updated) {
+      nextUnreviewed.push(item);
+    } else if (updated.needsReview) {
+      nextUnreviewed.push(updated);
+    }
+  }
+
+  const nextNewLast24h = (state.newLast24h || []).map((item) => {
+    const updated = clearedByKey.get(item.key);
+    return updated || item;
+  });
+
+  const nextReasonFilter = resolveRemainingReasonFilter(
+    nextUnreviewed,
+    state.entityFilter,
+    state.reasonFilter
+  );
+
+  return {
+    ...state,
+    unreviewed: nextUnreviewed,
+    newLast24h: nextNewLast24h,
+    reasonFilter: nextReasonFilter
+  };
+}
+
+/**
  * Applies a successful Listing deletion to local state:
- * removes the row from both Unreviewed and New (Last 24h) and closes the dialog.
+ * removes the row from both Unreviewed and New (Last 24h), applies any
+ * cascade-cleared `possible_duplicate` updates, and closes the dialog.
  *
  * @param {object} state
  * @param {'activities' | 'organizers' | 'venues'} entityType
  * @param {string} docId
+ * @param {Array<object>} [clearedDuplicates=[]]
+ * @param {number} [nowMs=Date.now()]
  * @returns {object}
  */
-export function applyListingDeleted(state, entityType, docId) {
+export function applyListingDeleted(
+  state,
+  entityType,
+  docId,
+  clearedDuplicates = [],
+  nowMs = Date.now()
+) {
   const key = `${entityType}:${docId}`;
   const nextUnreviewed = (state.unreviewed || []).filter((item) => item.key !== key);
   const nextNewLast24h = (state.newLast24h || []).filter((item) => item.key !== key);
@@ -751,7 +814,7 @@ export function applyListingDeleted(state, entityType, docId) {
     state.editDrawer.entityType === entityType &&
     state.editDrawer.docId === docId;
 
-  return {
+  const baseState = {
     ...state,
     unreviewed: nextUnreviewed,
     newLast24h: nextNewLast24h,
@@ -764,4 +827,6 @@ export function applyListingDeleted(state, entityType, docId) {
     editDrawer: shouldCloseEditDrawer ? null : state.editDrawer,
     actionError: null
   };
+
+  return applyPossibleDuplicateFlagsCleared(baseState, clearedDuplicates, nowMs);
 }

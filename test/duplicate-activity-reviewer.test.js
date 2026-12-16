@@ -705,4 +705,52 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.deepEqual(adapter.activities.get('fb_stage_2').not_duplicate_of, ['eb_stage_1']);
     assert.equal(committer.getStats().llmDuplicateReview.markedDistinct, 1);
   });
+
+  it('retargets a 3rd Activity pointing to an LLM-merged redundant Activity to its survivor', async () => {
+    const survivor = makeActivity({
+      id: 'eb_surv_1',
+      source: 'eventbrite',
+      source_id: 'surv_1',
+      title: 'Perth Social Badminton',
+      schedule: { recurrence: 'weekly', day_of_week: 2, start_time: '19:00' }
+    });
+    const redundant = makeActivity({
+      id: 'fb_red_2',
+      source: 'facebook',
+      source_id: 'red_2',
+      title: 'Tuesday Badminton Night',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'eb_surv_1',
+      schedule: { recurrence: 'weekly', day_of_week: 2, start_time: '19:00' }
+    });
+    const third = makeActivity({
+      id: 'council_third_3',
+      source: 'council',
+      source_id: 'third_3',
+      title: 'Badminton Club Social',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'fb_red_2',
+      duplicate_review: { verdict: 'duplicate', confidence: 'low', candidate_id: 'fb_red_2' },
+      schedule: { recurrence: 'weekly', day_of_week: 2, start_time: '19:00' }
+    });
+
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.92, pEnoughInfo: 0.9 }));
+
+    const res = await deduplicateAndReviewIngestion({
+      incoming: [redundant],
+      catalog: [survivor, third],
+      persistedIds: ['eb_surv_1', 'council_third_3'],
+      decisionClient,
+      now: () => '2026-12-01T00:00:00.000Z',
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    const updatedThird = res.activitiesToUpsert.find(a => a.id === 'council_third_3');
+    assert.ok(updatedThird);
+    assert.equal(updatedThird.duplicate_candidate_id, 'eb_surv_1');
+    assert.equal(updatedThird.duplicate_review, null);
+    assert.equal(updatedThird.review_reason, 'possible_duplicate');
+  });
 });

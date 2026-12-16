@@ -6,6 +6,10 @@
  */
 
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
+import {
+  clearPossibleDuplicateFlag,
+  isFallbackVenueOrCentroid
+} from '../public/shared/listing-domain.js';
 import { computeTokenSimilarity, tokenizeNormalized } from './entity-matcher.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import {
@@ -25,8 +29,9 @@ const SOURCE_PRIORITY = {
   facebook: 1
 };
 
-const CENTROID_EPSILON_DEG = 0.0001;
 const INVALID_ORGANIZER_REVIEW_REASONS = new Set(['unmatched_organizer', 'uncertain_organizer_match']);
+
+export { clearPossibleDuplicateFlag, isFallbackVenueOrCentroid };
 
 /**
  * Returns deterministic source precedence rank (`eventbrite = humanitix > meetup > venue_website > council > organizer_website > facebook`).
@@ -350,47 +355,6 @@ function hasConflictingActivityLocations(a, b, fallbackA, fallbackB) {
   return false;
 }
 
-function resolveRemainingReviewReason(doc) {
-  if (doc?.review_reason && doc.review_reason !== 'possible_duplicate') {
-    return doc.review_reason;
-  }
-  if (isFallbackVenueOrCentroid({ ...doc, review_reason: null })) return 'unmatched_venue';
-  if (!doc?.organizer?.id) return 'unmatched_organizer';
-  if (!doc?.schedule?.start_time) return 'missing_start_time';
-  return null;
-}
-
-/**
- * Clears `possible_duplicate` metadata on an Activity, only clearing `needs_review`
- * when no other review reason applies.
- *
- * @param {object} doc
- * @returns {object}
- */
-function clearPossibleDuplicateFlag(doc) {
-  const next = {
-    ...doc,
-    duplicate_candidate_id: null,
-    duplicate_review: null
-  };
-
-  if (doc?.needs_review === false) {
-    next.needs_review = false;
-    next.review_reason = null;
-    return next;
-  }
-
-  const remainingReason = resolveRemainingReviewReason(doc);
-  if (remainingReason) {
-    next.needs_review = true;
-    next.review_reason = remainingReason;
-  } else {
-    next.needs_review = false;
-    next.review_reason = null;
-  }
-  return next;
-}
-
 /**
  * Reconciles existing `recurrence: 'weekly'` Activity records against cleanly
  * re-scraped `organizer_website` and PDF `Source Reference` URLs.
@@ -476,34 +440,6 @@ function hasValidCoordinates(coords) {
     typeof coords.lng === 'number' &&
     !Number.isNaN(coords.lng)
   );
-}
-
-function isNearSuburbCentroid(coords) {
-  if (!hasValidCoordinates(coords)) return false;
-  return PERTH_SUBURBS.some(
-    (centroid) =>
-      Math.abs(centroid.lat - coords.lat) <= CENTROID_EPSILON_DEG &&
-      Math.abs(centroid.lng - coords.lng) <= CENTROID_EPSILON_DEG
-  );
-}
-
-/**
- * Returns true when an Activity's venue/coordinates are a fallback pin
- * (unmatched_venue, missing venue ID, or suburb centroid without a canonical Place ID).
- *
- * @param {object} [activity={}]
- * @returns {boolean}
- */
-export function isFallbackVenueOrCentroid(activity = {}) {
-  if (!activity || typeof activity !== 'object') return true;
-  if (activity.review_reason === 'unmatched_venue') return true;
-  if (activity.venue?.is_fallback === true) return true;
-  const venueId = activity.venue?.id;
-  if (!venueId || String(venueId).startsWith('venue_unmatched')) return true;
-  if (!activity.venue?.google_place_id && isNearSuburbCentroid(activity.venue?.coordinates)) {
-    return true;
-  }
-  return false;
 }
 
 function parseMinutesSinceMidnight(timeStr) {
@@ -1212,6 +1148,30 @@ export function planActivityDeduplication(existingActivities = []) {
   const activeBorderlineFlaggedIds = new Set(borderlinePairs.map(pair => pair.activityId));
   let staleFlagsCleared = 0;
 
+  const clusterMergedInto = new Map();
+  for (const [survivorId, entry] of clustersBySurvivorId.entries()) {
+    for (const mergedId of entry.mergedIds) {
+      if (mergedId && survivorId && mergedId !== survivorId) {
+        clusterMergedInto.set(mergedId, survivorId);
+      }
+    }
+  }
+  if (clusterMergedInto.size > 0 || deletedIds.length > 0) {
+    const reconciled = reconcileDanglingDuplicateReferences({
+      catalog,
+      mergedInto: clusterMergedInto,
+      deletedIds: new Set(deletedIds)
+    });
+    catalog.splice(0, catalog.length, ...reconciled.catalog);
+    for (const updated of reconciled.updatedActivities) {
+      catalogById.set(updated.id, updated);
+      dirtyIds.add(updated.id);
+      if (updated.review_reason !== 'possible_duplicate') {
+        staleFlagsCleared += 1;
+      }
+    }
+  }
+
   for (let i = 0; i < catalog.length; i++) {
     const doc = catalog[i];
     if (doc.review_reason !== 'possible_duplicate' && !doc.duplicate_candidate_id) {
@@ -1271,7 +1231,8 @@ const REVIEW_OPS = {
   computePairComparisonSignals,
   extractSourceReferences,
   isSuppressedDuplicatePair,
-  mergeClusterPair
+  mergeClusterPair,
+  reconcileDanglingDuplicateReferences
 };
 
 /**
@@ -1382,4 +1343,104 @@ export async function reviewStagedActivities({
     merges: reviewed.merges,
     llmReview: reviewed.llmReview
   };
+}
+
+function resolveMergedSurvivorId(candidateId, mergedInto) {
+  if (!candidateId || !(mergedInto instanceof Map) || mergedInto.size === 0) {
+    return candidateId;
+  }
+  let current = candidateId;
+  const seen = new Set();
+  while (current && mergedInto.has(current) && !seen.has(current)) {
+    seen.add(current);
+    current = mergedInto.get(current);
+  }
+  return current;
+}
+
+/**
+ * Reconciles surviving Activities whose `duplicate_candidate_id` points to a deleted,
+ * TTL-missing, or merged Activity.
+ * - Merged targets are retargeted to the final survivor (clearing stale `duplicate_review`)
+ *   only when `survivorId !== doc.id`, not in `not_duplicate_of`, and `evaluateCandidateMatch`
+ *   does not return `'keep'`.
+ * - Deleted/missing/incompatible targets have `possible_duplicate` cleared with remaining-reason fallback.
+ *
+ * @param {object} [params={}]
+ * @param {Array<object>} [params.catalog=[]]
+ * @param {Map<string, string>} [params.mergedInto=new Map()]
+ * @param {Set<string>} [params.deletedIds=new Set()]
+ * @returns {{ catalog: Array<object>, updatedActivities: Array<object> }}
+ */
+export function reconcileDanglingDuplicateReferences({
+  catalog = [],
+  mergedInto = new Map(),
+  deletedIds = new Set()
+} = {}) {
+  const deletedSet = deletedIds instanceof Set ? deletedIds : new Set(deletedIds || []);
+  const mergedMap = mergedInto instanceof Map ? mergedInto : new Map();
+
+  const catalogById = new Map();
+  for (const doc of catalog) {
+    if (doc?.id && !deletedSet.has(doc.id)) {
+      catalogById.set(doc.id, doc);
+    }
+  }
+
+  const nextCatalog = [];
+  const updatedActivities = [];
+
+  for (const doc of catalog) {
+    if (!doc?.id || deletedSet.has(doc.id)) {
+      continue;
+    }
+
+    if (doc.review_reason !== 'possible_duplicate' && !doc.duplicate_candidate_id) {
+      nextCatalog.push(doc);
+      continue;
+    }
+
+    const candId = doc.duplicate_candidate_id;
+    const resolvedId = resolveMergedSurvivorId(candId, mergedMap);
+    const target = resolvedId ? catalogById.get(resolvedId) : null;
+
+    if (target) {
+      if (resolvedId === candId) {
+        // Candidate still exists as-is; keep intact
+        nextCatalog.push(doc);
+        continue;
+      }
+
+      // Candidate was merged into `target` (`resolvedId`)
+      const canRetarget =
+        doc.needs_review !== false &&
+        resolvedId !== doc.id &&
+        !isSuppressedDuplicatePair(doc, target) &&
+        evaluateCandidateMatch(doc, target).action !== 'keep';
+
+      if (canRetarget) {
+        const retargeted = {
+          ...doc,
+          needs_review: true,
+          review_reason: 'possible_duplicate',
+          duplicate_candidate_id: resolvedId,
+          duplicate_review: null
+        };
+        nextCatalog.push(retargeted);
+        updatedActivities.push(retargeted);
+      } else {
+        const cleared = clearPossibleDuplicateFlag(doc);
+        nextCatalog.push(cleared);
+        updatedActivities.push(cleared);
+      }
+      continue;
+    }
+
+    // Candidate was deleted, TTL-purged, or missing
+    const cleared = clearPossibleDuplicateFlag(doc);
+    nextCatalog.push(cleared);
+    updatedActivities.push(cleared);
+  }
+
+  return { catalog: nextCatalog, updatedActivities };
 }

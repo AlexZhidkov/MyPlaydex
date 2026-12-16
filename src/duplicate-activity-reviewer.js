@@ -595,6 +595,22 @@ async function runBorderlineReviewPass({
     }
   }
 
+  if (
+    typeof ops?.reconcileDanglingDuplicateReferences === 'function' &&
+    (state.mergedInto.size > 0 || state.deleteIds.size > 0)
+  ) {
+    const reconciled = ops.reconcileDanglingDuplicateReferences({
+      catalog: Array.from(state.catalogById.values()),
+      mergedInto: state.mergedInto,
+      deletedIds: state.deleteIds
+    });
+    for (const updated of reconciled.updatedActivities) {
+      if (!updated?.id) continue;
+      state.catalogById.set(updated.id, updated);
+      state.updatesById.set(updated.id, updated);
+    }
+  }
+
   return {
     updates: Array.from(state.updatesById.values()),
     deleteIds: Array.from(state.deleteIds),

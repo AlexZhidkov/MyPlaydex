@@ -10,12 +10,17 @@ import {
   FIREBASE_APP_CDN_URL
 } from './analytics.js';
 import { FIREBASE_AUTH_CONFIG } from './auth-client.js';
-import { mergeNotDuplicateIds, normalizeCuratedFields } from '../shared/listing-domain.js';
+import {
+  clearPossibleDuplicateFlag,
+  mergeNotDuplicateIds,
+  normalizeCuratedFields
+} from '../shared/listing-domain.js';
 import { buildListingSavePayload, buildCascadeActivityUpdate } from './admin-edit.js';
 
 export const FIREBASE_FIRESTORE_CDN_URL = `https://www.gstatic.com/firebasejs/${FIREBASE_SDK_VERSION}/firebase-firestore.js`;
 
 export const FIRESTORE_BATCH_LIMIT = 500;
+export const FIRESTORE_IN_QUERY_LIMIT = 30;
 
 export const ENTITY_TYPES = Object.freeze(['activities', 'organizers', 'venues']);
 
@@ -222,6 +227,21 @@ function buildClearReviewFieldsPayload(firestoreSdk) {
   };
 }
 
+function buildClearPossibleDuplicatePayload(rawDoc, firestoreSdk) {
+  const safeRaw = rawDoc && typeof rawDoc === 'object' ? rawDoc : {};
+  const cleared = clearPossibleDuplicateFlag(safeRaw);
+  return {
+    clearedRaw: cleared,
+    payload: {
+      needs_review: cleared.needs_review,
+      review_reason: cleared.review_reason ?? null,
+      duplicate_candidate_id: firestoreSdk.deleteField(),
+      duplicate_review: firestoreSdk.deleteField(),
+      updated_at: firestoreSdk.serverTimestamp()
+    }
+  };
+}
+
 /**
  * Creates a Firestore repository for /admin curation using single-field queries.
  *
@@ -384,6 +404,134 @@ export function createAdminFirestoreRepository({ db, firestoreSdk, now = () => D
         .sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
     },
 
+    async clearStalePossibleDuplicates(listings = []) {
+      const validListings = (listings || []).filter((item) => item?.docId || item?.id);
+      if (validListings.length === 0) return [];
+
+      const updates = [];
+      const clearedListings = [];
+
+      for (const listing of validListings) {
+        const docId = listing.docId || listing.id;
+        validateEntityAndDocId('activities', docId);
+        const rawDoc = listing.raw && typeof listing.raw === 'object'
+          ? listing.raw
+          : {
+              id: listing.id || docId,
+              needs_review: listing.needsReview,
+              review_reason: listing.reviewReason,
+              duplicate_candidate_id: listing.duplicateCandidateId
+            };
+        const { clearedRaw, payload } = buildClearPossibleDuplicatePayload(rawDoc, firestoreSdk);
+        const nextRaw = { ...clearedRaw };
+        delete nextRaw.duplicate_candidate_id;
+        delete nextRaw.duplicate_review;
+
+        updates.push({
+          docRef: firestoreSdk.doc(db, 'activities', docId),
+          payload
+        });
+        clearedListings.push(normalizeListingDoc('activities', docId, nextRaw));
+      }
+
+      if (typeof firestoreSdk.writeBatch === 'function') {
+        for (let i = 0; i < updates.length; i += FIRESTORE_BATCH_LIMIT) {
+          const chunk = updates.slice(i, i + FIRESTORE_BATCH_LIMIT);
+          const batch = firestoreSdk.writeBatch(db);
+          for (const { docRef, payload } of chunk) {
+            batch.update(docRef, payload);
+          }
+          await batch.commit();
+        }
+      } else {
+        await Promise.all(
+          updates.map(({ docRef, payload }) => firestoreSdk.updateDoc(docRef, payload))
+        );
+      }
+
+      return clearedListings;
+    },
+
+    async reconcileStaleDuplicateFlags(unreviewedListings = []) {
+      const items = Array.isArray(unreviewedListings) ? unreviewedListings : [];
+      const duplicateItems = items.filter(
+        (item) =>
+          item?.entityType === 'activities' &&
+          (item?.reviewReason === 'possible_duplicate' || Boolean(item?.duplicateCandidateId))
+      );
+      if (duplicateItems.length === 0) {
+        return { unreviewed: items, clearedListings: [] };
+      }
+
+      const knownExistingIds = new Set(
+        items
+          .filter((item) => item?.entityType === 'activities')
+          .flatMap((item) => [item.docId, item.id])
+          .filter(Boolean)
+      );
+
+      const candidateIdsToCheck = Array.from(
+        new Set(
+          duplicateItems
+            .map((item) => item.duplicateCandidateId)
+            .filter((candId) => candId && !knownExistingIds.has(candId))
+        )
+      );
+
+      const existingCandidateIds = new Set(knownExistingIds);
+      if (candidateIdsToCheck.length > 0) {
+        if (
+          typeof firestoreSdk.documentId === 'function' &&
+          typeof firestoreSdk.where === 'function' &&
+          typeof firestoreSdk.query === 'function' &&
+          typeof firestoreSdk.getDocs === 'function'
+        ) {
+          const colRef = firestoreSdk.collection(db, 'activities');
+          for (let i = 0; i < candidateIdsToCheck.length; i += FIRESTORE_IN_QUERY_LIMIT) {
+            const chunk = candidateIdsToCheck.slice(i, i + FIRESTORE_IN_QUERY_LIMIT);
+            const q = firestoreSdk.query(
+              colRef,
+              firestoreSdk.where(firestoreSdk.documentId(), 'in', chunk)
+            );
+            const snap = await firestoreSdk.getDocs(q);
+            for (const docSnap of snap?.docs || []) {
+              if (docSnap?.id) existingCandidateIds.add(docSnap.id);
+            }
+          }
+        } else if (typeof firestoreSdk.getDoc === 'function') {
+          const fetched = await Promise.all(
+            candidateIdsToCheck.map((id) => this.fetchListingById('activities', id))
+          );
+          for (const item of fetched) {
+            if (item?.docId) existingCandidateIds.add(item.docId);
+            if (item?.id) existingCandidateIds.add(item.id);
+          }
+        }
+      }
+
+      const staleListings = duplicateItems.filter(
+        (item) => !item.duplicateCandidateId || !existingCandidateIds.has(item.duplicateCandidateId)
+      );
+      if (staleListings.length === 0) {
+        return { unreviewed: items, clearedListings: [] };
+      }
+
+      const clearedListings = await this.clearStalePossibleDuplicates(staleListings);
+      const clearedByKey = new Map(clearedListings.map((item) => [item.key, item]));
+
+      const nextUnreviewed = [];
+      for (const item of items) {
+        const replacement = clearedByKey.get(item.key);
+        if (!replacement) {
+          nextUnreviewed.push(item);
+        } else if (replacement.needsReview) {
+          nextUnreviewed.push(replacement);
+        }
+      }
+
+      return { unreviewed: nextUnreviewed, clearedListings };
+    },
+
     async deleteListing(entityType, docId, { entityId = docId } = {}) {
       validateEntityAndDocId(entityType, docId);
 
@@ -396,7 +544,49 @@ export function createAdminFirestoreRepository({ db, firestoreSdk, now = () => D
 
       const docRef = firestoreSdk.doc(db, entityType, docId);
       await firestoreSdk.deleteDoc(docRef);
-      return { deleted: true, blocked: false, linkedActivities: [] };
+
+      if (entityType !== 'activities') {
+        return { deleted: true, blocked: false, linkedActivities: [] };
+      }
+
+      if (
+        typeof firestoreSdk.where !== 'function' ||
+        typeof firestoreSdk.query !== 'function' ||
+        typeof firestoreSdk.getDocs !== 'function'
+      ) {
+        return { deleted: true, blocked: false, linkedActivities: [] };
+      }
+
+      const colRef = firestoreSdk.collection(db, 'activities');
+      const targetIds = Array.from(new Set([entityId, docId].filter(Boolean)));
+      const snaps = await Promise.all(
+        targetIds.map((targetId) =>
+          firestoreSdk.getDocs(
+            firestoreSdk.query(
+              colRef,
+              firestoreSdk.where('duplicate_candidate_id', '==', targetId)
+            )
+          )
+        )
+      );
+
+      const referencingByDocId = new Map();
+      for (const snap of snaps) {
+        for (const docSnap of snap?.docs || []) {
+          if (!docSnap?.id || docSnap.id === docId || referencingByDocId.has(docSnap.id)) continue;
+          const raw = typeof docSnap.data === 'function' ? docSnap.data() : docSnap.data;
+          referencingByDocId.set(
+            docSnap.id,
+            normalizeListingDoc('activities', docSnap.id, raw)
+          );
+        }
+      }
+
+      const clearedDuplicates = referencingByDocId.size > 0
+        ? await this.clearStalePossibleDuplicates(Array.from(referencingByDocId.values()))
+        : [];
+
+      return { deleted: true, blocked: false, linkedActivities: [], clearedDuplicates };
     },
 
     async saveListing(entityType, docId, originalDoc, parsedValues) {

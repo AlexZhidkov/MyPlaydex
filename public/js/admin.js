@@ -43,6 +43,7 @@ import {
   shouldClearSurvivorDuplicateFlag,
   applyListingApproved,
   applyDuplicateDismissed,
+  applyPossibleDuplicateFlagsCleared,
   applyListingDeleted,
   applyListingSaved
 } from './admin-state.js';
@@ -306,18 +307,33 @@ export function createAdminWorkspaceController({
       });
       try {
         const nowMs = now();
-        const [unreviewed, newLast24h] = await Promise.all([
+        let [unreviewed, newLast24h] = await Promise.all([
           repository.fetchUnreviewedListings(),
           repository.fetchNewListingsLast24h(nowMs)
         ]);
-        return commit({
+        let reconciledState = {
           ...state,
           unreviewed,
           newLast24h,
           loading: false,
           error: null,
           lastLoadedAtMs: nowMs
-        });
+        };
+        if (typeof repository.reconcileStaleDuplicateFlags === 'function') {
+          try {
+            const reconciled = await repository.reconcileStaleDuplicateFlags(unreviewed);
+            if (Array.isArray(reconciled?.clearedListings) && reconciled.clearedListings.length > 0) {
+              reconciledState = applyPossibleDuplicateFlagsCleared(
+                reconciledState,
+                reconciled.clearedListings,
+                nowMs
+              );
+            }
+          } catch {
+            // Best-effort stale duplicate cleanup; never block /admin workspace load
+          }
+        }
+        return commit(reconciledState);
       } catch {
         return commit({
           ...state,
@@ -443,7 +459,15 @@ export function createAdminWorkspaceController({
           );
         }
         const hadDrawerForDeleted = isEditDrawerFor(state.editDrawer, dialog.entityType, dialog.docId);
-        const nextState = commit(applyListingDeleted(state, dialog.entityType, dialog.docId));
+        const nextState = commit(
+          applyListingDeleted(
+            state,
+            dialog.entityType,
+            dialog.docId,
+            result?.clearedDuplicates,
+            now()
+          )
+        );
         if (hadDrawerForDeleted) {
           onClearDeepLink();
         }
@@ -610,8 +634,30 @@ export function createAdminWorkspaceController({
 
       commit(openDuplicateReview(state, flagged));
 
-      const candidateId = flagged.duplicateCandidateId;
-      if (!candidateId) {
+      const isActiveForFlagged = () =>
+        state.duplicateReview &&
+        state.duplicateReview.flagged?.docId === docId;
+
+      const handleMissingCandidate = async () => {
+        if (typeof repository.clearStalePossibleDuplicates === 'function') {
+          try {
+            const cleared = await repository.clearStalePossibleDuplicates([flagged]);
+            if (!isActiveForFlagged()) return state;
+            return commit(
+              closeDuplicateReview(
+                applyPossibleDuplicateFlagsCleared(state, cleared, now())
+              )
+            );
+          } catch {
+            if (!isActiveForFlagged()) return state;
+            return commit(
+              setDuplicateReviewState(state, {
+                status: 'error',
+                error: 'Unable to clear stale duplicate flag right now. Please try again.'
+              })
+            );
+          }
+        }
         return commit(
           setDuplicateReviewState(state, {
             status: 'missing_candidate',
@@ -619,19 +665,23 @@ export function createAdminWorkspaceController({
             error: null
           })
         );
-      }
+      };
 
-      const isActiveForFlagged = () =>
-        state.duplicateReview &&
-        state.duplicateReview.flagged?.docId === docId;
+      const candidateId = flagged.duplicateCandidateId;
+      if (!candidateId) {
+        return handleMissingCandidate();
+      }
 
       try {
         const candidate = await repository.fetchListingById('activities', candidateId);
         if (!isActiveForFlagged()) return state;
+        if (!candidate) {
+          return handleMissingCandidate();
+        }
         return commit(
           setDuplicateReviewState(state, {
-            status: candidate ? 'ready' : 'missing_candidate',
-            candidate: candidate || null,
+            status: 'ready',
+            candidate,
             error: null
           })
         );
@@ -733,8 +783,9 @@ export function createAdminWorkspaceController({
         })
       );
 
+      let deleteResult;
       try {
-        await repository.deleteListing('activities', targetListing.docId, {
+        deleteResult = await repository.deleteListing('activities', targetListing.docId, {
           entityId: targetListing.id || targetListing.docId
         });
       } catch {
@@ -746,11 +797,23 @@ export function createAdminWorkspaceController({
         );
       }
 
-      let nextState = applyListingDeleted(state, 'activities', targetListing.docId);
-      if (shouldClearSurvivorDuplicateFlag(targetRole, targetListing, survivor)) {
+      let nextState = applyListingDeleted(
+        state,
+        'activities',
+        targetListing.docId,
+        deleteResult?.clearedDuplicates,
+        now()
+      );
+      const cascadeHandled = Array.isArray(deleteResult?.clearedDuplicates);
+      if (!cascadeHandled && shouldClearSurvivorDuplicateFlag(targetRole, targetListing, survivor)) {
         try {
-          await repository.approveListing('activities', survivor.docId);
-          nextState = applyListingApproved(nextState, 'activities', survivor.docId, now());
+          if (typeof repository.clearStalePossibleDuplicates === 'function') {
+            const cleared = await repository.clearStalePossibleDuplicates([survivor]);
+            nextState = applyPossibleDuplicateFlagsCleared(nextState, cleared, now());
+          } else {
+            await repository.approveListing('activities', survivor.docId);
+            nextState = applyListingApproved(nextState, 'activities', survivor.docId, now());
+          }
         } catch {
           return commit({
             ...closeDuplicateReview(nextState),

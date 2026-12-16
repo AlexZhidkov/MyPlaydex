@@ -11,6 +11,7 @@ import { withCliRuntime } from './cli-runtime.js';
 import { resolveCliLogger } from './crawler-reporter.js';
 import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { detectOutOfRegionLocation } from './venue-resolver.js';
+import { reconcileDanglingDuplicateReferences } from './activity-deduplicator.js';
 
 export const DEFAULT_AUDIT_MAX_LOOKUPS = 2000;
 
@@ -226,7 +227,26 @@ export async function runUnmatchedVenueAudit({
 
   if (!dryRun && auditResult.confirmedOutOfRegion.length > 0) {
     const ids = auditResult.confirmedOutOfRegion.map(item => item.id);
-    deleteResult = await adapter.batchDeleteActivities(ids);
+    const reconciled = reconcileDanglingDuplicateReferences({
+      catalog: activities,
+      deletedIds: new Set(ids)
+    });
+    if (typeof adapter.batchApplyActivityDeduplication === 'function') {
+      const applied = await adapter.batchApplyActivityDeduplication({
+        updates: reconciled.updatedActivities,
+        deleteIds: ids
+      });
+      deleteResult = {
+        total: ids.length,
+        deleted: applied.deleted,
+        failed: applied.failed,
+        batches: applied.batches,
+        errors: applied.errors,
+        dryRun: applied.dryRun
+      };
+    } else {
+      deleteResult = await adapter.batchDeleteActivities(ids);
+    }
     logger?.log?.(`[Unmatched Venue Audit] Deleted ${deleteResult.deleted}/${deleteResult.total} confirmed out-of-Region Activities.`);
   }
 

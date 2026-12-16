@@ -8,6 +8,7 @@
 import {
   deduplicateActivities,
   deduplicateAndReviewIngestion,
+  reconcileDanglingDuplicateReferences,
   reconcileStaleWeeklyActivities,
   reviewStagedActivities
 } from './activity-deduplicator.js';
@@ -75,6 +76,27 @@ function seedEntitiesForActivities(activities, explicitMap) {
     }
   }
   return result;
+}
+
+function buildMergedIntoMap(merges = []) {
+  const map = new Map();
+  for (const merge of merges || []) {
+    if (merge?.incomingId && merge?.survivorId && merge.incomingId !== merge.survivorId) {
+      map.set(merge.incomingId, merge.survivorId);
+    }
+  }
+  return map;
+}
+
+function mergeActivityUpdatesById(baseList = [], extraList = []) {
+  const byId = new Map();
+  for (const act of baseList) {
+    if (act?.id) byId.set(act.id, act);
+  }
+  for (const act of extraList) {
+    if (act?.id) byId.set(act.id, act);
+  }
+  return Array.from(byId.values());
 }
 
 function applyMergeEntityTransfers(entitiesById, merges = []) {
@@ -176,6 +198,7 @@ export function createActivityIngestionCommitter(options = {}) {
   };
 
   const pendingStageBatch = [];
+  const pendingStageMerges = [];
   const pendingCanonicalEntities = new Map();
   const committedActivities = [];
 
@@ -307,6 +330,7 @@ export function createActivityIngestionCommitter(options = {}) {
 
       let reviewedActivities = [];
       let llmDeleteIds = [];
+      let reviewedMerges = [];
 
       if (activities.length > 0) {
         const reviewed = await deduplicateAndReviewIngestion({
@@ -323,8 +347,9 @@ export function createActivityIngestionCommitter(options = {}) {
         catalog = reviewed.catalog;
         reviewedActivities = reviewed.activitiesToUpsert;
         llmDeleteIds = reviewed.deleteIds;
+        reviewedMerges = reviewed.merges || [];
 
-        applyMergeEntityTransfers(entitiesById, reviewed.merges);
+        applyMergeEntityTransfers(entitiesById, reviewedMerges);
         accumulateLlmStats(llmDuplicateReview, reviewed.llmReview?.stats);
       }
 
@@ -353,10 +378,18 @@ export function createActivityIngestionCommitter(options = {}) {
         new Set([...staleDeleteIds, ...llmDeleteIds])
       ).filter(id => id && !reviewedIds.has(id));
 
-      const activitiesToWrite = await classifyOutgoingActivities([
-        ...reviewedActivities,
-        ...prunedToApply
-      ]);
+      const danglingReconciled = reconcileDanglingDuplicateReferences({
+        catalog,
+        mergedInto: buildMergedIntoMap(reviewedMerges),
+        deletedIds: new Set(deleteIds)
+      });
+      catalog = danglingReconciled.catalog;
+
+      const mergedOutgoing = mergeActivityUpdatesById(
+        [...reviewedActivities, ...prunedToApply],
+        danglingReconciled.updatedActivities
+      );
+      const activitiesToWrite = await classifyOutgoingActivities(mergedOutgoing);
       const { organizers, regions } = collectSideEffectEntities(activitiesToWrite, entitiesById);
       const venuesToWrite = drainNewVenues(venues);
 
@@ -400,7 +433,7 @@ export function createActivityIngestionCommitter(options = {}) {
       const batchEntities = new Map(pendingCanonicalEntities);
       pendingCanonicalEntities.clear();
 
-      const reviewed = await reviewStagedActivities({
+      const staged = await reviewStagedActivities({
         stagedActivities: batch,
         catalog,
         persistedIds,
@@ -411,16 +444,27 @@ export function createActivityIngestionCommitter(options = {}) {
         logger
       });
 
-      catalog = reviewed.catalog;
-      applyMergeEntityTransfers(batchEntities, reviewed.merges);
-      accumulateLlmStats(llmDuplicateReview, reviewed.llmReview?.stats);
+      const stagedMerges = pendingStageMerges.splice(0, pendingStageMerges.length);
+      const danglingReconciled = reconcileDanglingDuplicateReferences({
+        catalog: staged.catalog,
+        mergedInto: buildMergedIntoMap([...stagedMerges, ...(staged.merges || [])]),
+        deletedIds: new Set(staged.deleteIds)
+      });
+      catalog = danglingReconciled.catalog;
+      applyMergeEntityTransfers(batchEntities, staged.merges);
+      accumulateLlmStats(llmDuplicateReview, staged.llmReview?.stats);
+
+      const mergedStaged = mergeActivityUpdatesById(
+        staged.activitiesToUpsert,
+        danglingReconciled.updatedActivities
+      );
 
       const removedIds = new Set(
         batch
-          .filter(item => item?.id && !reviewed.activitiesToUpsert.some(u => u.id === item.id))
+          .filter(item => item?.id && !mergedStaged.some(u => u.id === item.id))
           .map(item => item.id)
       );
-      for (const delId of reviewed.deleteIds) {
+      for (const delId of staged.deleteIds) {
         removedIds.add(delId);
       }
       if (removedIds.size > 0) {
@@ -430,22 +474,23 @@ export function createActivityIngestionCommitter(options = {}) {
           }
         }
       }
-      const classifiedStaged = await classifyOutgoingActivities(reviewed.activitiesToUpsert);
-      for (const updated of classifiedStaged) {
-        upsertInList(committedActivities, updated);
-      }
+      const classifiedStaged = await classifyOutgoingActivities(mergedStaged);
 
       const { organizers, regions } = collectSideEffectEntities(
         classifiedStaged,
         batchEntities
       );
 
+      for (const updated of classifiedStaged) {
+        upsertInList(committedActivities, updated);
+      }
+
       return persistBatch({
         activitiesToWrite: classifiedStaged,
         sideEffectOrganizers: organizers,
         sideEffectRegions: regions,
         venuesToWrite,
-        deleteIds: reviewed.deleteIds
+        deleteIds: staged.deleteIds
       });
     });
   }
@@ -469,6 +514,9 @@ export function createActivityIngestionCommitter(options = {}) {
 
     const dedupResult = deduplicateActivities([activity], catalog);
     catalog = dedupResult.catalog;
+    if (Array.isArray(dedupResult.merges) && dedupResult.merges.length > 0) {
+      pendingStageMerges.push(...dedupResult.merges);
+    }
     applyMergeEntityTransfers(batchEntities, dedupResult.merges);
 
     const deduped = dedupResult.activitiesToUpsert[0] || null;

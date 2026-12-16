@@ -1287,3 +1287,105 @@ test('bindWorkspaceEvents routes delete-from-edit click in editDialogEl to contr
   listeners.click(makeClickEvent('delete-from-edit'));
   assert.equal(requested.length, 1);
 });
+
+test('createAdminWorkspaceController auto-clears stale duplicate flags on loadAll and mid-session missing candidate', async () => {
+  const nowMs = Date.UTC(2026, 10, 27, 12, 0, 0);
+  const clearedCalls = [];
+
+  const staleOnLoad = {
+    key: 'activities:act_stale_load',
+    docId: 'act_stale_load',
+    id: 'act_stale_load',
+    entityType: 'activities',
+    name: 'U7 to U11 Training',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'cand_gone',
+    duplicateReview: { verdict: 'duplicate', confidence: 'low', candidate_id: 'cand_gone' },
+    raw: {
+      id: 'act_stale_load',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'cand_gone',
+      venue: { id: 'venue_unmatched_1', is_fallback: true },
+      organizer: { id: 'org_1' },
+      schedule: { start_time: null }
+    }
+  };
+
+  const vanishesMidSession = {
+    key: 'activities:act_mid_vanish',
+    docId: 'act_mid_vanish',
+    id: 'act_mid_vanish',
+    entityType: 'activities',
+    name: 'Saturday Social',
+    needsReview: true,
+    reviewReason: 'possible_duplicate',
+    duplicateCandidateId: 'cand_vanished',
+    duplicateReview: null,
+    raw: {
+      id: 'act_mid_vanish',
+      needs_review: true,
+      review_reason: 'possible_duplicate',
+      duplicate_candidate_id: 'cand_vanished',
+      venue: { id: 'venue_real', google_place_id: 'ChIJ_1', coordinates: { lat: -32.01, lng: 115.85 } },
+      organizer: { id: 'org_1' },
+      schedule: { start_time: '09:00' }
+    }
+  };
+
+  const repository = {
+    async fetchUnreviewedListings() {
+      return [staleOnLoad, vanishesMidSession];
+    },
+    async fetchNewListingsLast24h() {
+      return [staleOnLoad, vanishesMidSession];
+    },
+    async reconcileStaleDuplicateFlags(items) {
+      const updatedStale = {
+        ...staleOnLoad,
+        needsReview: true,
+        reviewReason: 'unmatched_venue',
+        duplicateCandidateId: null,
+        duplicateReview: null,
+        raw: { ...staleOnLoad.raw, review_reason: 'unmatched_venue', duplicate_candidate_id: null }
+      };
+      return {
+        unreviewed: [updatedStale, vanishesMidSession],
+        clearedListings: [updatedStale]
+      };
+    },
+    async fetchListingById() {
+      return null;
+    },
+    async clearStalePossibleDuplicates(listings) {
+      clearedCalls.push(listings.map((l) => l.docId));
+      return listings.map((l) => ({
+        ...l,
+        needsReview: false,
+        reviewReason: null,
+        duplicateCandidateId: null,
+        duplicateReview: null,
+        raw: { ...l.raw, needs_review: false, review_reason: null, duplicate_candidate_id: null }
+      }));
+    }
+  };
+
+  const controller = createAdminWorkspaceController({ repository, now: () => nowMs });
+  await controller.loadAll();
+
+  const afterLoad = controller.getState();
+  const loadedStale = afterLoad.unreviewed.find((item) => item.docId === 'act_stale_load');
+  assert.equal(loadedStale.reviewReason, 'unmatched_venue');
+  assert.equal(loadedStale.duplicateCandidateId, null);
+
+  // Mid-session vanish: openDuplicateReview auto-clears and closes modal
+  await controller.openDuplicateReview('act_mid_vanish');
+  assert.deepEqual(clearedCalls, [['act_mid_vanish']]);
+  assert.equal(controller.getState().duplicateReview, null);
+  assert.equal(controller.getState().unreviewed.some((item) => item.docId === 'act_mid_vanish'), false);
+  assert.equal(
+    controller.getState().newLast24h.find((item) => item.docId === 'act_mid_vanish').needsReview,
+    false
+  );
+});

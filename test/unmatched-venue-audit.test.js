@@ -179,3 +179,72 @@ test('runUnmatchedVenueAudit does not delete in dry-run mode and deletes only co
   assert.deepEqual(deletedBatches, [['organizer_website_abc5f9beaf9f6092']]);
   assert.equal(applySummary.deleteResult.deleted, 1);
 });
+
+test('runUnmatchedVenueAudit clears possible_duplicate flags on Activities referencing deleted out-of-Region docs', async () => {
+  const outOfRegion = {
+    id: 'org_out_1',
+    source: 'organizer_website',
+    title: 'Busselton Training',
+    needs_review: true,
+    review_reason: 'unmatched_venue',
+    venue: {
+      id: 'venue_unmatched_busselton',
+      name: 'Geographe Leisure Centre',
+      suburb: 'Busselton',
+      is_fallback: true,
+      coordinates: { lat: -31.9505, lng: 115.8605 }
+    }
+  };
+  const referencing = {
+    id: 'org_ref_2',
+    source: 'organizer_website',
+    title: 'Perth Training',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'org_out_1',
+    venue: {
+      id: 'venue_perth_real',
+      name: 'Perth Oval',
+      suburb: 'Perth',
+      google_place_id: 'ChIJ_perth',
+      is_fallback: false,
+      coordinates: { lat: -31.945, lng: 115.87 }
+    },
+    organizer: { id: 'org_1', name: 'Org 1' },
+    schedule: { recurrence: 'weekly', day_of_week: 2, start_time: '18:00' }
+  };
+
+  const applied = [];
+  const adapter = {
+    async scanActivities() {
+      return [outOfRegion, referencing];
+    },
+    async scanVenues() {
+      return [];
+    },
+    async batchApplyActivityDeduplication(payload) {
+      applied.push(payload);
+      return { updated: payload.updates.length, deleted: payload.deleteIds.length, failed: 0, batches: 1, errors: [], dryRun: false };
+    }
+  };
+
+  const placesVenueLookup = {
+    async lookupVenue({ venueName }) {
+      if (venueName === 'Geographe Leisure Centre') {
+        return { status: 'out_of_region', cached: false, venue: null, isNew: false };
+      }
+      return { status: 'miss', cached: false, venue: null, isNew: false };
+    },
+    getStats: () => ({ apiCalls: 1 }),
+    flushCache() {}
+  };
+
+  const res = await runUnmatchedVenueAudit({ adapter, placesVenueLookup, dryRun: false });
+  assert.equal(res.deleteResult.deleted, 1);
+  assert.equal(applied.length, 1);
+  assert.deepEqual(applied[0].deleteIds, ['org_out_1']);
+  assert.equal(applied[0].updates.length, 1);
+  assert.equal(applied[0].updates[0].id, 'org_ref_2');
+  assert.equal(applied[0].updates[0].needs_review, false);
+  assert.equal(applied[0].updates[0].duplicate_candidate_id, null);
+});

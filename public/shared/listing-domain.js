@@ -3,6 +3,10 @@
  * Pure ES2022 module shared between browser (/admin) and Node backend (ADR 0012).
  */
 
+import { PERTH_SUBURBS } from './perth-suburbs.js';
+
+const CENTROID_EPSILON_DEG = 0.0001;
+
 export const CANONICAL_CATEGORIES = Object.freeze([
   'sports',
   'health',
@@ -208,4 +212,89 @@ export function mergeNotDuplicateIds(existingList, addedList = [], selfId = null
     (id) => typeof id === 'string' && id.trim() !== '' && id !== selfId
   );
   return Array.from(new Set(combined)).sort();
+}
+
+function hasValidCoordinates(coords) {
+  return Boolean(
+    coords &&
+    typeof coords.lat === 'number' &&
+    !Number.isNaN(coords.lat) &&
+    typeof coords.lng === 'number' &&
+    !Number.isNaN(coords.lng)
+  );
+}
+
+function isNearSuburbCentroid(coords) {
+  if (!hasValidCoordinates(coords)) return false;
+  return PERTH_SUBURBS.some(
+    (centroid) =>
+      Math.abs(centroid.lat - coords.lat) <= CENTROID_EPSILON_DEG &&
+      Math.abs(centroid.lng - coords.lng) <= CENTROID_EPSILON_DEG
+  );
+}
+
+/**
+ * Returns true when an Activity's venue/coordinates are a fallback pin
+ * (unmatched_venue, missing venue ID, or suburb centroid without a canonical Place ID).
+ *
+ * @param {object} [activity={}]
+ * @returns {boolean}
+ */
+export function isFallbackVenueOrCentroid(activity = {}) {
+  if (!activity || typeof activity !== 'object') return true;
+  if (activity.review_reason === 'unmatched_venue') return true;
+  if (activity.venue?.is_fallback === true) return true;
+  const venueId = activity.venue?.id;
+  if (!venueId || String(venueId).startsWith('venue_unmatched')) return true;
+  if (!activity.venue?.google_place_id && isNearSuburbCentroid(activity.venue?.coordinates)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves any non-duplicate review reason still applicable to an Activity.
+ *
+ * @param {object | null | undefined} doc
+ * @returns {string | null}
+ */
+export function resolveRemainingReviewReason(doc) {
+  if (doc?.review_reason && doc.review_reason !== 'possible_duplicate') {
+    return doc.review_reason;
+  }
+  if (isFallbackVenueOrCentroid({ ...doc, review_reason: null })) return 'unmatched_venue';
+  if (!doc?.organizer?.id) return 'unmatched_organizer';
+  if (!doc?.schedule?.start_time) return 'missing_start_time';
+  return null;
+}
+
+/**
+ * Clears `possible_duplicate` metadata on an Activity, only clearing `needs_review`
+ * when no other review reason applies.
+ *
+ * @param {object} doc
+ * @returns {object}
+ */
+export function clearPossibleDuplicateFlag(doc) {
+  const next = {
+    ...doc,
+    duplicate_candidate_id: null,
+    duplicate_review: null
+  };
+
+  if (doc?.needs_review === false) {
+    next.needs_review = false;
+    next.review_reason = null;
+    return next;
+  }
+
+  const remainingReason = resolveRemainingReviewReason(doc);
+  if (remainingReason) {
+    next.needs_review = true;
+    next.review_reason = remainingReason;
+  } else {
+    next.needs_review = false;
+    next.review_reason = null;
+  }
+  return next;
 }

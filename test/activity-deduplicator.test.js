@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { deduplicateActivities, getSourcePriority, mergeMatchedActivities, planActivityDeduplication } from '../src/activity-deduplicator.js';
+import {
+  deduplicateActivities,
+  getSourcePriority,
+  mergeMatchedActivities,
+  planActivityDeduplication,
+  reconcileDanglingDuplicateReferences
+} from '../src/activity-deduplicator.js';
 import { runCrawlerHarness } from '../src/crawler-runner.js';
 import { runFacebookSync } from '../src/facebook-sync.js';
 import { getSuburbByPostcodeOrName } from '../public/shared/perth-suburbs.js';
@@ -1673,6 +1679,94 @@ test('ADR 0022: widens borderline funnel for fallback/<=2km pairs with jaccard >
   const paraphraseRes = deduplicateActivities([paraphrase], [parkA]);
   assert.equal(paraphraseRes.stats.flaggedBorderline, 0);
   assert.equal(paraphraseRes.stats.distinct, 1);
+});
+
+test('reconcileDanglingDuplicateReferences clears deleted/missing targets with fallback and retargets valid merges', () => {
+  const survivor = makeActivity({
+    id: 'eb_survivor',
+    source: 'eventbrite',
+    source_id: 'survivor',
+    title: 'Perth Social Basketball',
+    venue: {
+      id: 'venue_bendat_123',
+      name: 'Bendat Basketball Centre',
+      google_place_id: 'ChIJ_bendat',
+      coordinates: { lat: -31.9465, lng: 115.7924 }
+    },
+    schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:30' }
+  });
+
+  // 1. Flagged pointing to merged candidate -> retargeted to survivor when compatible
+  const retargeted = makeActivity({
+    id: 'fb_retarget',
+    source: 'facebook',
+    source_id: 'retarget',
+    title: 'Social Basketball Night',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'fb_merged_old',
+    duplicate_review: { verdict: 'duplicate', confidence: 'low', candidate_id: 'fb_merged_old' },
+    venue: survivor.venue,
+    schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:30' }
+  });
+
+  // 2. Flagged pointing to merged candidate, but already in not_duplicate_of with survivor -> cleared
+  const suppressedRetarget = makeActivity({
+    id: 'fb_suppressed',
+    source: 'facebook',
+    source_id: 'suppressed',
+    title: 'Social Basketball Night',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'fb_merged_old',
+    not_duplicate_of: ['eb_survivor'],
+    venue: survivor.venue,
+    schedule: { recurrence: 'weekly', day_of_week: 3, start_time: '18:30' }
+  });
+
+  // 3. Flagged pointing to deleted/TTL-missing candidate -> cleared with remaining review reason
+  const missingTarget = makeActivity({
+    id: 'org_missing_target',
+    source: 'organizer_website',
+    source_id: 'missing_target',
+    title: 'U7 to U11 Training',
+    needs_review: true,
+    review_reason: 'possible_duplicate',
+    duplicate_candidate_id: 'org_deleted_cand',
+    duplicate_review: { verdict: 'duplicate', confidence: 'low', candidate_id: 'org_deleted_cand' },
+    venue: {
+      id: 'venue_unmatched_melville',
+      name: 'Melville Roar',
+      is_fallback: true,
+      coordinates: { lat: -32.04, lng: 115.83 }
+    },
+    schedule: { recurrence: 'weekly', day_of_week: 3, start_time: null }
+  });
+
+  const mergedInto = new Map([
+    ['fb_merged_old', 'fb_merged_mid'],
+    ['fb_merged_mid', 'eb_survivor']
+  ]);
+
+  const res = reconcileDanglingDuplicateReferences({
+    catalog: [survivor, retargeted, suppressedRetarget, missingTarget],
+    mergedInto,
+    deletedIds: new Set(['org_deleted_cand'])
+  });
+
+  const byId = new Map(res.updatedActivities.map(a => [a.id, a]));
+  assert.equal(byId.get('fb_retarget').duplicate_candidate_id, 'eb_survivor');
+  assert.equal(byId.get('fb_retarget').duplicate_review, null);
+  assert.equal(byId.get('fb_retarget').review_reason, 'possible_duplicate');
+
+  assert.equal(byId.get('fb_suppressed').needs_review, false);
+  assert.equal(byId.get('fb_suppressed').review_reason, null);
+  assert.equal(byId.get('fb_suppressed').duplicate_candidate_id, null);
+
+  assert.equal(byId.get('org_missing_target').needs_review, true);
+  assert.equal(byId.get('org_missing_target').review_reason, 'unmatched_venue');
+  assert.equal(byId.get('org_missing_target').duplicate_candidate_id, null);
+  assert.equal(byId.get('org_missing_target').duplicate_review, null);
 });
 
 
