@@ -1571,6 +1571,110 @@ test('Unrelated weekly-vs-dated pairs within 500m stay distinct without title or
   assert.equal(plan.activitiesToUpdate[0].review_reason, 'missing_start_time');
 });
 
+test('ADR 0022: widens borderline funnel for fallback/<=2km pairs with jaccard >= 0.45 or contained title, while keeping conflicting suburbs and <=500m paraphrases distinct', () => {
+  // 1. Fallback venue pair with minor title variance (jaccard >= 0.45) and different organizers -> flags borderline
+  const kayakA = makeActivity({
+    id: 'humanitix_kayak_1',
+    source: 'humanitix',
+    source_id: 'kayak_1',
+    title: 'Seal & Penguin Islands Kayak Day Tour',
+    organizer: { id: 'org_a', name: 'Kayak Tour A' },
+    venue: {
+      id: 'venue_unmatched_shoalwater',
+      name: 'Shoalwater Bay',
+      suburb: 'Shoalwater',
+      is_fallback: true,
+      coordinates: { lat: -32.301, lng: 115.706 }
+    },
+    schedule: { recurrence: 'none', start_date: '2026-12-20', start_time: '09:00', day_of_week: 0 }
+  });
+  const kayakB = makeActivity({
+    id: 'eventbrite_kayak_2',
+    source: 'eventbrite',
+    source_id: 'kayak_2',
+    title: 'Penguin Island Kayak Day Tour',
+    organizer: { id: 'org_b', name: 'Kayak Tour B' },
+    venue: {
+      id: 'venue_unmatched_marine',
+      name: 'Shoalwater Islands Marine Park',
+      suburb: 'Shoalwater',
+      is_fallback: true,
+      coordinates: { lat: -32.305, lng: 115.709 }
+    },
+    schedule: { recurrence: 'none', start_date: '2026-12-20', start_time: null, day_of_week: 0 }
+  });
+
+  const fallbackRes = deduplicateActivities([kayakB], [kayakA]);
+  assert.equal(fallbackRes.stats.flaggedBorderline, 1);
+  assert.equal(fallbackRes.activitiesToUpsert[0].review_reason, 'possible_duplicate');
+  assert.equal(fallbackRes.activitiesToUpsert[0].duplicate_candidate_id, kayakA.id);
+
+  // 2. Non-fallback pair ~1.1km apart (<= 2km) with contained title -> flags borderline
+  const parkA = makeActivity({
+    id: 'eb_park_1',
+    source: 'eventbrite',
+    source_id: 'park_1',
+    title: 'Lessons from History?',
+    organizer: { id: 'org_x', name: 'Org X' },
+    venue: {
+      id: 'venue_library',
+      name: 'State Library of WA',
+      suburb: 'Perth',
+      google_place_id: 'ChIJ_lib',
+      coordinates: { lat: -31.9495, lng: 115.8608 }
+    },
+    schedule: { recurrence: 'none', start_date: '2026-12-21', start_time: '10:00', day_of_week: 1 }
+  });
+  const parkB = makeActivity({
+    id: 'vp_park_2',
+    source: 'visit_perth',
+    source_id: 'park_2',
+    title: 'Lessons from History? Imperial Milestones and Historical Responsibility',
+    organizer: { id: 'org_y', name: 'Org Y' },
+    venue: {
+      id: 'venue_francis',
+      name: '25 Francis Street',
+      suburb: 'Perth',
+      google_place_id: 'ChIJ_francis',
+      coordinates: { lat: -31.9410, lng: 115.8608 } // ~945m north
+    },
+    schedule: { recurrence: 'none', start_date: '2026-12-21', start_time: '10:00', day_of_week: 1 }
+  });
+
+  const within2kmRes = deduplicateActivities([parkB], [parkA]);
+  assert.equal(within2kmRes.stats.flaggedBorderline, 1);
+  assert.equal(within2kmRes.activitiesToUpsert[0].review_reason, 'possible_duplicate');
+
+  // 3. Fallback pair in conflicting suburbs stays distinct
+  const conflictingSuburb = makeActivity({
+    ...kayakB,
+    id: 'eb_kayak_joondalup',
+    source_id: 'kayak_joondalup',
+    venue: {
+      id: 'venue_unmatched_joondalup',
+      name: 'Joondalup Foreshore',
+      suburb: 'Joondalup',
+      is_fallback: true,
+      coordinates: { lat: -31.745, lng: 115.766 }
+    }
+  });
+  const conflictRes = deduplicateActivities([conflictingSuburb], [kayakA]);
+  assert.equal(conflictRes.stats.flaggedBorderline, 0);
+  assert.equal(conflictRes.stats.distinct, 1);
+
+  // 4. Same-venue paraphrased title (jaccard < 0.25, different organizer) stays distinct (Widened A excluded)
+  const paraphrase = makeActivity({
+    ...parkB,
+    id: 'vp_paraphrase',
+    source_id: 'paraphrase',
+    title: 'Evening Jazz Concert',
+    venue: parkA.venue
+  });
+  const paraphraseRes = deduplicateActivities([paraphrase], [parkA]);
+  assert.equal(paraphraseRes.stats.flaggedBorderline, 0);
+  assert.equal(paraphraseRes.stats.distinct, 1);
+});
+
 
 
 

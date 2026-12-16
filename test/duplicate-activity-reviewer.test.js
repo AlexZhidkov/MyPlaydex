@@ -6,7 +6,7 @@ import {
   reviewStagedActivities
 } from '../src/activity-deduplicator.js';
 import { createActivityIngestionCommitter } from '../src/activity-ingestion-committer.js';
-import { createGeminiFlashClient } from '../src/gemini-flash-client.js';
+import { createGeminiDecisionClient } from '../src/gemini-decision-client.js';
 import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
 
 function makeActivity(overrides = {}) {
@@ -44,26 +44,31 @@ function makeActivity(overrides = {}) {
   };
 }
 
-function makeFakeGeminiClient(verdictFn, { model = 'gemini-3.1-flash-lite' } = {}) {
+function makeFakeDecisionClient(scoreFn, { model = 'gemini-decision-2' } = {}) {
   return {
     model,
-    async generateStructuredJson({ systemInstruction, prompt, responseSchema }) {
-      const jsonText = prompt.split('Pairs JSON:\n')[1] || '[]';
-      const pairs = JSON.parse(jsonText);
+    async createDecision({ input, questions }) {
+      const { pDuplicate, pEnoughInfo = 0.85 } = scoreFn(input, { questions });
       return {
-        verdicts: verdictFn(pairs, { systemInstruction, prompt, responseSchema })
+        answers: {
+          is_duplicate: {
+            type: 'noul',
+            noul: pDuplicate,
+            confidence: Math.max(pDuplicate, 1 - pDuplicate)
+          },
+          has_enough_info: {
+            type: 'noul',
+            noul: pEnoughInfo,
+            confidence: Math.max(pEnoughInfo, 1 - pEnoughInfo)
+          }
+        }
       };
     }
   };
 }
 
-function extractPairIds(prompt) {
-  const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1] || '[]');
-  return pairs.map(p => p.pair_id);
-}
-
-describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', () => {
-  it('resolves high/medium duplicate, high/medium distinct (preserving real-schema review reasons), and low confidence with duplicate_review', async () => {
+describe('Activity deduplication + Decision 2 borderline review (deduplicateCatalog)', () => {
+  it('resolves high-P(dup) merge, low-P(dup) distinct (even with low info), and uncertain/low-info-dup with duplicate_review', async () => {
     const dupA = makeActivity({
       id: 'facebook_dup_a',
       source: 'facebook',
@@ -111,16 +116,16 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
       created_at: '2026-10-06T00:00:00.000Z'
     });
 
-    // Real-schema unmatched_venue (venue.id is null) alongside possible_duplicate
+    // Distinct with P(enough_info) < 0.50 still auto-dismisses when P(duplicate) <= 0.20
     const distUnmatchedVenueA = makeActivity({
       id: 'org_venue_a',
       source: 'organizer_website',
       source_url: 'https://club.org/yoga-a',
       title: 'Wednesday Morning Yoga',
       subcategory: 'Yoga',
-      venue: { id: 'venue_yoga', name: 'Perth Yoga Hall', coordinates: { lat: -31.95, lng: 115.86 } },
-      schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '07:00' },
-      created_at: '2026-10-02T00:00:00.000Z'
+      venue: { id: 'venue_subiaco', name: 'Subiaco Hall', coordinates: { lat: -31.948, lng: 115.826 } },
+      schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '08:00' },
+      created_at: '2026-10-03T00:00:00.000Z'
     });
     const distUnmatchedVenueB = makeActivity({
       id: 'org_venue_b',
@@ -128,14 +133,15 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
       source_url: 'https://club.org/yoga-b',
       title: 'Wednesday Morning Yoga',
       subcategory: 'Yoga',
-      venue: { id: null, name: 'Unknown Yoga Room', coordinates: { lat: -31.95, lng: 115.86 } },
-      schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: null },
+      venue: { id: null, name: 'Subiaco Hall', coordinates: { lat: -31.948, lng: 115.826 } },
+      schedule: { recurrence: 'weekly', weekday: 'Wednesday', day_of_week: 3, start_date: null, start_time: '08:00' },
       needs_review: true,
       review_reason: 'possible_duplicate',
       duplicate_candidate_id: 'org_venue_a',
-      created_at: '2026-10-06T00:00:00.000Z'
+      created_at: '2026-10-07T00:00:00.000Z'
     });
 
+    // Uncertain / low-info-duplicate stays flagged for /admin
     const lowA = makeActivity({
       id: 'eb_low_a',
       source: 'eventbrite',
@@ -160,40 +166,20 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
       created_at: '2026-10-07T00:00:00.000Z'
     });
 
-    const geminiClient = makeFakeGeminiClient(pairs =>
-      pairs.map(p => {
-        if (p.pair_id.includes('dup')) {
-          return {
-            pair_id: p.pair_id,
-            verdict: 'duplicate',
-            confidence: 'high',
-            reason: 'Same weekly futsal session at Loftus.'
-          };
-        }
-        if (p.pair_id.includes('dist')) {
-          return {
-            pair_id: p.pair_id,
-            verdict: 'distinct',
-            confidence: 'medium',
-            reason: 'Kids and Adults sessions differ.'
-          };
-        }
-        if (p.pair_id.includes('venue')) {
-          return {
-            pair_id: p.pair_id,
-            verdict: 'distinct',
-            confidence: 'high',
-            reason: 'Different yoga venues.'
-          };
-        }
-        return {
-          pair_id: p.pair_id,
-          verdict: 'duplicate',
-          confidence: 'low',
-          reason: 'Description too sparse to confirm.'
-        };
-      })
-    );
+    const decisionClient = makeFakeDecisionClient(input => {
+      if (input.includes('facebook_dup_a')) {
+        return { pDuplicate: 0.94, pEnoughInfo: 0.88 };
+      }
+      if (input.includes('org_dist_a')) {
+        return { pDuplicate: 0.12, pEnoughInfo: 0.91 };
+      }
+      if (input.includes('org_venue_a')) {
+        // Low P(enough_info) should NOT block auto-distinct when P(duplicate) <= 0.20
+        return { pDuplicate: 0.05, pEnoughInfo: 0.30 };
+      }
+      // High P(duplicate) but P(enough_info) < 0.50 -> escalated to /admin
+      return { pDuplicate: 0.89, pEnoughInfo: 0.42 };
+    });
 
     const reviewed = await deduplicateCatalog({
       existingActivities: [
@@ -202,7 +188,7 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
         distUnmatchedVenueA, distUnmatchedVenueB,
         lowA, lowB
       ],
-      geminiClient,
+      decisionClient,
       now: () => '2026-12-10T01:02:03.000Z',
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -237,21 +223,20 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
     assert.equal(updatedVenueB.needs_review, true);
     assert.equal(updatedVenueB.review_reason, 'unmatched_venue');
 
-    // Low confidence stays flagged with duplicate_review
+    // Low-info / uncertain pair stays flagged with deterministic signal summary
     const updatedLowB = byId.get('fb_low_b');
     assert.equal(updatedLowB.needs_review, true);
     assert.equal(updatedLowB.review_reason, 'possible_duplicate');
-    assert.deepEqual(updatedLowB.duplicate_review, {
-      verdict: 'duplicate',
-      confidence: 'low',
-      reason: 'Description too sparse to confirm.',
-      candidate_id: 'eb_low_a',
-      model: 'gemini-3.1-flash-lite',
-      reviewed_at: '2026-12-10T01:02:03.000Z'
-    });
+    assert.equal(updatedLowB.duplicate_review.verdict, 'duplicate');
+    assert.equal(updatedLowB.duplicate_review.confidence, 'low');
+    assert.equal(updatedLowB.duplicate_review.candidate_id, 'eb_low_a');
+    assert.equal(updatedLowB.duplicate_review.model, 'gemini-decision-2');
+    assert.equal(updatedLowB.duplicate_review.reviewed_at, '2026-12-10T01:02:03.000Z');
+    assert.match(updatedLowB.duplicate_review.reason, /89% duplicate/i);
+    assert.match(updatedLowB.duplicate_review.reason, /info 42%/i);
   });
 
-  it('batches pairs in chunks of 10, skips existing duplicate_review unless recheck is true, and handles transient vs circuit-breaker errors', async () => {
+  it('evaluates pairs with bounded concurrency, skips existing duplicate_review unless recheck is true, and handles transient vs circuit-breaker errors', async () => {
     const existingActivities = [];
     for (let i = 0; i < 12; i++) {
       const a = makeActivity({
@@ -280,7 +265,7 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
                 confidence: 'low',
                 reason: 'Previously checked.',
                 candidate_id: 'a_0',
-                model: 'gemini-3.1-flash-lite',
+                model: 'gemini-decision-2',
                 reviewed_at: '2026-12-01T00:00:00.000Z'
               }
             }
@@ -290,67 +275,49 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
       existingActivities.push(a, b);
     }
 
-    const batchSizes = [];
-    const client = makeFakeGeminiClient(pairs => {
-      batchSizes.push(pairs.length);
-      return pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'distinct',
-        confidence: 'high',
-        reason: 'Distinct.'
-      }));
+    let callCount = 0;
+    const client = makeFakeDecisionClient(() => {
+      callCount += 1;
+      return { pDuplicate: 0.05, pEnoughInfo: 0.90 };
     });
 
     const firstPass = await deduplicateCatalog({
       existingActivities,
-      geminiClient: client,
+      decisionClient: client,
       recheck: false,
       logger: { log() {}, warn() {}, error() {} }
     });
-    assert.deepEqual(batchSizes, [10, 1]);
+    assert.equal(callCount, 11);
     assert.equal(firstPass.llmReview.stats.skippedExistingReview, 1);
     assert.equal(firstPass.llmReview.stats.evaluated, 11);
 
-    batchSizes.length = 0;
+    callCount = 0;
     const recheckPass = await deduplicateCatalog({
       existingActivities,
-      geminiClient: client,
+      decisionClient: client,
       recheck: true,
       logger: { log() {}, warn() {}, error() {} }
     });
-    assert.deepEqual(batchSizes, [10, 2]);
+    assert.equal(callCount, 12);
     assert.equal(recheckPass.llmReview.stats.skippedExistingReview, 0);
     assert.equal(recheckPass.llmReview.stats.evaluated, 12);
 
-    // Transient failure on batch 1 still attempts batch 2
-    let callNum = 0;
-    const transientClient = createGeminiFlashClient({
+    // Transient failure on pair 1 still evaluates remaining pairs
+    let reqNum = 0;
+    const transientClient = createGeminiDecisionClient({
       apiKey: 'test-key',
       sleepFn: async () => {},
-      fetchFn: async (_url, init) => {
-        callNum += 1;
-        if (callNum === 1) {
+      fetchFn: async () => {
+        reqNum += 1;
+        if (reqNum === 1) {
           return new Response('server error', { status: 500 });
         }
-        const body = JSON.parse(init.body);
-        const promptText = body.contents[0].parts[0].text;
-        const pairIds = extractPairIds(promptText);
         return new Response(
           JSON.stringify({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: JSON.stringify({
-                    verdicts: pairIds.map(id => ({
-                      pair_id: id,
-                      verdict: 'distinct',
-                      confidence: 'high',
-                      reason: 'Distinct.'
-                    }))
-                  })
-                }]
-              }
-            }]
+            answers: {
+              is_duplicate: { type: 'noul', noul: 0.05, confidence: 0.95 },
+              has_enough_info: { type: 'noul', noul: 0.92, confidence: 0.92 }
+            }
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -359,18 +326,19 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
 
     const transientResult = await deduplicateCatalog({
       existingActivities,
-      geminiClient: transientClient,
+      decisionClient: transientClient,
+      concurrency: 1,
       recheck: false,
       logger: { log() {}, warn() {}, error() {} }
     });
     assert.equal(transientResult.llmReview.circuitBreakerTripped, false);
     assert.equal(transientResult.llmReview.stats.failedBatches, 1);
-    assert.equal(transientResult.llmReview.stats.batches, 1);
-    assert.equal(transientResult.llmReview.stats.evaluated, 1);
+    assert.equal(transientResult.llmReview.stats.batches, 10);
+    assert.equal(transientResult.llmReview.stats.evaluated, 10);
 
-    // 401 trips circuit breaker immediately and halts remaining batches
+    // 401 trips circuit breaker immediately and halts remaining pairs
     let authCalls = 0;
-    const breakerClient = createGeminiFlashClient({
+    const breakerClient = createGeminiDecisionClient({
       apiKey: 'bad-key',
       sleepFn: async () => {},
       fetchFn: async () => {
@@ -381,7 +349,8 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
 
     const breakerResult = await deduplicateCatalog({
       existingActivities,
-      geminiClient: breakerClient,
+      decisionClient: breakerClient,
+      concurrency: 1,
       recheck: false,
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -391,7 +360,7 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
     assert.equal(breakerResult.llmReview.stats.failedBatches, 1);
   });
 
-  it('sends compact pair JSON, systemInstruction, and responseSchema to Gemini', async () => {
+  it('sends comparison signals, compact Activity JSON, and two noul questions to /v1beta/decisions', async () => {
     const a = makeActivity({
       id: 'act_compact_a',
       title: 'Sunday Pickleball',
@@ -413,28 +382,16 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
     });
 
     let capturedBody = null;
-    const client = createGeminiFlashClient({
+    const client = createGeminiDecisionClient({
       apiKey: 'test-key',
       fetchFn: async (_url, init) => {
         capturedBody = JSON.parse(init.body);
-        const promptText = capturedBody.contents[0].parts[0].text;
-        const pairIds = extractPairIds(promptText);
         return new Response(
           JSON.stringify({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: JSON.stringify({
-                    verdicts: pairIds.map(id => ({
-                      pair_id: id,
-                      verdict: 'duplicate',
-                      confidence: 'high',
-                      reason: 'Same session.'
-                    }))
-                  })
-                }]
-              }
-            }]
+            answers: {
+              is_duplicate: { type: 'noul', noul: 0.96, confidence: 0.96 },
+              has_enough_info: { type: 'noul', noul: 0.91, confidence: 0.91 }
+            }
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
         );
@@ -443,23 +400,22 @@ describe('Activity deduplication + LLM borderline review (deduplicateCatalog)', 
 
     await deduplicateCatalog({
       existingActivities: [a, b],
-      geminiClient: client,
+      decisionClient: client,
       logger: { log() {}, warn() {}, error() {} }
     });
 
     assert.ok(capturedBody);
-    assert.match(capturedBody.systemInstruction.parts[0].text, /borderline duplicate Activity pairs/i);
-    assert.deepEqual(capturedBody.generationConfig.responseSchema.required, ['verdicts']);
-    const promptPairs = JSON.parse(capturedBody.contents[0].parts[0].text.split('Pairs JSON:\n')[1]);
-    assert.equal(promptPairs.length, 1);
-    assert.equal(promptPairs[0].pair_id, 'act_compact_b::act_compact_a');
-    assert.equal(promptPairs[0].activity_a.description, 'Friendly social pickleball.');
-    assert.equal(promptPairs[0].activity_b.description, 'Friendly social pickleball for all skill levels. Extra spaces.');
-    assert.equal(promptPairs[0].activity_a.venue.coordinates, undefined);
+    assert.equal(capturedBody.model, 'gemini-decision-2');
+    assert.equal(capturedBody.questions.is_duplicate.type, 'noul');
+    assert.equal(capturedBody.questions.has_enough_info.type, 'noul');
+    assert.match(capturedBody.input, /Comparison Signals:/);
+    assert.match(capturedBody.input, /Same Canonical Venue: yes/);
+    assert.match(capturedBody.input, /Friendly social pickleball\./);
+    assert.doesNotMatch(capturedBody.input, /coordinates/);
   });
 });
 
-describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & reviewStagedActivities)', () => {
+describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewIngestion & reviewStagedActivities)', () => {
   it('auto-dismisses distinct borderline pairs and writes symmetric not_duplicate_of', async () => {
     const existing = makeActivity({
       id: 'org_existing',
@@ -477,166 +433,137 @@ describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & 
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const geminiClient = makeFakeGeminiClient(pairs =>
-      pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'distinct',
-        confidence: 'high',
-        reason: 'Separate age groups.'
-      }))
-    );
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.08, pEnoughInfo: 0.90 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
       catalog: [existing],
       persistedIds: new Set(['org_existing']),
-      geminiClient,
+      decisionClient,
       logger: { log() {}, warn() {}, error() {} }
     });
 
     assert.equal(res.llmReview.stats.markedDistinct, 1);
     assert.deepEqual(res.deleteIds, []);
     const byId = new Map(res.activitiesToUpsert.map(d => [d.id, d]));
-    assert.equal(byId.get('org_incoming').needs_review, false);
-    assert.equal(byId.get('org_incoming').review_reason, null);
-    assert.equal(byId.get('org_incoming').duplicate_candidate_id, null);
     assert.deepEqual(byId.get('org_incoming').not_duplicate_of, ['org_existing']);
     assert.deepEqual(byId.get('org_existing').not_duplicate_of, ['org_incoming']);
+    assert.equal(byId.get('org_incoming').needs_review, false);
   });
 
   it('auto-merges duplicate borderline pairs into existing survivor, emits uniform merge delta, and omits unpersisted incoming from deleteIds', async () => {
     const existing = makeActivity({
-      id: 'eb_existing',
-      source: 'eventbrite',
-      source_url: 'https://eventbrite.com.au/e/1',
+      id: 'facebook_existing',
+      source: 'facebook',
+      source_url: 'https://facebook.com/events/123',
       title: 'Friday Night Volleyball',
-      schedule: { recurrence: 'weekly', weekday: 'Friday', day_of_week: 5, start_date: null, start_time: '19:00' },
       created_at: '2026-10-01T00:00:00.000Z'
     });
     const incoming = makeActivity({
-      id: 'fb_incoming',
-      source: 'facebook',
-      source_url: 'https://facebook.com/events/1',
+      id: 'eventbrite_incoming',
+      source: 'eventbrite',
+      source_url: 'https://eventbrite.com.au/e/123',
       title: 'Friday Night Volleyball',
-      schedule: { recurrence: 'weekly', weekday: 'Friday', day_of_week: 5, start_date: null, start_time: null },
+      schedule: { recurrence: 'weekly', weekday: 'Tuesday', day_of_week: 2, start_date: null, start_time: '19:45' },
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const geminiClient = makeFakeGeminiClient(pairs =>
-      pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'duplicate',
-        confidence: 'high',
-        reason: 'Same weekly volleyball session.'
-      }))
-    );
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.93, pEnoughInfo: 0.87 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
       catalog: [existing],
-      persistedIds: new Set(['eb_existing']),
-      geminiClient,
+      persistedIds: new Set(['facebook_existing']),
+      decisionClient,
       logger: { log() {}, warn() {}, error() {} }
     });
 
     assert.equal(res.llmReview.stats.merged, 1);
     assert.deepEqual(res.deleteIds, []);
     assert.equal(res.activitiesToUpsert.length, 1);
-    assert.equal(res.activitiesToUpsert[0].id, 'eb_existing');
-    assert.equal(res.merges.length, 1);
-    assert.equal(res.merges[0].survivorId, 'eb_existing');
-    assert.equal(res.merges[0].incomingId, 'fb_incoming');
+    assert.equal(res.activitiesToUpsert[0].id, 'facebook_existing');
+    assert.equal(res.activitiesToUpsert[0].source_url, 'https://eventbrite.com.au/e/123');
+    assert.deepEqual(res.merges, [{
+      incomingId: 'eventbrite_incoming',
+      survivorId: 'facebook_existing',
+      survivorWasCurated: true,
+      reason: 'llm_duplicate'
+    }]);
   });
 
   it('includes superseded existing doc IDs in deleteIds when present in persistedIds', async () => {
-    const existingNewer = makeActivity({
-      id: 'fb_existing_newer',
-      source: 'facebook',
-      source_url: 'https://facebook.com/events/2',
-      title: 'Saturday Bowls',
-      schedule: { recurrence: 'weekly', weekday: 'Saturday', day_of_week: 6, start_date: null, start_time: '19:00' },
-      created_at: '2026-11-10T00:00:00.000Z'
-    });
-    const incomingOlder = makeActivity({
-      id: 'eb_incoming_older',
-      source: 'eventbrite',
-      source_url: 'https://eventbrite.com.au/e/2',
-      title: 'Saturday Bowls',
-      schedule: { recurrence: 'weekly', weekday: 'Saturday', day_of_week: 6, start_date: null, start_time: null },
-      created_at: '2026-10-01T00:00:00.000Z'
-    });
-
-    const geminiClient = makeFakeGeminiClient(pairs =>
-      pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'duplicate',
-        confidence: 'medium',
-        reason: 'Same bowls session.'
-      }))
-    );
-
-    const res = await deduplicateAndReviewIngestion({
-      incoming: [incomingOlder],
-      catalog: [existingNewer],
-      persistedIds: new Set(['fb_existing_newer']),
-      geminiClient,
-      logger: { log() {}, warn() {}, error() {} }
-    });
-
-    assert.deepEqual(res.deleteIds, ['fb_existing_newer']);
-    assert.equal(res.activitiesToUpsert[0].id, 'eb_incoming_older');
-  });
-
-  it('keeps low-confidence pairs flagged with duplicate_review rationale', async () => {
     const existing = makeActivity({
-      id: 'eb_existing_low',
-      source: 'eventbrite',
-      source_url: 'https://eventbrite.com.au/e/low',
-      title: 'Sunday Chess',
-      schedule: { recurrence: 'weekly', weekday: 'Sunday', day_of_week: 0, start_date: null, start_time: '14:00' },
-      created_at: '2026-10-01T00:00:00.000Z'
-    });
-    const incoming = makeActivity({
-      id: 'fb_incoming_low',
+      id: 'fb_newer_existing',
       source: 'facebook',
-      source_url: 'https://facebook.com/events/low',
-      title: 'Sunday Chess',
-      schedule: { recurrence: 'weekly', weekday: 'Sunday', day_of_week: 0, start_date: null, start_time: null },
+      source_url: 'https://facebook.com/events/999',
+      title: 'Sunday Pickleball',
       created_at: '2026-11-01T00:00:00.000Z'
     });
+    const incoming = makeActivity({
+      id: 'eb_older_incoming',
+      source: 'eventbrite',
+      source_url: 'https://eventbrite.com.au/e/999',
+      title: 'Sunday Pickleball',
+      schedule: { recurrence: 'weekly', weekday: 'Tuesday', day_of_week: 2, start_date: null, start_time: '19:45' },
+      created_at: '2026-10-01T00:00:00.000Z'
+    });
 
-    const geminiClient = makeFakeGeminiClient(pairs =>
-      pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'distinct',
-        confidence: 'low',
-        reason: 'Not enough detail.'
-      }))
-    );
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.92, pEnoughInfo: 0.85 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
       catalog: [existing],
-      persistedIds: new Set(['eb_existing_low']),
-      geminiClient,
-      now: () => '2026-12-10T05:00:00.000Z',
+      persistedIds: new Set(['fb_newer_existing']),
+      decisionClient,
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    assert.deepEqual(res.deleteIds, ['fb_newer_existing']);
+    assert.equal(res.activitiesToUpsert.length, 1);
+    assert.equal(res.activitiesToUpsert[0].id, 'eb_older_incoming');
+  });
+
+  it('keeps uncertain pairs (0.20 < P(dup) < 0.85) flagged with deterministic duplicate_review rationale', async () => {
+    const existing = makeActivity({
+      id: 'eb_uncertain_1',
+      source: 'eventbrite',
+      source_url: 'https://eventbrite.com.au/e/u1',
+      title: 'Saturday Social Run',
+      created_at: '2026-10-01T00:00:00.000Z'
+    });
+    const incoming = makeActivity({
+      id: 'fb_uncertain_2',
+      source: 'facebook',
+      source_url: 'https://facebook.com/events/u2',
+      title: 'Saturday Social Run',
+      schedule: { recurrence: 'weekly', weekday: 'Tuesday', day_of_week: 2, start_date: null, start_time: null },
+      created_at: '2026-11-01T00:00:00.000Z'
+    });
+
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.54, pEnoughInfo: 0.72 }));
+
+    const res = await deduplicateAndReviewIngestion({
+      incoming: [incoming],
+      catalog: [existing],
+      persistedIds: new Set(['eb_uncertain_1']),
+      decisionClient,
       logger: { log() {}, warn() {}, error() {} }
     });
 
     assert.equal(res.llmReview.stats.flaggedForAdmin, 1);
-    const flagged = res.activitiesToUpsert.find(a => a.id === 'fb_incoming_low');
+    const flagged = res.activitiesToUpsert.find(d => d.id === 'fb_uncertain_2');
     assert.equal(flagged.needs_review, true);
     assert.equal(flagged.review_reason, 'possible_duplicate');
     assert.equal(flagged.duplicate_review.confidence, 'low');
-    assert.equal(flagged.duplicate_review.reason, 'Not enough detail.');
+    assert.match(flagged.duplicate_review.reason, /54% duplicate/i);
   });
 
-  it('no-ops cleanly on null client, noLlm: true, client without generateStructuredJson, or API error', async () => {
-    const existing = makeActivity({ id: 'a1', title: 'Chess Night' });
+  it('no-ops cleanly on null client, noLlm: true, client without createDecision, or API error', async () => {
+    const existing = makeActivity({ id: 'a1' });
     const staged = makeActivity({
-      id: 'a2',
+      id: 'b1',
       source: 'facebook',
-      source_url: 'https://facebook.com/events/chess',
+      source_url: 'https://facebook.com/events/b1',
       title: 'Chess Night',
       needs_review: true,
       review_reason: 'possible_duplicate',
@@ -648,7 +575,7 @@ describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & 
       stagedActivities: [staged],
       catalog: [existing, staged],
       persistedIds: new Set(['a1']),
-      geminiClient: null,
+      decisionClient: null,
       logger: { log() {}, warn() {}, error() {} }
     });
     assert.equal(noClient.llmReview.enabled, false);
@@ -658,7 +585,7 @@ describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & 
       stagedActivities: [staged],
       catalog: [existing, staged],
       persistedIds: new Set(['a1']),
-      geminiClient: makeFakeGeminiClient(() => []),
+      decisionClient: makeFakeDecisionClient(() => ({ pDuplicate: 0.1, pEnoughInfo: 0.9 })),
       noLlm: true,
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -668,14 +595,14 @@ describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & 
       stagedActivities: [staged],
       catalog: [existing, staged],
       persistedIds: new Set(['a1']),
-      geminiClient: {},
+      decisionClient: {},
       logger: { log() {}, warn() {}, error() {} }
     });
     assert.equal(bareClient.llmReview.enabled, false);
 
     const errClient = {
-      model: 'gemini-3.1-flash-lite',
-      async generateStructuredJson() {
+      model: 'gemini-decision-2',
+      async createDecision() {
         throw new Error('503 unavailable');
       }
     };
@@ -683,7 +610,7 @@ describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & 
       stagedActivities: [staged],
       catalog: [existing, staged],
       persistedIds: new Set(['a1']),
-      geminiClient: errClient,
+      decisionClient: errClient,
       logger: { log() {}, warn() {}, error() {} }
     });
     assert.equal(errRes.llmReview.stats.failedBatches, 1);
@@ -691,7 +618,7 @@ describe('Ingestion deduplication + LLM review (deduplicateAndReviewIngestion & 
   });
 });
 
-describe('createActivityIngestionCommitter inline LLM review integration', () => {
+describe('createActivityIngestionCommitter inline Decision 2 review integration', () => {
   it('auto-dismisses borderline pair during commit() and respects noLlm', async () => {
     const existing = makeActivity({
       id: 'eb_commit_1',
@@ -709,28 +636,25 @@ describe('createActivityIngestionCommitter inline LLM review integration', () =>
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    let geminiCalls = 0;
-    const geminiClient = makeFakeGeminiClient(pairs => {
-      geminiCalls += 1;
-      return pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'distinct',
-        confidence: 'high',
-        reason: 'Distinct sessions.'
-      }));
+    let decisionCalls = 0;
+    const decisionClient = makeFakeDecisionClient((_input, { questions }) => {
+      if (questions?.is_duplicate) {
+        decisionCalls += 1;
+      }
+      return { pDuplicate: 0.08, pEnoughInfo: 0.90 };
     });
 
     const adapter = createMemoryFirestoreAdapter({ activities: [existing] });
     const committer = createActivityIngestionCommitter({
       activitiesCatalog: [existing],
       adapter,
-      geminiClient,
+      decisionClient,
       noLlm: false,
       logger: { log() {}, warn() {}, error() {} }
     });
 
     await committer.commit({ activities: [incoming] });
-    assert.equal(geminiCalls, 1);
+    assert.equal(decisionCalls, 1);
     assert.equal(adapter.activities.get('council_commit_2').needs_review, false);
     assert.deepEqual(adapter.activities.get('council_commit_2').not_duplicate_of, ['eb_commit_1']);
 
@@ -738,12 +662,12 @@ describe('createActivityIngestionCommitter inline LLM review integration', () =>
     const noLlmCommitter = createActivityIngestionCommitter({
       activitiesCatalog: [existing],
       adapter: noLlmAdapter,
-      geminiClient,
+      decisionClient,
       noLlm: true,
       logger: { log() {}, warn() {}, error() {} }
     });
     await noLlmCommitter.commit({ activities: [incoming] });
-    assert.equal(geminiCalls, 1);
+    assert.equal(decisionCalls, 1);
     assert.equal(noLlmAdapter.activities.get('council_commit_2').review_reason, 'possible_duplicate');
   });
 
@@ -764,20 +688,13 @@ describe('createActivityIngestionCommitter inline LLM review integration', () =>
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const geminiClient = makeFakeGeminiClient(pairs =>
-      pairs.map(p => ({
-        pair_id: p.pair_id,
-        verdict: 'distinct',
-        confidence: 'high',
-        reason: 'Separate squash grades.'
-      }))
-    );
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.11, pEnoughInfo: 0.88 }));
 
     const adapter = createMemoryFirestoreAdapter({ activities: [existing] });
     const committer = createActivityIngestionCommitter({
       activitiesCatalog: [existing],
       adapter,
-      geminiClient,
+      decisionClient,
       logger: { log() {}, warn() {}, error() {} }
     });
 

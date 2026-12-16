@@ -150,17 +150,14 @@ describe('createActivityIngestionCommitter', () => {
       created_at: '2026-11-15T00:00:00.000Z'
     });
 
-    const geminiClient = {
-      model: 'gemini-test',
-      async generateStructuredJson({ prompt }) {
-        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
+    const decisionClient = {
+      model: 'gemini-decision-2',
+      async createDecision() {
         return {
-          verdicts: pairs.map(p => ({
-            pair_id: p.pair_id,
-            verdict: 'duplicate',
-            confidence: 'high',
-            reason: 'Same Sunday pickleball session at Kings Park'
-          }))
+          answers: {
+            is_duplicate: { type: 'noul', noul: 0.94, confidence: 0.94 },
+            has_enough_info: { type: 'noul', noul: 0.90, confidence: 0.90 }
+          }
         };
       }
     };
@@ -169,7 +166,7 @@ describe('createActivityIngestionCommitter', () => {
       activitiesCatalog: [existing],
       persistedActivityIds: new Set(['act_survivor']),
       adapter,
-      geminiClient,
+      decisionClient,
       logger: { log() {}, warn() {}, error() {} }
     });
 

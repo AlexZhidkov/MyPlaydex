@@ -142,6 +142,7 @@ export function formatDeduplicationReport(summary = {}) {
 export async function runActivityDeduplication({
   adapter,
   options = {},
+  decisionClient = null,
   geminiClient = null,
   logger = console
 } = {}) {
@@ -156,7 +157,7 @@ export async function runActivityDeduplication({
 
   const plan = await deduplicateCatalog({
     existingActivities: activities,
-    geminiClient,
+    decisionClient: decisionClient || geminiClient,
     noLlm,
     recheck,
     logger
@@ -206,7 +207,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       needsFirestore: true,
       needsGemini: true
     },
-    async ({ logger, firestoreEnv, adapter, effectiveDryRun, geminiClient }) => {
+    async ({ logger, firestoreEnv, adapter, effectiveDryRun, decisionClient, geminiClient }) => {
       const parsedArgs = parseCliArgs(argv, env);
 
       logger.log?.(
@@ -219,12 +220,13 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
         logger.log?.(`[Dedupe CLI] Connected to Firestore project: ${firestoreEnv?.projectId || parsedArgs.project} (APPLY mode).`);
       }
 
-      if (!parsedArgs.noLlm && !geminiClient) {
+      if (!parsedArgs.noLlm && !(decisionClient || geminiClient)) {
         logger.log?.('[Dedupe CLI] GEMINI_API_KEY is unset; skipping LLM duplicate review pass.');
       }
 
       const summary = await runActivityDeduplication({
         adapter,
+        decisionClient,
         geminiClient,
         options: {
           dryRun: effectiveDryRun,

@@ -1,34 +1,42 @@
 /**
- * Tiered-autonomy LLM review pass for borderline `possible_duplicate` Activity pairs
- * (ADR 0017, Issue #78). Evaluates stored Firestore fields in small batches (~10 pairs),
- * auto-merging high/medium duplicates, symmetrically suppressing high/medium distinct pairs,
- * and persisting low-confidence rationale for /admin inspection.
+ * Tiered-autonomy Gemini Decision 2 review pass for borderline `possible_duplicate`
+ * Activity pairs (ADR 0022). Evaluates stored Firestore fields + pre-computed comparison
+ * signals via single-pair `/v1beta/decisions` calls with bounded concurrency,
+ * auto-merging high-probability duplicates, symmetrically suppressing low-probability
+ * distinct pairs, and persisting deterministic signal summaries for /admin inspection.
  */
 
 import { mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
+import { DECISION_CIRCUIT_OPEN_CODE } from './gemini-decision-client.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
-export const DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE = 10;
+export const DEFAULT_DUPLICATE_REVIEW_CONCURRENCY = 6;
+export const DEFAULT_DUPLICATE_MERGE_THRESHOLD = 0.85;
+export const DEFAULT_DUPLICATE_DISTINCT_THRESHOLD = 0.20;
+export const DEFAULT_DUPLICATE_INFO_THRESHOLD = 0.50;
 
-export const DUPLICATE_REVIEW_RESPONSE_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    verdicts: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          pair_id: { type: 'STRING' },
-          verdict: { type: 'STRING', enum: ['duplicate', 'distinct'] },
-          confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] },
-          reason: { type: 'STRING' }
-        },
-        required: ['pair_id', 'verdict', 'confidence', 'reason']
-      }
+export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
+  is_duplicate: {
+    type: 'noul',
+    instructions: [
+      'Determine whether Activity A and Activity B represent the SAME real-world Activity session based ONLY on the provided fields and comparison signals.',
+      'Answer YES (duplicate) for: cross-source Listings of the same Activity (Eventbrite, Humanitix, Meetup, Facebook, council, Venue, Organizer website); same Activity listed under different Organizer records with identical/matching Venue and time; minor title, punctuation, or end-time wording variance at the same Venue; or a dated occurrence of the same weekly recurring Activity at the same Venue and time.',
+      'Answer NO (distinct) for: different Venues, branches, campuses, or suburbs (including location-specific URL paths like /joondalup vs /claremont) even with the same title/Organizer; different skill levels (Beginner vs Intermediate/Advanced); different age groups (Kids/Juniors vs Adults/Seniors); different gender divisions (Men vs Women vs Mixed); concurrent multi-room, multi-court, or separate-class sessions at the same Venue; or distinct dates of a series.'
+    ].join(' '),
+    criteria: {
+      true_description: 'Activity A and Activity B are the same real-world Activity session (or a dated occurrence of the exact same weekly recurring Activity).',
+      false_description: 'Activity A and Activity B are distinct sessions, classes, skill/age/gender divisions, branches, suburbs, or Venues.'
     }
   },
-  required: ['verdicts']
-};
+  has_enough_info: {
+    type: 'noul',
+    instructions: 'Determine whether the provided fields for both Activity A and Activity B contain enough detail to confidently decide if they are duplicate or distinct without needing an Admin to inspect external links.',
+    criteria: {
+      true_description: 'Both Activities have clear titles, schedules, and Venue/Organizer/description details sufficient to make a confident decision.',
+      false_description: 'One or both Activities have sparse, generic, truncated, or ambiguous fields where external link inspection is needed.'
+    }
+  }
+});
 
 function compactValue(value) {
   if (value === null || value === undefined) {
@@ -113,40 +121,84 @@ export function buildDuplicatePairId(activityId, candidateId) {
   return `${activityId}::${candidateId}`;
 }
 
-export const DUPLICATE_REVIEW_SYSTEM_INSTRUCTION = [
-  'You are reviewing borderline duplicate Activity pairs for MyPlaydex (an amateur sports, fitness, cultural, and community activity discovery platform in Greater Perth, Western Australia).',
-  'Evaluate ONLY the stored Firestore fields provided in the user message. Do not assume or invent external page details.',
-  '',
-  'Rubric:',
-  '- Return verdict "duplicate" for:',
-  '  * Cross-source matches of the same Activity (e.g., listed on Eventbrite, Humanitix, Meetup, Facebook, council, venue, or organizer website).',
-  '  * The same event cross-posted or scraped under different Organizer records (e.g., identical specific title, date, and Venue/Online or shared base URL with differing tracking parameters).',
-  '  * Minor title, punctuation, or time/end-time wording variance for the same session at the same Venue.',
-  '  * A dated occurrence of the same weekly recurring Activity at the same Venue and time.',
-  '- Return verdict "distinct" for:',
-  '  * Different Venues, branches, campuses, or suburbs (e.g., different branch names or location-specific timetable URLs such as /timetables/joondalup vs /timetables/claremont), even when the title, schedule, or parent organization is the same.',
-  '  * Different skill levels (e.g., Beginner vs Intermediate/Advanced).',
-  '  * Different age groups (e.g., Kids/Juniors vs Adults/Seniors).',
-  '  * Different gender divisions (e.g., Men\'s vs Women\'s vs Mixed).',
-  '  * Concurrent multi-room, multi-court, or separate-class sessions at the same Venue.',
-  '  * Distinct dates of a multi-date series or separate sessions.',
-  '- Confidence tiers:',
-  '  * "high" or "medium": Stored fields clearly support "duplicate" or "distinct".',
-  '  * "low": Stored fields are sparse, truncated, or ambiguous so a human Admin should inspect the external links.',
-  '- Provide a concise 1-sentence reason for every pair.'
-].join('\n');
+export function buildDuplicateDecisionInput(pair, signals) {
+  const sumA = summarizeActivityForDuplicateReview(pair.activity);
+  const sumB = summarizeActivityForDuplicateReview(pair.candidate);
 
-function buildDuplicateReviewPrompt(pairs = []) {
-  const serializedPairs = pairs.map((pair, idx) => ({
-    pair_id: pair.pairId || buildDuplicatePairId(pair.activity?.id || idx, pair.candidate?.id || idx),
-    activity_a: summarizeActivityForDuplicateReview(pair.activity),
-    activity_b: summarizeActivityForDuplicateReview(pair.candidate)
-  }));
+  const signalLines = [
+    `Date/Weekday Match: ${signals.scheduleDateMatches ? 'yes' : 'no'}`,
+    `Start Time Diff: ${signals.timeDiffMinutes !== null ? `${signals.timeDiffMinutes} minutes` : 'unknown (one or both missing start_time)'}`,
+    `Same Canonical Venue: ${signals.sameCanonicalVenue ? 'yes' : 'no'}`,
+    `Venue Distance: ${signals.distanceMeters !== null ? `${signals.distanceMeters}m` : 'unknown (fallback pin)'}`,
+    `Fallback Venue Pin: A=${signals.fallbackA ? 'yes' : 'no'}, B=${signals.fallbackB ? 'yes' : 'no'}`,
+    `Same Canonical Organizer: ${signals.sameOrg ? 'yes' : 'no'}`,
+    `Shared Normalized URL: ${signals.sharedUrl ? 'yes' : 'no'}`,
+    `Title Token Jaccard: ${signals.jaccard}${signals.allSmallerContained ? ' (smaller title contained in larger)' : ''}`
+  ];
 
   return [
-    'Pairs JSON:',
-    JSON.stringify(serializedPairs)
+    'Comparison Signals:',
+    ...signalLines,
+    '',
+    'Activity A:',
+    JSON.stringify(sumA),
+    '',
+    'Activity B:',
+    JSON.stringify(sumB)
   ].join('\n');
+}
+
+export function formatDuplicateSignalReason(pDuplicate, pEnoughInfo, signals) {
+  const dupPct = Math.round((pDuplicate ?? 0) * 100);
+  const infoPart = typeof pEnoughInfo === 'number' ? ` (info ${Math.round(pEnoughInfo * 100)}%)` : '';
+  const parts = [`${dupPct}% duplicate${infoPart}`];
+
+  if (signals.sameCanonicalVenue) {
+    parts.push('same Venue');
+  } else if (signals.distanceMeters !== null) {
+    parts.push(`${signals.distanceMeters}m apart`);
+  } else {
+    parts.push('fallback Venue');
+  }
+
+  if (signals.timeDiffMinutes !== null) {
+    parts.push(`${signals.timeDiffMinutes}m apart`);
+  } else {
+    parts.push('missing time');
+  }
+
+  parts.push(signals.sameOrg ? 'same Organizer' : 'different Organizer');
+  parts.push(`Jaccard ${signals.jaccard.toFixed(2)}`);
+  return parts.join(' · ');
+}
+
+export function classifyDuplicateDecision({
+  pDuplicate,
+  pEnoughInfo,
+  signals,
+  mergeThreshold = DEFAULT_DUPLICATE_MERGE_THRESHOLD,
+  distinctThreshold = DEFAULT_DUPLICATE_DISTINCT_THRESHOLD,
+  infoThreshold = DEFAULT_DUPLICATE_INFO_THRESHOLD
+}) {
+  if (typeof pDuplicate !== 'number' || Number.isNaN(pDuplicate)) {
+    return { action: 'no_verdict', verdict: null, confidence: null, reason: '' };
+  }
+
+  const effectiveInfo = typeof pEnoughInfo === 'number' && !Number.isNaN(pEnoughInfo) ? pEnoughInfo : 0;
+  const reason = formatDuplicateSignalReason(pDuplicate, effectiveInfo, signals);
+
+  if (pDuplicate >= mergeThreshold && effectiveInfo >= infoThreshold) {
+    return { action: 'merge', verdict: 'duplicate', confidence: 'high', reason };
+  }
+  if (pDuplicate <= distinctThreshold) {
+    return { action: 'distinct', verdict: 'distinct', confidence: 'high', reason };
+  }
+  return {
+    action: 'flag',
+    verdict: pDuplicate >= 0.5 ? 'duplicate' : 'distinct',
+    confidence: 'low',
+    reason
+  };
 }
 
 function hasExistingDuplicateReview(doc, candidate, activityId, candidateId) {
@@ -154,15 +206,6 @@ function hasExistingDuplicateReview(doc, candidate, activityId, candidateId) {
     doc?.duplicate_review?.candidate_id === candidateId ||
     candidate?.duplicate_review?.candidate_id === activityId
   );
-}
-
-function chunkPairs(items, size) {
-  const safeSize = Math.max(1, Math.floor(size || DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE));
-  const chunks = [];
-  for (let i = 0; i < items.length; i += safeSize) {
-    chunks.push(items.slice(i, i + safeSize));
-  }
-  return chunks;
 }
 
 function buildPairResult({
@@ -314,24 +357,32 @@ function createEmptyStats(candidatesCount = 0) {
   };
 }
 
+function isCircuitBreakerOpenError(err) {
+  return err?.code === DECISION_CIRCUIT_OPEN_CODE || err?.code === GEMINI_CIRCUIT_OPEN_CODE;
+}
+
 /**
- * Shared internal runner for batched Gemini structured-JSON review of borderline pairs.
+ * Shared internal runner for single-pair Gemini Decision 2 review of borderline pairs.
  */
 async function runBorderlineReviewPass({
   borderlinePairs = [],
   catalog = [],
   initialUpdates = [],
   initialDeletes = [],
-  geminiClient = null,
+  decisionClient = null,
   recheck = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  concurrency = DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   now = () => new Date().toISOString(),
   logger = console,
   ops
 }) {
   const stats = createEmptyStats(borderlinePairs.length);
 
-  if (!geminiClient || borderlinePairs.length === 0) {
+  const activeClient = decisionClient && typeof decisionClient.createDecision === 'function'
+    ? decisionClient
+    : null;
+
+  if (!activeClient || borderlinePairs.length === 0) {
     return {
       updates: initialUpdates,
       deleteIds: initialDeletes,
@@ -339,8 +390,8 @@ async function runBorderlineReviewPass({
       llmClusters: [],
       merges: [],
       llmReview: {
-        enabled: Boolean(geminiClient),
-        model: geminiClient?.model || null,
+        enabled: Boolean(activeClient),
+        model: activeClient?.model || null,
         circuitBreakerTripped: false,
         circuitBreakerReason: null,
         pairResults: [],
@@ -413,128 +464,134 @@ async function runBorderlineReviewPass({
       continue;
     }
 
-    eligiblePairs.push({ pairId, activityId, candidateId, activity: doc, candidate });
+    const signals = ops.computePairComparisonSignals(doc, candidate);
+    eligiblePairs.push({ pairId, activityId, candidateId, activity: doc, candidate, signals });
   }
 
   const errors = [];
-  const initialBreaker = geminiClient?.getCircuitBreakerState?.();
+  const initialBreaker = activeClient.getCircuitBreakerState?.();
   let circuitBreakerTripped = Boolean(initialBreaker?.tripped);
   let circuitBreakerReason = initialBreaker?.reason ?? null;
+  const decisionsByPairId = new Map();
 
-  if (!circuitBreakerTripped) {
-    for (const batch of chunkPairs(eligiblePairs, batchSize)) {
-      const currentBreaker = geminiClient?.getCircuitBreakerState?.();
-      if (currentBreaker?.tripped) {
-        circuitBreakerTripped = true;
-        circuitBreakerReason = currentBreaker.reason ?? circuitBreakerReason;
-        break;
-      }
+  if (!circuitBreakerTripped && eligiblePairs.length > 0) {
+    const workerCount = Math.max(1, Math.min(Math.floor(concurrency || DEFAULT_DUPLICATE_REVIEW_CONCURRENCY), eligiblePairs.length));
+    let cursor = 0;
 
-      let response;
-      try {
-        response = await geminiClient.generateStructuredJson({
-          systemInstruction: DUPLICATE_REVIEW_SYSTEM_INSTRUCTION,
-          prompt: buildDuplicateReviewPrompt(batch),
-          responseSchema: DUPLICATE_REVIEW_RESPONSE_SCHEMA,
-          contextLabel: `duplicate-review (${batch.length} pairs)`
-        });
-        stats.batches += 1;
-      } catch (err) {
-        if (err?.code === GEMINI_CIRCUIT_OPEN_CODE) {
+    async function runWorker() {
+      while (cursor < eligiblePairs.length) {
+        if (circuitBreakerTripped || activeClient.getCircuitBreakerState?.()?.tripped) {
+          const breaker = activeClient.getCircuitBreakerState?.();
           circuitBreakerTripped = true;
-          circuitBreakerReason = err.circuitBreakerReason || geminiClient?.getCircuitBreakerState?.()?.reason || circuitBreakerReason;
+          circuitBreakerReason = breaker?.reason ?? circuitBreakerReason;
           break;
         }
 
-        stats.failedBatches += 1;
-        const breakerAfterErr = geminiClient?.getCircuitBreakerState?.();
-        const tripped = Boolean(breakerAfterErr?.tripped || err?.circuitBreakerTripped);
-        const reason = breakerAfterErr?.reason || err?.circuitBreakerReason || 'transient_error';
-        errors.push({
-          message: err?.message || String(err),
-          status: err?.status ?? null,
-          tripCircuitBreaker: tripped,
-          reason
-        });
-        logger?.warn?.(
-          `[Dedupe LLM] Batch review failed (${reason}): ${err?.message || err}`
-        );
-        if (tripped) {
-          circuitBreakerTripped = true;
-          circuitBreakerReason = reason;
+        const pair = eligiblePairs[cursor];
+        cursor += 1;
+        if (!pair) break;
+
+        try {
+          const response = await activeClient.createDecision({
+            input: buildDuplicateDecisionInput(pair, pair.signals),
+            questions: DUPLICATE_DECISION_QUESTIONS
+          });
+          stats.batches += 1;
+          decisionsByPairId.set(pair.pairId, response);
+        } catch (err) {
+          if (isCircuitBreakerOpenError(err)) {
+            circuitBreakerTripped = true;
+            circuitBreakerReason = err.circuitBreakerReason || activeClient.getCircuitBreakerState?.()?.reason || circuitBreakerReason;
+            break;
+          }
+
+          stats.failedBatches += 1;
+          const breakerAfterErr = activeClient.getCircuitBreakerState?.();
+          const tripped = Boolean(breakerAfterErr?.tripped || err?.circuitBreakerTripped);
+          const reason = breakerAfterErr?.reason || err?.circuitBreakerReason || 'transient_error';
+          errors.push({
+            message: err?.message || String(err),
+            status: err?.status ?? null,
+            tripCircuitBreaker: tripped,
+            reason
+          });
           logger?.warn?.(
-            `[Dedupe LLM] Circuit breaker active (${reason}); skipping remaining batches.`
+            `[Dedupe Decision] Pair review failed (${reason}): ${err?.message || err}`
           );
-          break;
-        }
-        continue;
-      }
-
-      const verdictsByPairId = new Map(
-        (Array.isArray(response?.verdicts) ? response.verdicts : [])
-          .filter(v => v && typeof v.pair_id === 'string')
-          .map(v => [v.pair_id, v])
-      );
-
-      const reviewedAt = now();
-
-      for (const pair of batch) {
-        const activityId = resolveLiveId(pair.activityId);
-        const candidateId = resolveLiveId(pair.candidateId);
-        if (!activityId || !candidateId || activityId === candidateId) continue;
-
-        const doc = state.catalogById.get(activityId);
-        const candidate = state.catalogById.get(candidateId);
-        if (!doc || !candidate) continue;
-
-        const verdictObj = verdictsByPairId.get(pair.pairId);
-        const verdict = verdictObj?.verdict;
-        const confidence = verdictObj?.confidence;
-        const reason = typeof verdictObj?.reason === 'string' ? verdictObj.reason.trim() : '';
-
-        if (
-          (verdict !== 'duplicate' && verdict !== 'distinct') ||
-          (confidence !== 'high' && confidence !== 'medium' && confidence !== 'low')
-        ) {
-          stats.noVerdict += 1;
-          pairResults.push(buildPairResult({ pairId: pair.pairId, doc, candidate, action: 'no_verdict' }));
-          continue;
-        }
-
-        stats.evaluated += 1;
-
-        if (confidence === 'low') {
-          pairResults.push(flagLowConfidencePair({
-            doc,
-            candidate,
-            verdict,
-            reason,
-            model: geminiClient.model,
-            reviewedAt,
-            state
-          }));
-        } else if (verdict === 'duplicate') {
-          pairResults.push(applyDuplicateVerdict({
-            pairId: pair.pairId,
-            doc,
-            candidate,
-            confidence,
-            reason,
-            state,
-            ops
-          }));
-        } else {
-          pairResults.push(applyDistinctVerdict({
-            pairId: pair.pairId,
-            doc,
-            candidate,
-            confidence,
-            reason,
-            state,
-            ops
-          }));
+          if (tripped) {
+            circuitBreakerTripped = true;
+            circuitBreakerReason = reason;
+            logger?.warn?.(
+              `[Dedupe Decision] Circuit breaker active (${reason}); skipping remaining pairs.`
+            );
+            break;
+          }
         }
       }
+    }
+
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  const reviewedAt = now();
+  for (const pair of eligiblePairs) {
+    if (!decisionsByPairId.has(pair.pairId)) continue;
+
+    const activityId = resolveLiveId(pair.activityId);
+    const candidateId = resolveLiveId(pair.candidateId);
+    if (!activityId || !candidateId || activityId === candidateId) continue;
+
+    const doc = state.catalogById.get(activityId);
+    const candidate = state.catalogById.get(candidateId);
+    if (!doc || !candidate) continue;
+
+    const response = decisionsByPairId.get(pair.pairId);
+    const pDuplicate = response?.answers?.is_duplicate?.noul;
+    const pEnoughInfo = response?.answers?.has_enough_info?.noul;
+    const classified = classifyDuplicateDecision({
+      pDuplicate,
+      pEnoughInfo,
+      signals: pair.signals
+    });
+
+    if (classified.action === 'no_verdict') {
+      stats.noVerdict += 1;
+      pairResults.push(buildPairResult({ pairId: pair.pairId, doc, candidate, action: 'no_verdict' }));
+      continue;
+    }
+
+    stats.evaluated += 1;
+
+    if (classified.action === 'flag') {
+      pairResults.push(flagLowConfidencePair({
+        doc,
+        candidate,
+        verdict: classified.verdict,
+        reason: classified.reason,
+        model: activeClient.model,
+        reviewedAt,
+        state
+      }));
+    } else if (classified.action === 'merge') {
+      pairResults.push(applyDuplicateVerdict({
+        pairId: pair.pairId,
+        doc,
+        candidate,
+        confidence: classified.confidence,
+        reason: classified.reason,
+        state,
+        ops
+      }));
+    } else {
+      pairResults.push(applyDistinctVerdict({
+        pairId: pair.pairId,
+        doc,
+        candidate,
+        confidence: classified.confidence,
+        reason: classified.reason,
+        state,
+        ops
+      }));
     }
   }
 
@@ -546,7 +603,7 @@ async function runBorderlineReviewPass({
     merges: state.merges,
     llmReview: {
       enabled: true,
-      model: geminiClient.model || null,
+      model: activeClient.model || null,
       circuitBreakerTripped,
       circuitBreakerReason,
       pairResults,
@@ -562,9 +619,10 @@ async function runBorderlineReviewPass({
 export async function reviewCatalogBorderlineDuplicates({
   plan,
   activities = [],
+  decisionClient = null,
   geminiClient = null,
   recheck = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  concurrency = DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   now = () => new Date().toISOString(),
   logger = console,
   ops
@@ -579,9 +637,9 @@ export async function reviewCatalogBorderlineDuplicates({
     catalog: activities,
     initialUpdates: baseUpdates,
     initialDeletes: baseDeletes,
-    geminiClient,
+    decisionClient: decisionClient || geminiClient,
     recheck,
-    batchSize,
+    concurrency,
     now,
     logger,
     ops
@@ -613,9 +671,10 @@ export async function reviewIngestionBorderlineDuplicates({
   activitiesToUpsert = [],
   catalog = [],
   existingIds = [],
+  decisionClient = null,
   geminiClient = null,
   noLlm = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  concurrency = DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   now = () => new Date().toISOString(),
   logger = console,
   ops
@@ -644,19 +703,20 @@ export async function reviewIngestionBorderlineDuplicates({
     }
   }
 
+  const candidateClient = decisionClient || geminiClient;
   const activeClient =
     !noLlm &&
-    geminiClient &&
-    typeof geminiClient.generateStructuredJson === 'function'
-      ? geminiClient
+    candidateClient &&
+    typeof candidateClient.createDecision === 'function'
+      ? candidateClient
       : null;
 
   const result = await runBorderlineReviewPass({
     borderlinePairs,
     catalog,
-    geminiClient: activeClient,
+    decisionClient: activeClient,
     recheck: false,
-    batchSize,
+    concurrency,
     now,
     logger,
     ops
@@ -696,7 +756,7 @@ export async function reviewIngestionBorderlineDuplicates({
   const llmStats = result.llmReview?.stats || {};
   if ((llmStats.candidates ?? 0) > 0) {
     logger?.log?.(
-      `[Dedupe LLM] Reviewed ${llmStats.evaluated ?? 0}/${llmStats.candidates} borderline pair(s): merged=${llmStats.merged ?? 0}, distinct=${llmStats.markedDistinct ?? 0}, admin=${llmStats.flaggedForAdmin ?? 0}, failedBatches=${llmStats.failedBatches ?? 0}`
+      `[Dedupe Decision] Reviewed ${llmStats.evaluated ?? 0}/${llmStats.candidates} borderline pair(s): merged=${llmStats.merged ?? 0}, distinct=${llmStats.markedDistinct ?? 0}, admin=${llmStats.flaggedForAdmin ?? 0}, failed=${llmStats.failedBatches ?? 0}`
     );
   }
 

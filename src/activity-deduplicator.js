@@ -9,7 +9,7 @@ import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { computeTokenSimilarity, tokenizeNormalized } from './entity-matcher.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import {
-  DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   reviewCatalogBorderlineDuplicates,
   reviewIngestionBorderlineDuplicates
 } from './duplicate-activity-reviewer.js';
@@ -567,16 +567,7 @@ function isSuppressedDuplicatePair(a, b) {
   return false;
 }
 
-function evaluateCandidateMatch(incoming, candidate) {
-  const incomingKey = buildSourceKey(incoming);
-  if (hasSourceKey(candidate, incomingKey) || (incoming.id && candidate.id === incoming.id)) {
-    return { action: 'merge', reason: 'source_key', score: 1000 };
-  }
-
-  if (isSuppressedDuplicatePair(incoming, candidate)) {
-    return { action: 'keep', reason: 'not_duplicate_of', score: 0 };
-  }
-
+export function computePairComparisonSignals(incoming = {}, candidate = {}) {
   const schedA = incoming.schedule || {};
   const schedB = candidate.schedule || {};
   const isWeeklyA = schedA.recurrence === 'weekly';
@@ -595,17 +586,9 @@ function evaluateCandidateMatch(incoming, candidate) {
     scheduleDateMatches = dayA !== null && dayB !== null && dayA === dayB;
   }
 
-  if (!scheduleDateMatches) {
-    return { action: 'keep', reason: 'different_date', score: 0 };
-  }
-
   const minA = parseMinutesSinceMidnight(schedA.start_time);
   const minB = parseMinutesSinceMidnight(schedB.start_time);
-  const timeDiff = minA !== null && minB !== null ? Math.abs(minA - minB) : null;
-
-  if (timeDiff !== null && timeDiff > 60) {
-    return { action: 'keep', reason: 'different_time', score: 0 };
-  }
+  const timeDiffMinutes = minA !== null && minB !== null ? Math.abs(minA - minB) : null;
 
   const fallbackA = isFallbackVenueOrCentroid(incoming);
   const fallbackB = isFallbackVenueOrCentroid(candidate);
@@ -616,10 +599,6 @@ function evaluateCandidateMatch(incoming, candidate) {
       (incoming.venue?.google_place_id && candidate.venue?.google_place_id && incoming.venue.google_place_id === candidate.venue.google_place_id))
   );
 
-  if (!sameCanonicalVenue && hasConflictingActivityLocations(incoming, candidate, fallbackA, fallbackB)) {
-    return { action: 'keep', reason: 'different_location', score: 0 };
-  }
-
   let nonFallbackDistanceMeters = Infinity;
   if (!fallbackA && !fallbackB && hasValidCoordinates(incoming.venue?.coordinates) && hasValidCoordinates(candidate.venue?.coordinates)) {
     nonFallbackDistanceMeters = calculateDistanceKm(
@@ -628,17 +607,67 @@ function evaluateCandidateMatch(incoming, candidate) {
     ) * 1000;
   }
 
-  const within250m = sameCanonicalVenue || nonFallbackDistanceMeters <= 250;
-  const within500m = sameCanonicalVenue || nonFallbackDistanceMeters <= 500;
-
   const tokensA = tokenizeNormalized(incoming.title || '');
   const tokensB = tokenizeNormalized(candidate.title || '');
   const { jaccard, allSmallerContained } = computeTokenSimilarity(tokensA, tokensB);
+  const sameOrg = isCanonicalOrganizerMatch(incoming, candidate);
+  const sharedUrl = hasSharedNormalizedSourceUrl(incoming, candidate);
+
+  return {
+    minA,
+    minB,
+    scheduleDateMatches,
+    timeDiffMinutes,
+    fallbackA,
+    fallbackB,
+    sameCanonicalVenue,
+    nonFallbackDistanceMeters,
+    distanceMeters: Number.isFinite(nonFallbackDistanceMeters) ? Math.round(nonFallbackDistanceMeters) : null,
+    tokensA,
+    tokensB,
+    jaccard: Number(jaccard.toFixed(2)),
+    rawJaccard: jaccard,
+    allSmallerContained,
+    sameOrg,
+    sharedUrl
+  };
+}
+
+function evaluateCandidateMatch(incoming, candidate) {
+  const incomingKey = buildSourceKey(incoming);
+  if (hasSourceKey(candidate, incomingKey) || (incoming.id && candidate.id === incoming.id)) {
+    return { action: 'merge', reason: 'source_key', score: 1000 };
+  }
+
+  if (isSuppressedDuplicatePair(incoming, candidate)) {
+    return { action: 'keep', reason: 'not_duplicate_of', score: 0 };
+  }
+
+  const signals = computePairComparisonSignals(incoming, candidate);
+  if (!signals.scheduleDateMatches) {
+    return { action: 'keep', reason: 'different_date', score: 0 };
+  }
+
+  const timeDiff = signals.timeDiffMinutes;
+  if (timeDiff !== null && timeDiff > 60) {
+    return { action: 'keep', reason: 'different_time', score: 0 };
+  }
+
+  const { fallbackA, fallbackB, sameCanonicalVenue, nonFallbackDistanceMeters } = signals;
+  if (!sameCanonicalVenue && hasConflictingActivityLocations(incoming, candidate, fallbackA, fallbackB)) {
+    return { action: 'keep', reason: 'different_location', score: 0 };
+  }
+
+  const within250m = sameCanonicalVenue || nonFallbackDistanceMeters <= 250;
+  const within500m = sameCanonicalVenue || nonFallbackDistanceMeters <= 500;
+  const within2km = sameCanonicalVenue || nonFallbackDistanceMeters <= 2000;
+
+  const jaccard = signals.rawJaccard;
+  const { allSmallerContained, sameOrg, minA, minB } = signals;
   const exactNormalizedTitle = slugify(incoming.title || '') !== '' && slugify(incoming.title || '') === slugify(candidate.title || '');
   const strongTitle = jaccard >= 0.65 || allSmallerContained;
   const moderateTitle = jaccard >= 0.35;
   const weakTitle = jaccard >= 0.25;
-  const sameOrg = isCanonicalOrganizerMatch(incoming, candidate);
 
   const bothMissingStartTime = minA === null && minB === null;
   const timesWithin30 = timeDiff !== null && timeDiff <= 30;
@@ -647,7 +676,7 @@ function evaluateCandidateMatch(incoming, candidate) {
   const venueNameB = normalizeVenueNameForDedup(candidate.venue?.name);
   const sameNormalizedVenueName = venueNameA !== '' && venueNameA === venueNameB;
   const bothVirtualVenue = sameNormalizedVenueName && isVirtualOrOnlineVenueName(incoming.venue?.name);
-  const sharedNormalizedUrl = exactNormalizedTitle && hasSharedNormalizedSourceUrl(incoming, candidate);
+  const sharedNormalizedUrl = exactNormalizedTitle && signals.sharedUrl;
 
   if (timesWithin30 && within250m && (strongTitle || (sameOrg && moderateTitle))) {
     return {
@@ -670,7 +699,8 @@ function evaluateCandidateMatch(incoming, candidate) {
 
   if (
     (within500m && (weakTitle || sameOrg)) ||
-    ((fallbackA || fallbackB) && exactNormalizedTitle && (sameOrg || sameNormalizedVenueName))
+    ((fallbackA || fallbackB) && exactNormalizedTitle && (sameOrg || sameNormalizedVenueName)) ||
+    (((fallbackA || fallbackB) || within2km) && (jaccard >= 0.45 || allSmallerContained))
   ) {
     return {
       action: 'flag_borderline',
@@ -1238,34 +1268,36 @@ export function planActivityDeduplication(existingActivities = []) {
 const REVIEW_OPS = {
   clearPossibleDuplicateFlag,
   compareActivitySurvivorOrder,
+  computePairComparisonSignals,
   extractSourceReferences,
   isSuppressedDuplicatePair,
   mergeClusterPair
 };
 
 /**
- * Runs deterministic catalog deduplication followed by optional LLM borderline review.
+ * Runs deterministic catalog deduplication followed by optional Gemini Decision 2 borderline review.
  *
  * @param {object} [params={}]
  * @returns {Promise<object>}
  */
 export async function deduplicateCatalog({
   existingActivities = [],
+  decisionClient = null,
   geminiClient = null,
   noLlm = false,
   recheck = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  concurrency = DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   now = () => new Date().toISOString(),
   logger = console
 } = {}) {
   const basePlan = planActivityDeduplication(existingActivities);
-  const activeGeminiClient = noLlm ? null : geminiClient;
+  const activeClient = noLlm ? null : (decisionClient || geminiClient);
   return reviewCatalogBorderlineDuplicates({
     plan: basePlan,
     activities: existingActivities,
-    geminiClient: activeGeminiClient,
+    decisionClient: activeClient,
     recheck,
-    batchSize,
+    concurrency,
     now,
     logger,
     ops: REVIEW_OPS
@@ -1273,7 +1305,7 @@ export async function deduplicateCatalog({
 }
 
 /**
- * Runs deterministic ingestion deduplication followed by optional LLM borderline review,
+ * Runs deterministic ingestion deduplication followed by optional Gemini Decision 2 borderline review,
  * returning one uniform `merges` / `activitiesToUpsert` / `deleteIds` delta.
  *
  * @param {object} [params={}]
@@ -1283,9 +1315,10 @@ export async function deduplicateAndReviewIngestion({
   incoming = [],
   catalog = [],
   persistedIds = [],
+  decisionClient = null,
   geminiClient = null,
   noLlm = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  concurrency = DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   now = () => new Date().toISOString(),
   logger = console
 } = {}) {
@@ -1294,9 +1327,9 @@ export async function deduplicateAndReviewIngestion({
     activitiesToUpsert: dedupResult.activitiesToUpsert,
     catalog: dedupResult.catalog,
     existingIds: persistedIds,
-    geminiClient,
+    decisionClient: decisionClient || geminiClient,
     noLlm,
-    batchSize,
+    concurrency,
     now,
     logger,
     ops: REVIEW_OPS
@@ -1313,7 +1346,7 @@ export async function deduplicateAndReviewIngestion({
 }
 
 /**
- * Runs optional LLM borderline review over already-staged Activities (e.g. during committer flush),
+ * Runs optional Gemini Decision 2 borderline review over already-staged Activities (e.g. during committer flush),
  * returning the same uniform `merges` / `activitiesToUpsert` / `deleteIds` delta.
  *
  * @param {object} [params={}]
@@ -1323,9 +1356,10 @@ export async function reviewStagedActivities({
   stagedActivities = [],
   catalog = [],
   persistedIds = [],
+  decisionClient = null,
   geminiClient = null,
   noLlm = false,
-  batchSize = DEFAULT_DUPLICATE_REVIEW_BATCH_SIZE,
+  concurrency = DEFAULT_DUPLICATE_REVIEW_CONCURRENCY,
   now = () => new Date().toISOString(),
   logger = console
 } = {}) {
@@ -1333,9 +1367,9 @@ export async function reviewStagedActivities({
     activitiesToUpsert: stagedActivities,
     catalog,
     existingIds: persistedIds,
-    geminiClient,
+    decisionClient: decisionClient || geminiClient,
     noLlm,
-    batchSize,
+    concurrency,
     now,
     logger,
     ops: REVIEW_OPS

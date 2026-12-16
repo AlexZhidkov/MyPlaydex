@@ -684,25 +684,20 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
     created_at: '2026-11-02T00:00:00.000Z'
   });
 
-  // 1. Dry-run with geminiClient evaluates borderline pair and formats LLM report without mutating Firestore
+  // 1. Dry-run with decisionClient evaluates borderline pair and formats LLM report without mutating Firestore
   const dryRunMock = createMockAdapter([borderlineA, borderlineB], { dryRun: true });
   const drySummary = await runActivityDeduplication({
     adapter: dryRunMock.adapter,
     options: { dryRun: true },
-    geminiClient: {
-      model: 'gemini-2.5-flash-lite',
-      async generateStructuredJson({ prompt }) {
-        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
-        assert.equal(pairs.length, 1);
+    decisionClient: {
+      model: 'gemini-decision-2',
+      async createDecision({ input }) {
+        assert.match(input, /Comparison Signals:/);
         return {
-          verdicts: [
-            {
-              pair_id: pairs[0].pair_id,
-              verdict: 'duplicate',
-              confidence: 'high',
-              reason: 'Same Tuesday evening session at Loftus.'
-            }
-          ]
+          answers: {
+            is_duplicate: { type: 'noul', noul: 0.95, confidence: 0.95 },
+            has_enough_info: { type: 'noul', noul: 0.90, confidence: 0.90 }
+          }
         };
       }
     },
@@ -714,20 +709,20 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
   const dryReport = formatDeduplicationReport(drySummary);
   assert.match(dryReport, /LLM Duplicate Review/i);
   assert.match(dryReport, /high/i);
-  assert.match(dryReport, /Same Tuesday evening session at Loftus/);
+  assert.match(dryReport, /95% duplicate/i);
   assert.match(dryReport, /merged/i);
 
-  // 2. --no-llm skips geminiClient even when provided
+  // 2. --no-llm skips decisionClient even when provided
   let llmCalled = false;
   const noLlmMock = createMockAdapter([borderlineA, borderlineB], { dryRun: false });
   const noLlmSummary = await runActivityDeduplication({
     adapter: noLlmMock.adapter,
     options: { dryRun: false, noLlm: true },
-    geminiClient: {
-      model: 'gemini-3.1-flash-lite',
-      async generateStructuredJson() {
+    decisionClient: {
+      model: 'gemini-decision-2',
+      async createDecision() {
         llmCalled = true;
-        return { verdicts: [] };
+        return { answers: {} };
       }
     },
     logger: { log() {}, warn() {}, error() {} }
@@ -735,24 +730,19 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
   assert.equal(llmCalled, false);
   assert.equal(noLlmSummary.llmReview.enabled, false);
 
-  // 3. --apply commits LLM resolution to Firestore
+  // 3. --apply commits Decision 2 resolution to Firestore
   const applyMock = createMockAdapter([borderlineA, borderlineB], { dryRun: false });
   const applySummary = await runActivityDeduplication({
     adapter: applyMock.adapter,
     options: { dryRun: false },
-    geminiClient: {
-      model: 'gemini-2.5-flash-lite',
-      async generateStructuredJson({ prompt }) {
-        const pairs = JSON.parse(prompt.split('Pairs JSON:\n')[1]);
+    decisionClient: {
+      model: 'gemini-decision-2',
+      async createDecision() {
         return {
-          verdicts: [
-            {
-              pair_id: pairs[0].pair_id,
-              verdict: 'distinct',
-              confidence: 'medium',
-              reason: 'Different sport/activity despite same venue.'
-            }
-          ]
+          answers: {
+            is_duplicate: { type: 'noul', noul: 0.08, confidence: 0.92 },
+            has_enough_info: { type: 'noul', noul: 0.90, confidence: 0.90 }
+          }
         };
       }
     },
