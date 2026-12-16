@@ -5,6 +5,10 @@ import {
   deduplicateCatalog,
   reviewStagedActivities
 } from '../src/activity-deduplicator.js';
+import {
+  buildDuplicateDecisionInput,
+  summarizeActivityForDuplicateReview
+} from '../src/duplicate-activity-reviewer.js';
 import { createActivityIngestionCommitter } from '../src/activity-ingestion-committer.js';
 import { createGeminiDecisionClient } from '../src/gemini-decision-client.js';
 import { createMemoryFirestoreAdapter } from './helpers/memory-firestore-adapter.js';
@@ -843,5 +847,40 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.equal(byId.get('org_lowdup_b').duplicate_review.confidence, 'low');
     assert.equal(byId.get('org_lowinfo_b').review_reason, 'possible_duplicate');
     assert.equal(byId.get('org_lowinfo_b').duplicate_review.confidence, 'low');
+  });
+
+  it('omits source_url and Shared Normalized URL from AI reviewer input', () => {
+    const actA = makeActivity({
+      id: 'act_url_a',
+      source_url: 'https://www.facebook.com/events/1841998640304789'
+    });
+    const actB = makeActivity({
+      id: 'act_url_b',
+      source_url: 'https://www.facebook.com/events/1748759550151585'
+    });
+
+    const summary = summarizeActivityForDuplicateReview(actA);
+    assert.equal('source_url' in summary, false);
+
+    const input = buildDuplicateDecisionInput(
+      { activity: actA, candidate: actB },
+      {
+        scheduleDateMatches: true,
+        timeDiffMinutes: 0,
+        sameCanonicalVenue: false,
+        distanceMeters: null,
+        fallbackA: true,
+        fallbackB: true,
+        sameOrg: true,
+        sharedUrl: true,
+        jaccard: 0.5,
+        allSmallerContained: false
+      }
+    );
+
+    assert.doesNotMatch(input, /source_url/);
+    assert.doesNotMatch(input, /Shared Normalized URL/);
+    assert.doesNotMatch(input, /1841998640304789/);
+    assert.doesNotMatch(input, /1748759550151585/);
   });
 });

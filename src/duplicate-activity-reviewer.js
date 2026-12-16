@@ -21,7 +21,7 @@ export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
     instructions: [
       'Determine whether Activity A and Activity B represent the SAME real-world Activity session based ONLY on the provided fields and comparison signals.',
       'Answer YES (duplicate) for: cross-source Listings of the same Activity (Eventbrite, Humanitix, Meetup, Facebook, council, Venue, Organizer website); same Activity listed under different Organizer records with identical/matching Venue and time; minor title, punctuation, or end-time wording variance at the same Venue; or a dated occurrence of the same weekly recurring Activity at the same Venue and time.',
-      'Answer NO (distinct) for: different Venues, branches, campuses, or suburbs (including location-specific URL paths like /joondalup vs /claremont) even with the same title/Organizer; different skill levels (Beginner vs Intermediate/Advanced); different age groups (Kids/Juniors vs Adults/Seniors); different gender divisions (Men vs Women vs Mixed); concurrent multi-room, multi-court, or separate-class sessions at the same Venue; or distinct dates of a series.'
+      'Answer NO (distinct) for: different Venues, branches, campuses, or suburbs even with the same title/Organizer; different skill levels (Beginner vs Intermediate/Advanced); different age groups (Kids/Juniors vs Adults/Seniors); different gender divisions (Men vs Women vs Mixed); concurrent multi-room, multi-court, or separate-class sessions at the same Venue; or distinct dates of a series.'
     ].join(' '),
     criteria: {
       true_description: 'Activity A and Activity B are the same real-world Activity session (or a dated occurrence of the exact same weekly recurring Activity).',
@@ -112,8 +112,7 @@ export function summarizeActivityForDuplicateReview(activity = {}) {
         }
       : undefined,
     demographics: activity.demographics,
-    source: activity.source,
-    source_url: activity.source_url
+    source: activity.source
   }) || {};
 }
 
@@ -132,7 +131,6 @@ export function buildDuplicateDecisionInput(pair, signals) {
     `Venue Distance: ${signals.distanceMeters !== null ? `${signals.distanceMeters}m` : 'unknown (fallback pin)'}`,
     `Fallback Venue Pin: A=${signals.fallbackA ? 'yes' : 'no'}, B=${signals.fallbackB ? 'yes' : 'no'}`,
     `Same Canonical Organizer: ${signals.sameOrg ? 'yes' : 'no'}`,
-    `Shared Normalized URL: ${signals.sharedUrl ? 'yes' : 'no'}`,
     `Title Token Jaccard: ${signals.jaccard}${signals.allSmallerContained ? ' (smaller title contained in larger)' : ''}`
   ];
 
