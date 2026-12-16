@@ -7,183 +7,79 @@ import { createFileCacheStore } from '../src/file-cache.js';
 import {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
-  classifyDnsError,
-  createDnsCheckpointBuffer,
-  createDnsPreflightGuard,
-  createTransientDnsCooldown,
-  defaultDnsLookup,
-  extractDnsHostname
+  createDnsPreflightSession
 } from '../src/dns-preflight.js';
 
-describe('DNS Pre-Flight Guard (Issue #75)', () => {
-  it('classifies ENOTFOUND and EAI_NONAME as not_found and transient codes as transient', () => {
-    const enotfound = Object.assign(new Error('getaddrinfo ENOTFOUND dead.example'), { code: 'ENOTFOUND' });
-    const eainoname = Object.assign(new Error('getaddrinfo EAI_NONAME dead.example'), { code: 'EAI_NONAME' });
-    const eaiagain = Object.assign(new Error('getaddrinfo EAI_AGAIN flaky.example'), { code: 'EAI_AGAIN' });
-    const etimedout = Object.assign(new Error('DNS timeout'), { code: 'ETIMEDOUT' });
-    const wrapped = new TypeError('fetch failed', { cause: Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' }) });
+describe('DNS Pre-Flight Session', () => {
+  it('classifies ENOTFOUND/EAI_NONAME/invalid URLs as not_found and EAI_AGAIN/ETIMEDOUT/wrapped/unknown as transient', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-classify-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const deadWritten = [];
 
-    assert.equal(classifyDnsError(enotfound), 'not_found');
-    assert.equal(classifyDnsError(eainoname), 'not_found');
-    assert.equal(classifyDnsError(eaiagain), 'transient');
-    assert.equal(classifyDnsError(etimedout), 'transient');
-    assert.equal(classifyDnsError(wrapped), 'transient');
-    assert.equal(classifyDnsError(new Error('unknown')), 'transient');
-  });
+    const errorMap = new Map([
+      ['dead-enotfound.example', Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' })],
+      ['dead-noname.example', Object.assign(new Error('EAI_NONAME'), { code: 'EAI_NONAME' })],
+      ['flaky-again.example', Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' })],
+      ['flaky-wrapped.example', new TypeError('fetch failed', { cause: Object.assign(new Error('EAI_AGAIN'), { code: 'EAI_AGAIN' }) })],
+      ['flaky-unknown.example', new Error('unknown resolver error')]
+    ]);
 
-  it('memoizes hostnames per run and triggers outage only when consecutive failures fail the canary', async () => {
-    const lookupCalls = [];
-    const guard = createDnsPreflightGuard({
-      canaryHost: 'google.com',
-      consecutiveFailureThreshold: 2,
+    const session = createDnsPreflightSession({
+      cacheStore,
+      consecutiveFailureThreshold: 10,
+      writeDeadCheckpoint: async ({ target, errorMessage }) => {
+        deadWritten.push({ url: target.websiteUrl, errorMessage });
+      },
       lookupFn: async (hostname) => {
-        lookupCalls.push(hostname);
         if (hostname === 'google.com') {
           return { address: '142.250.70.46', family: 4 };
         }
-        if (hostname === 'dead.example') {
-          throw Object.assign(new Error('ENOTFOUND'), { code: 'ENOTFOUND' });
-        }
+        const err = errorMap.get(hostname);
+        if (err) throw err;
         return { address: '93.184.216.34', family: 4 };
-      }
+      },
+      logger: { log() {}, warn() {} }
     });
 
-    const r1 = await guard.checkUrl('https://dead.example/events');
-    assert.equal(r1.status, 'not_found');
-    assert.equal(r1.flushPending, false);
+    assert.deepEqual(await session.start(), { ok: true });
+    assert.equal((await session.checkTarget({ websiteUrl: 'not-a-url' })).status, 'not_found');
+    assert.equal((await session.checkTarget({ websiteUrl: 'https://dead-enotfound.example/' })).status, 'not_found');
+    assert.equal((await session.checkTarget({ websiteUrl: 'https://dead-noname.example/' })).status, 'not_found');
+    assert.equal((await session.checkTarget({ websiteUrl: 'https://flaky-again.example/' })).status, 'transient');
+    assert.equal((await session.checkTarget({ websiteUrl: 'https://flaky-wrapped.example/' })).status, 'transient');
+    assert.equal((await session.checkTarget({ websiteUrl: 'https://flaky-unknown.example/' })).status, 'transient');
 
-    // Duplicate hostname is memoized and does not increment consecutive failures or call lookupFn again
-    const r1Dup = await guard.checkUrl('https://dead.example/timetable');
-    assert.equal(r1Dup.status, 'not_found');
-    assert.equal(lookupCalls.length, 1);
-
-    const r2 = await guard.checkUrl('https://ok.example/');
-    assert.equal(r2.status, 'ok');
-    assert.equal(r2.flushPending, true);
-    assert.equal(lookupCalls.length, 2);
+    await session.finalize();
+    const stats = session.getStats();
+    assert.equal(stats.dnsDeadDomains, 3);
+    assert.equal(stats.dnsTransientFailures, 3);
+    assert.equal(stats.preflightRejectedDomains, 6);
+    assert.equal(stats.dnsOutageAborted, false);
+    assert.equal(deadWritten.length, 3);
   });
 
-  it('defaultDnsLookup rejects with ETIMEDOUT when DNS lookup exceeds timeoutMs', async () => {
-    await assert.rejects(
-      defaultDnsLookup('slow.example', {
-        timeoutMs: 10,
-        lookupFn: () => new Promise(() => {})
-      }),
-      (err) => err?.code === 'ETIMEDOUT'
-    );
+  it('rejects stalled DNS lookups as transient ETIMEDOUT when timeoutMs elapses', async () => {
+    const session = createDnsPreflightSession({
+      timeoutMs: 10,
+      consecutiveFailureThreshold: 5,
+      lookupFn: async (hostname) => {
+        if (hostname === 'google.com') {
+          return { address: '142.250.70.46', family: 4 };
+        }
+        return new Promise(() => {});
+      },
+      logger: { log() {}, warn() {} }
+    });
+
+    const result = await session.checkTarget({ websiteUrl: 'https://slow.example/' });
+    assert.equal(result.status, 'transient');
+    assert.equal(result.code, 'ETIMEDOUT');
   });
 
-  it('tracks repeated transient DNS failures per normalized domain, enforces cooldown, persists, and clears on recovery (Issue #89)', async () => {
-    assert.equal(DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD, 3);
-    assert.equal(DEFAULT_TRANSIENT_DNS_COOLDOWN_MS, 48 * 60 * 60 * 1000);
-
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-transient-dns-cd-'));
-    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
-    const t0 = new Date('2026-11-28T10:00:00+08:00');
-    const t0Ms = t0.getTime();
-    const t4h = new Date(t0Ms + 4 * 60 * 60 * 1000);
-    const t8h = new Date(t0Ms + 8 * 60 * 60 * 1000);
-
-    const cooldown = createTransientDnsCooldown({ cacheStore });
-
-    // Failures 1 & 2 stay below threshold (no cooldown)
-    const f1 = await cooldown.recordFailure('https://Flaky.ORG.AU/events', {
-      now: t0,
-      code: 'EAI_AGAIN',
-      message: 'getaddrinfo EAI_AGAIN flaky.org.au'
-    });
-    assert.equal(f1.consecutiveFailures, 1);
-    assert.equal(f1.cooldownActive, false);
-    assert.equal(f1.cooldownUntil, null);
-    assert.equal(await cooldown.isInCooldown('https://flaky.org.au/timetable', t0), false);
-
-    const f2 = await cooldown.recordFailure('https://flaky.org.au/timetable', {
-      now: t4h,
-      code: 'EAI_AGAIN',
-      message: 'getaddrinfo EAI_AGAIN flaky.org.au'
-    });
-    assert.equal(f2.consecutiveFailures, 2);
-    assert.equal(f2.cooldownActive, false);
-    assert.equal(f2.cooldownUntil, null);
-    assert.equal(await cooldown.isInCooldown('flaky.org.au', t4h), false);
-
-    // Failure 3 activates 48h cooldown
-    const f3 = await cooldown.recordFailure('flaky.org.au', {
-      now: t8h,
-      code: 'EAI_AGAIN',
-      message: 'getaddrinfo EAI_AGAIN flaky.org.au'
-    });
-    assert.equal(f3.consecutiveFailures, 3);
-    assert.equal(f3.cooldownActive, true);
-    assert.equal(
-      f3.cooldownUntil,
-      new Date(t8h.getTime() + DEFAULT_TRANSIENT_DNS_COOLDOWN_MS).toISOString()
-    );
-    assert.equal(f3.firstFailedAt, t0.toISOString());
-    assert.equal(f3.lastFailedAt, t8h.toISOString());
-    assert.equal(f3.lastCode, 'EAI_AGAIN');
-
-    // Fresh instance over same cacheStore preserves cooldown state across paths and casing
-    const freshCooldown = createTransientDnsCooldown({ cacheStore });
-    assert.equal(
-      await freshCooldown.isInCooldown('https://Flaky.ORG.AU/sessions', new Date(t8h.getTime() + 1 * 60 * 60 * 1000)),
-      true
-    );
-    assert.equal(
-      await freshCooldown.isInCooldown('https://flaky.org.au/', new Date(t8h.getTime() + (47 * 60 + 59) * 60 * 1000)),
-      true
-    );
-    assert.equal(
-      await freshCooldown.isInCooldown('https://flaky.org.au/', new Date(t8h.getTime() + DEFAULT_TRANSIENT_DNS_COOLDOWN_MS)),
-      false
-    );
-
-    // Re-failing after cooldown expires increments consecutiveFailures to 4 and re-activates cooldown
-    const t56h = new Date(t8h.getTime() + DEFAULT_TRANSIENT_DNS_COOLDOWN_MS);
-    const f4 = await freshCooldown.recordFailure('https://flaky.org.au/', {
-      now: t56h,
-      code: 'ETIMEDOUT',
-      message: 'DNS timeout'
-    });
-    assert.equal(f4.consecutiveFailures, 4);
-    assert.equal(f4.cooldownActive, true);
-    assert.equal(
-      f4.cooldownUntil,
-      new Date(t56h.getTime() + DEFAULT_TRANSIENT_DNS_COOLDOWN_MS).toISOString()
-    );
-    assert.equal(await freshCooldown.isInCooldown('https://flaky.org.au/', new Date(t56h.getTime() + 60 * 60 * 1000)), true);
-
-    // clear() resets state and subsequent single failure starts back at 1
-    assert.equal(await freshCooldown.clear('https://FLAKY.ORG.AU/events'), true);
-    assert.equal(await freshCooldown.clear('https://flaky.org.au/events'), false);
-    assert.equal(await freshCooldown.isInCooldown('https://flaky.org.au/', new Date(t56h.getTime() + 60 * 60 * 1000)), false);
-
-    const postClearFailure = await freshCooldown.recordFailure('https://flaky.org.au/', {
-      now: new Date(t56h.getTime() + 2 * 60 * 60 * 1000),
-      code: 'EAI_AGAIN',
-      message: 'blip'
-    });
-    assert.equal(postClearFailure.consecutiveFailures, 1);
-    assert.equal(postClearFailure.cooldownActive, false);
-
-    // clear() works on minimal { read, write } cache stubs lacking delete()
-    const stubMap = new Map();
-    const minimalStore = {
-      async read(k) { return stubMap.get(k) ?? null; },
-      async write(k, v) { stubMap.set(k, v); }
-    };
-    const stubCooldown = createTransientDnsCooldown({ cacheStore: minimalStore, failureThreshold: 1 });
-    await stubCooldown.recordFailure('https://minimal.org.au/', { now: t0, code: 'EAI_AGAIN' });
-    assert.equal(await stubCooldown.isInCooldown('https://minimal.org.au/', t0), true);
-    assert.equal(await stubCooldown.clear('https://minimal.org.au/'), true);
-    assert.equal(await stubCooldown.clear('https://minimal.org.au/'), false);
-    assert.equal(await stubCooldown.isInCooldown('https://minimal.org.au/', t0), false);
-  });
-
-  it('memoizes transient DNS errors per hostname without hiding outage on distinct hosts (Issue #89)', async () => {
+  it('memoizes hostnames per session without re-querying or double-counting consecutive failures', async () => {
     const lookupCalls = [];
     let canaryFails = false;
-    const guard = createDnsPreflightGuard({
+    const session = createDnsPreflightSession({
       canaryHost: 'google.com',
       consecutiveFailureThreshold: 2,
       lookupFn: async (hostname) => {
@@ -195,64 +91,202 @@ describe('DNS Pre-Flight Guard (Issue #75)', () => {
           return { address: '142.250.70.46', family: 4 };
         }
         throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
-      }
+      },
+      logger: { log() {}, warn() {} }
     });
 
-    const first = await guard.checkUrl('https://flaky.example/events');
+    const first = await session.checkTarget({ websiteUrl: 'https://Flaky.Example/events' });
     assert.equal(first.status, 'transient');
     assert.equal(first.code, 'EAI_AGAIN');
-    assert.equal(first.flushPending, false);
 
-    // Same hostname (even with trailing dot / different path) is memoized: no extra lookup, no threshold breach
-    const duplicate = await guard.checkUrl('https://flaky.example./timetable');
-    assert.equal(duplicate.status, 'transient');
-    assert.equal(duplicate.code, 'EAI_AGAIN');
-    assert.equal(duplicate.flushPending, false);
+    // Same normalized host (trailing dot / different path) is memoized: no extra lookup, no threshold breach
+    const dup = await session.checkTarget({ websiteUrl: 'https://flaky.example./timetable' });
+    assert.equal(dup.status, 'transient');
     assert.deepEqual(lookupCalls, ['flaky.example']);
 
-    // Second distinct host trips threshold -> canary runs -> outage returned (and not memoized as transient)
+    // Second distinct host trips threshold -> canary runs -> outage returned
     canaryFails = true;
-    const secondHost = await guard.checkUrl('https://other-flaky.example/events');
-    assert.equal(secondHost.status, 'outage');
+    const second = await session.checkTarget({ websiteUrl: 'https://other-flaky.example/events' });
+    assert.equal(second.status, 'outage');
     assert.deepEqual(lookupCalls, ['flaky.example', 'other-flaky.example', 'google.com']);
+    assert.equal(session.getStats().dnsOutageAborted, true);
   });
 
-  it('buffers dead and transient checkpoints, flushes on confirmation, and discards on outage', async () => {
+  it('aborts cleanly on startup canary failure and discards buffered checkpoints on mid-run or post-run outage', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-outage-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
     const deadWritten = [];
-    const clearedUrls = [];
-    const recorded = [];
-    const buffer = createDnsCheckpointBuffer({
-      cacheStore: { async read() { return null; }, async write() {} },
-      transientDnsCooldown: {
-        cooldownMs: 48 * 60 * 60 * 1000,
-        async clear(url) { clearedUrls.push(url); },
-        async recordFailure(url, meta) {
-          recorded.push({ url, ...meta });
-          return { hostname: extractDnsHostname(url), consecutiveFailures: 3, lastCode: meta.code, cooldownActive: true, cooldownUntil: '2026-12-01' };
-        }
+
+    // 1. Startup canary failure
+    const startupSession = createDnsPreflightSession({
+      cacheStore,
+      lookupFn: async () => {
+        throw Object.assign(new Error('getaddrinfo EAI_AGAIN google.com'), { code: 'EAI_AGAIN' });
       },
-      writeDeadCheckpoint: async ({ target, errorMessage }) => { deadWritten.push({ target, errorMessage }); },
-      dryRun: false,
-      now: new Date('2026-11-28T10:00:00Z'),
-      logger: { warn() {} }
+      logger: { log() {}, warn() {} }
+    });
+    const startRes = await startupSession.start();
+    assert.equal(startRes.ok, false);
+    assert.equal(startupSession.getStats().dnsOutageAborted, true);
+
+    // 2. Post-run finalize() discards buffered dead and transient checkpoints when canary fails
+    let canaryCount = 0;
+    const postRunSession = createDnsPreflightSession({
+      cacheStore,
+      consecutiveFailureThreshold: 3,
+      transientFailureThreshold: 1,
+      writeDeadCheckpoint: async ({ target }) => {
+        deadWritten.push(target.websiteUrl);
+      },
+      lookupFn: async (hostname) => {
+        if (hostname === 'google.com') {
+          canaryCount += 1;
+          if (canaryCount === 1) return { address: '142.250.70.46', family: 4 };
+          throw Object.assign(new Error('EAI_AGAIN google.com'), { code: 'EAI_AGAIN' });
+        }
+        if (hostname === 'dead.example') {
+          throw Object.assign(new Error('ENOTFOUND dead.example'), { code: 'ENOTFOUND' });
+        }
+        throw Object.assign(new Error('EAI_AGAIN flaky.example'), { code: 'EAI_AGAIN' });
+      },
+      logger: { log() {}, warn() {} }
     });
 
-    buffer.addDead({ websiteUrl: 'https://dead.example/' }, 'ENOTFOUND');
-    buffer.addTransient({ websiteUrl: 'https://flaky.example/a' }, { code: 'EAI_AGAIN', message: 'temp' });
-    buffer.addTransient({ websiteUrl: 'https://flaky.example/b' }, { code: 'EAI_AGAIN', message: 'temp' });
-    assert.equal(buffer.hasPending(), true);
+    assert.equal((await postRunSession.start()).ok, true);
+    assert.equal((await postRunSession.checkTarget({ websiteUrl: 'https://dead.example/' })).status, 'not_found');
+    assert.equal((await postRunSession.checkTarget({ websiteUrl: 'https://flaky.example/' })).status, 'transient');
 
-    await buffer.flush();
-    assert.equal(buffer.hasPending(), false);
-    assert.equal(deadWritten.length, 1);
-    assert.deepEqual(clearedUrls, ['https://dead.example/']);
-    assert.equal(recorded.length, 1);
-    assert.deepEqual(buffer.getStats(), { dnsDeadDomains: 1, dnsTransientCooldowns: 1 });
+    const finalRes = await postRunSession.finalize();
+    assert.equal(finalRes.outageAborted, true);
+    assert.equal(deadWritten.length, 0);
+    assert.equal(postRunSession.getStats().dnsDeadDomains, 0);
+    assert.equal(postRunSession.getStats().dnsTransientCooldowns, 0);
+    assert.equal(await cacheStore.read('dns_transient|flaky.example'), null);
+  });
 
-    buffer.addDead({ websiteUrl: 'https://discarded.example/' }, 'ENOTFOUND');
-    buffer.discard();
-    assert.equal(buffer.hasPending(), false);
-    await buffer.flush();
-    assert.equal(deadWritten.length, 1);
+  it('tracks 48h transient DNS cooldown across runs, deduplicates shared hosts, isolates dryRun, and clears on recovery', async () => {
+    assert.equal(DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD, 3);
+    assert.equal(DEFAULT_TRANSIENT_DNS_COOLDOWN_MS, 48 * 60 * 60 * 1000);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-transient-dns-session-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const hourMs = 60 * 60 * 1000;
+    const t0Ms = new Date('2026-11-28T10:00:00+08:00').getTime();
+
+    const makeLookup = ({ resolveFlaky = false } = {}) => async (hostname) => {
+      if (hostname === 'google.com' || hostname === 'healthy.example' || (resolveFlaky && hostname === 'flaky.org.au')) {
+        return { address: '93.184.216.34', family: 4 };
+      }
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    // Runs 1 & 2: two targets on the same host only increment consecutiveFailures once per run (below threshold)
+    for (let i = 0; i < 2; i += 1) {
+      const session = createDnsPreflightSession({
+        cacheStore,
+        now: new Date(t0Ms + i * 4 * hourMs),
+        lookupFn: makeLookup(),
+        logger: { log() {}, warn() {} }
+      });
+      await session.checkTarget({ websiteUrl: 'https://Flaky.ORG.AU/events' });
+      await session.checkTarget({ websiteUrl: 'https://flaky.org.au/timetable' });
+      await session.finalize();
+      assert.equal(session.getStats().dnsTransientCooldowns, 0);
+      assert.equal(await session.isInCooldown('https://flaky.org.au/'), false);
+    }
+
+    // dryRun: true must not increment failures to 3 or activate cooldown
+    const dryFailSession = createDnsPreflightSession({
+      cacheStore,
+      dryRun: true,
+      now: new Date(t0Ms + 7 * hourMs),
+      lookupFn: makeLookup(),
+      logger: { log() {}, warn() {} }
+    });
+    await dryFailSession.checkTarget({ websiteUrl: 'https://flaky.org.au/' });
+    await dryFailSession.finalize();
+    assert.equal(dryFailSession.getStats().dnsTransientCooldowns, 0);
+    assert.equal((await cacheStore.read('dns_transient|flaky.org.au')).consecutiveFailures, 2);
+
+    // Run 3 activates 48h cooldown
+    const t8h = new Date(t0Ms + 8 * hourMs);
+    const run3 = createDnsPreflightSession({
+      cacheStore,
+      now: t8h,
+      lookupFn: makeLookup(),
+      logger: { log() {}, warn() {} }
+    });
+    await run3.checkTarget({ websiteUrl: 'https://flaky.org.au/' });
+    await run3.finalize();
+    assert.equal(run3.getStats().dnsTransientCooldowns, 1);
+
+    // Cooldown is active across casing/paths until 48h expires
+    const checkSession = createDnsPreflightSession({ cacheStore });
+    assert.equal(await checkSession.isInCooldown('https://Flaky.ORG.AU/sessions', new Date(t8h.getTime() + hourMs)), true);
+    assert.equal(await checkSession.isInCooldown('flaky.org.au', new Date(t8h.getTime() + (47 * 60 + 59) * 60 * 1000)), true);
+    assert.equal(await checkSession.isInCooldown('https://flaky.org.au/', new Date(t8h.getTime() + DEFAULT_TRANSIENT_DNS_COOLDOWN_MS)), false);
+
+    // Re-failing after expiry increments to 4 and re-activates cooldown
+    const t56h = new Date(t8h.getTime() + DEFAULT_TRANSIENT_DNS_COOLDOWN_MS);
+    const run4 = createDnsPreflightSession({
+      cacheStore,
+      now: t56h,
+      lookupFn: makeLookup(),
+      logger: { log() {}, warn() {} }
+    });
+    await run4.checkTarget({ websiteUrl: 'https://flaky.org.au/' });
+    await run4.finalize();
+    assert.equal(run4.getStats().dnsTransientCooldowns, 1);
+    assert.equal((await cacheStore.read('dns_transient|flaky.org.au')).consecutiveFailures, 4);
+    assert.equal(await run4.isInCooldown('https://flaky.org.au/', new Date(t56h.getTime() + hourMs)), true);
+
+    // dryRun recovery must not clear failure state
+    const dryRecoverSession = createDnsPreflightSession({
+      cacheStore,
+      dryRun: true,
+      now: new Date(t56h.getTime() + 2 * hourMs),
+      lookupFn: makeLookup({ resolveFlaky: true }),
+      logger: { log() {}, warn() {} }
+    });
+    assert.equal((await dryRecoverSession.checkTarget({ websiteUrl: 'https://flaky.org.au/' })).status, 'ok');
+    assert.equal((await cacheStore.read('dns_transient|flaky.org.au')).consecutiveFailures, 4);
+
+    // Real recovery clears cooldown and flushes any pending checkpoints
+    const recoverSession = createDnsPreflightSession({
+      cacheStore,
+      now: new Date(t56h.getTime() + 3 * hourMs),
+      lookupFn: makeLookup({ resolveFlaky: true }),
+      logger: { log() {}, warn() {} }
+    });
+    assert.equal((await recoverSession.checkTarget({ websiteUrl: 'https://flaky.org.au/' })).status, 'ok');
+    assert.equal(await recoverSession.isInCooldown('https://flaky.org.au/', new Date(t56h.getTime() + 3 * hourMs)), false);
+    assert.equal(await cacheStore.read('dns_transient|flaky.org.au'), null);
+
+    // Minimal { read, write } store lacking delete() also clears cleanly
+    const stubMap = new Map();
+    const minimalStore = {
+      async read(k) { return stubMap.get(k) ?? null; },
+      async write(k, v) { stubMap.set(k, v); }
+    };
+    const stubFail = createDnsPreflightSession({
+      cacheStore: minimalStore,
+      transientFailureThreshold: 1,
+      now: new Date(t0Ms),
+      lookupFn: makeLookup(),
+      logger: { log() {}, warn() {} }
+    });
+    await stubFail.checkTarget({ websiteUrl: 'https://flaky.org.au/' });
+    await stubFail.finalize();
+    assert.equal(await stubFail.isInCooldown('https://flaky.org.au/', new Date(t0Ms)), true);
+
+    const stubRecover = createDnsPreflightSession({
+      cacheStore: minimalStore,
+      transientFailureThreshold: 1,
+      now: new Date(t0Ms + hourMs),
+      lookupFn: makeLookup({ resolveFlaky: true }),
+      logger: { log() {}, warn() {} }
+    });
+    await stubRecover.checkTarget({ websiteUrl: 'https://flaky.org.au/' });
+    assert.equal(await stubRecover.isInCooldown('https://flaky.org.au/', new Date(t0Ms + hourMs)), false);
   });
 });

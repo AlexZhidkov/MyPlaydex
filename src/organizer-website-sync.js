@@ -30,11 +30,7 @@ import {
   DEFAULT_DNS_CANARY_HOST,
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
-  createDnsCheckpointBuffer,
-  createDnsPreflightGuard,
-  createTransientDnsCooldown,
-  defaultDnsLookup,
-  extractDnsHostname
+  createDnsPreflightSession
 } from './dns-preflight.js';
 export {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
@@ -52,11 +48,61 @@ import {
   createWebActivityExtractor,
   extractJsonLdWebsiteActivities
 } from './web-activity-extractor.js';
-import {
-  DEFAULT_SKIPPED_ORGANIZER_DOMAINS,
-  isSkippedOrganizerDomain
-} from './organizer-website-skip-list.js';
-export { DEFAULT_SKIPPED_ORGANIZER_DOMAINS, isSkippedOrganizerDomain };
+
+/**
+ * Confirmed dead or permanently unreachable Organizer website domains excluded from
+ * the Firecrawl Organizer Website drip sync (normalized lowercase hostnames without `www.`).
+ */
+export const DEFAULT_SKIPPED_ORGANIZER_DOMAINS = Object.freeze([
+  'unigames.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'avacademy.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'amateurarcherycentre.myclub.org.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'apacherebels.com', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'applecrossswimmingclub.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'aquajetsswimmingclubwa.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'ajnc.org.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'thearcherycentre.com.au', // ERR_CERT_COMMON_NAME_INVALID
+  'abrc.asn.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'armadaleraiders.com', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'members.iinet.net.au', // Defunct iiNet member pages / ERR_SOCKS_CONNECTION_FAILED
+  'armadaletennis.myclub.org.au' // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+]);
+
+function normalizeSkipHost(hostname = '') {
+  return String(hostname).trim().toLowerCase().replace(/^www\./, '');
+}
+
+/**
+ * Returns true if `websiteUrl` belongs to a domain in `skipDomains`
+ * (matching exact normalized host or any subdomain).
+ *
+ * @param {string} websiteUrl
+ * @param {Iterable<string>} [skipDomains=DEFAULT_SKIPPED_ORGANIZER_DOMAINS]
+ * @returns {boolean}
+ */
+export function isSkippedOrganizerDomain(websiteUrl, skipDomains = DEFAULT_SKIPPED_ORGANIZER_DOMAINS) {
+  if (typeof websiteUrl !== 'string' || !websiteUrl.trim()) {
+    return false;
+  }
+  let host;
+  try {
+    host = normalizeSkipHost(new URL(websiteUrl).hostname);
+  } catch {
+    return false;
+  }
+  if (!host) {
+    return false;
+  }
+
+  for (const rawEntry of skipDomains || []) {
+    const entry = normalizeSkipHost(rawEntry);
+    if (!entry) continue;
+    if (host === entry || host.endsWith(`.${entry}`)) {
+      return true;
+    }
+  }
+  return false;
+}
 import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import {
@@ -417,7 +463,7 @@ async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage
 
 async function readDripTargetBackoffState({
   cacheStore,
-  transientDnsCooldown = null,
+  dnsSession = null,
   websiteUrl,
   nowMs,
   force,
@@ -441,7 +487,7 @@ async function readDripTargetBackoffState({
   );
 
   if (!force && !refresh) {
-    if (transientDnsCooldown && await transientDnsCooldown.isInCooldown(websiteUrl, nowMs)) {
+    if (dnsSession && await dnsSession.isInCooldown(websiteUrl, nowMs)) {
       return { skip: true, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
     }
 
@@ -575,7 +621,7 @@ export async function selectDripOrganizerTargets({
   harvestedDomains = [],
   pdfTimetableSeeds = [],
   cacheStore = null,
-  transientDnsCooldown = null,
+  dnsSession = null,
   now = new Date(),
   force = false,
   refresh = false,
@@ -591,10 +637,11 @@ export async function selectDripOrganizerTargets({
   skipDomains = DEFAULT_SKIPPED_ORGANIZER_DOMAINS
 } = {}) {
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
-  const resolvedTransientDnsCooldown = transientDnsCooldown || createTransientDnsCooldown({
+  const resolvedDnsSession = dnsSession || createDnsPreflightSession({
     cacheStore,
-    failureThreshold: transientDnsFailureThreshold,
-    cooldownMs: transientDnsCooldownMs
+    transientFailureThreshold: transientDnsFailureThreshold,
+    transientCooldownMs: transientDnsCooldownMs,
+    now
   });
   const activitiesByOrgId = new Map();
   for (const act of activitiesCatalog) {
@@ -652,7 +699,7 @@ export async function selectDripOrganizerTargets({
     // Check backoff against the winning URL (and any sibling URL on the same host)
     const backoff = await readDripTargetBackoffState({
       cacheStore,
-      transientDnsCooldown: resolvedTransientDnsCooldown,
+      dnsSession: resolvedDnsSession,
       websiteUrl: winner.websiteUrl,
       nowMs,
       force,
@@ -681,7 +728,7 @@ export async function selectDripOrganizerTargets({
 
       const backoff = await readDripTargetBackoffState({
         cacheStore,
-        transientDnsCooldown: resolvedTransientDnsCooldown,
+        dnsSession: resolvedDnsSession,
         websiteUrl: seedUrl,
         nowMs,
         force,
@@ -726,7 +773,7 @@ export async function selectDripOrganizerTargets({
 
       const backoff = await readDripTargetBackoffState({
         cacheStore,
-        transientDnsCooldown: resolvedTransientDnsCooldown,
+        dnsSession: resolvedDnsSession,
         websiteUrl,
         nowMs,
         force,
@@ -913,7 +960,7 @@ export async function runOrganizerWebsiteSync({
   geminiClient = null,
   placesVenueLookup = null,
   cacheStore = null,
-  dnsLookup = defaultDnsLookup,
+  dnsLookup = undefined,
   fetchFn = globalThis.fetch,
   options = {},
   logger = console
@@ -1023,10 +1070,18 @@ export async function runOrganizerWebsiteSync({
     ? options.pdfTimetableSeeds
     : (options.includePdfSeeds && !options.organizer ? DEFAULT_PDF_TIMETABLE_SEEDS : []);
 
-  const transientDnsCooldown = createTransientDnsCooldown({
+  const dnsSession = createDnsPreflightSession({
     cacheStore,
-    failureThreshold: transientDnsFailureThreshold,
-    cooldownMs: transientDnsCooldownMs
+    ...(dnsLookup !== undefined ? { lookupFn: dnsLookup } : {}),
+    canaryHost: options.dnsCanaryHost ?? DEFAULT_DNS_CANARY_HOST,
+    consecutiveFailureThreshold: options.dnsConsecutiveFailureThreshold ?? DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
+    transientFailureThreshold: transientDnsFailureThreshold,
+    transientCooldownMs: transientDnsCooldownMs,
+    writeDeadCheckpoint: writeDeadDomainCheckpoint,
+    dryRun,
+    now,
+    logger,
+    logPrefix: '[Organizer Website Sync]'
   });
 
   const targets = await selectDripOrganizerTargets({
@@ -1035,7 +1090,7 @@ export async function runOrganizerWebsiteSync({
     harvestedDomains,
     pdfTimetableSeeds,
     cacheStore,
-    transientDnsCooldown,
+    dnsSession,
     now,
     force,
     refresh,
@@ -1048,24 +1103,12 @@ export async function runOrganizerWebsiteSync({
   });
 
   let processedDomains = 0;
-  let preflightRejectedDomains = 0;
-  let dnsTransientFailures = 0;
-  let dnsOutageAborted = false;
   let mappedUrls = 0;
   let scrapedUrls = 0;
   let failedDomains = 0;
   let extractedCount = 0;
   const validActivities = [];
   const cleanUrlSourceKeys = new Map();
-  const dnsCheckpoints = createDnsCheckpointBuffer({
-    cacheStore,
-    transientDnsCooldown,
-    writeDeadCheckpoint: writeDeadDomainCheckpoint,
-    dryRun,
-    now,
-    logger,
-    logPrefix: '[Organizer Website Sync]'
-  });
   const webExtractor = createWebActivityExtractor({
     geminiClient,
     cacheStore,
@@ -1078,16 +1121,9 @@ export async function runOrganizerWebsiteSync({
     logPrefix: '[Organizer Website Sync]'
   });
 
-  const dnsGuard = createDnsPreflightGuard({
-    lookupFn: dnsLookup,
-    canaryHost: options.dnsCanaryHost ?? DEFAULT_DNS_CANARY_HOST,
-    consecutiveFailureThreshold: options.dnsConsecutiveFailureThreshold ?? DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD
-  });
-
   if (targets.length > 0) {
-    const startupCanary = await dnsGuard.checkCanary();
+    const startupCanary = await dnsSession.start();
     if (!startupCanary.ok) {
-      logger?.warn?.(`[Organizer Website Sync] DNS canary check failed (${startupCanary.code || 'ERROR'}: ${startupCanary.message}); aborting run cleanly without writing dead-domain checkpoints.`);
       return buildEmptySyncSummary({
         firecrawlAvailable: true,
         skippedReason: 'dns_outage',
@@ -1102,52 +1138,16 @@ export async function runOrganizerWebsiteSync({
 
   try {
     for (const target of targets) {
-      if (processedDomains >= maxDomains || preflightRejectedDomains >= maxPreflightRejections) {
+      if (processedDomains >= maxDomains || dnsSession.getStats().preflightRejectedDomains >= maxPreflightRejections) {
         break;
       }
 
-      const preflight = await dnsGuard.checkUrl(target.websiteUrl);
+      const preflight = await dnsSession.checkTarget(target);
       if (preflight.status === 'outage') {
-        dnsCheckpoints.discard();
-        dnsOutageAborted = true;
-        logger?.warn?.(`[Organizer Website Sync] DNS outage detected during pre-flight (${preflight.code || 'ERROR'}: ${preflight.message}); aborting run cleanly without writing dead-domain checkpoints.`);
         break;
       }
-      if (preflight.status === 'not_found') {
-        preflightRejectedDomains += 1;
-        dnsCheckpoints.addDead(
-          target,
-          `DNS pre-flight ${preflight.code || 'ENOTFOUND'}: ${preflight.message || target.websiteUrl}`
-        );
-        if (preflight.flushPending) {
-          await dnsCheckpoints.flush();
-        }
-        logger?.warn?.(`[Organizer Website Sync] DNS pre-flight ${preflight.code || 'ENOTFOUND'} for ${target.websiteUrl}; skipping Chromium scrape.`);
+      if (preflight.status !== 'ok') {
         continue;
-      }
-      if (preflight.status === 'transient') {
-        preflightRejectedDomains += 1;
-        dnsTransientFailures += 1;
-        dnsCheckpoints.addTransient(target, {
-          code: preflight.code || 'DNS_ERROR',
-          message: preflight.message || target.websiteUrl
-        });
-        if (preflight.flushPending) {
-          await dnsCheckpoints.flush();
-        }
-        logger?.warn?.(`[Organizer Website Sync] Transient DNS error (${preflight.code || 'DNS_ERROR'}) for ${target.websiteUrl}; skipping without dead-domain backoff.`);
-        continue;
-      }
-
-      if (dnsCheckpoints.hasPending()) {
-        await dnsCheckpoints.flush();
-      }
-      if (!dryRun) {
-        const recoveredTransient = await transientDnsCooldown.clear(target.websiteUrl);
-        if (recoveredTransient) {
-          const recoveredHost = extractDnsHostname(target.websiteUrl) || target.websiteUrl;
-          logger?.log?.(`[Organizer Website Sync] DNS recovered for ${recoveredHost}; cleared transient DNS cooldown state.`);
-        }
       }
 
       processedDomains += 1;
@@ -1300,16 +1300,7 @@ export async function runOrganizerWebsiteSync({
         });
       }
     }
-    if (!dnsOutageAborted && dnsCheckpoints.hasPending()) {
-      const finalCanary = await dnsGuard.checkCanary();
-      if (finalCanary.ok) {
-        await dnsCheckpoints.flush();
-      } else {
-        dnsCheckpoints.discard();
-        dnsOutageAborted = true;
-        logger?.warn?.(`[Organizer Website Sync] Post-run DNS canary check failed (${finalCanary.code || 'ERROR'}: ${finalCanary.message}); discarding buffered dead-domain checkpoints.`);
-      }
-    }
+    await dnsSession.finalize();
   } finally {
     await cacheStore?.flush?.();
     await firecrawlClient?.flushCache?.();
@@ -1342,7 +1333,13 @@ export async function runOrganizerWebsiteSync({
     upsertedVenuesCount = venueWriteRes?.upserted ?? createdVenues.length;
   }
 
-  const { dnsDeadDomains, dnsTransientCooldowns } = dnsCheckpoints.getStats();
+  const {
+    dnsDeadDomains,
+    dnsTransientFailures,
+    dnsTransientCooldowns,
+    dnsOutageAborted,
+    preflightRejectedDomains
+  } = dnsSession.getStats();
   const firecrawlStats = firecrawlClient?.getStats?.() || { rawHttpFallbackCalls: 0, rawHttpFallbackSuccesses: 0 };
   const rawHttpFallbackCalls = firecrawlStats.rawHttpFallbackCalls ?? 0;
   const rawHttpFallbackSuccesses = firecrawlStats.rawHttpFallbackSuccesses ?? 0;
