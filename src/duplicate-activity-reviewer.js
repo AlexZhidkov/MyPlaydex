@@ -13,7 +13,6 @@ import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 export const DEFAULT_DUPLICATE_REVIEW_CONCURRENCY = 6;
 export const DEFAULT_DUPLICATE_MERGE_THRESHOLD = 0.80;
 export const DEFAULT_DUPLICATE_DISTINCT_THRESHOLD = 0.20;
-export const DEFAULT_DUPLICATE_INFO_THRESHOLD = 0.40;
 
 export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
   is_duplicate: {
@@ -26,14 +25,6 @@ export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
     criteria: {
       true_description: 'Activity A and Activity B are the same real-world Activity session (or a dated occurrence of the exact same weekly recurring Activity).',
       false_description: 'Activity A and Activity B are distinct sessions, classes, skill/age/gender divisions, branches, suburbs, or Venues.'
-    }
-  },
-  has_enough_info: {
-    type: 'noul',
-    instructions: 'Determine whether the provided fields for both Activity A and Activity B contain enough detail to confidently decide if they are duplicate or distinct without needing an Admin to inspect external links.',
-    criteria: {
-      true_description: 'Both Activities have clear titles, schedules, and Venue/Organizer/description details sufficient to make a confident decision.',
-      false_description: 'One or both Activities have sparse, generic, truncated, or ambiguous fields where external link inspection is needed.'
     }
   }
 });
@@ -135,10 +126,9 @@ export function buildDuplicateDecisionInput(pair, signals) {
   ].join('\n');
 }
 
-export function formatDuplicateSignalReason(pDuplicate, pEnoughInfo, signals) {
+export function formatDuplicateSignalReason(pDuplicate, signals) {
   const dupPct = Math.round((pDuplicate ?? 0) * 100);
-  const infoPart = typeof pEnoughInfo === 'number' ? ` (info ${Math.round(pEnoughInfo * 100)}%)` : '';
-  const parts = [`${dupPct}% duplicate${infoPart}`];
+  const parts = [`${dupPct}% duplicate`];
 
   if (signals.sameCanonicalVenue) {
     parts.push('same Venue');
@@ -161,20 +151,17 @@ export function formatDuplicateSignalReason(pDuplicate, pEnoughInfo, signals) {
 
 export function classifyDuplicateDecision({
   pDuplicate,
-  pEnoughInfo,
   signals,
   mergeThreshold = DEFAULT_DUPLICATE_MERGE_THRESHOLD,
-  distinctThreshold = DEFAULT_DUPLICATE_DISTINCT_THRESHOLD,
-  infoThreshold = DEFAULT_DUPLICATE_INFO_THRESHOLD
+  distinctThreshold = DEFAULT_DUPLICATE_DISTINCT_THRESHOLD
 }) {
   if (typeof pDuplicate !== 'number' || Number.isNaN(pDuplicate)) {
     return { action: 'no_verdict', verdict: null, confidence: null, reason: '' };
   }
 
-  const effectiveInfo = typeof pEnoughInfo === 'number' && !Number.isNaN(pEnoughInfo) ? pEnoughInfo : 0;
-  const reason = formatDuplicateSignalReason(pDuplicate, effectiveInfo, signals);
+  const reason = formatDuplicateSignalReason(pDuplicate, signals);
 
-  if (pDuplicate >= mergeThreshold && effectiveInfo >= infoThreshold) {
+  if (pDuplicate >= mergeThreshold) {
     return { action: 'merge', verdict: 'duplicate', confidence: 'high', reason };
   }
   if (pDuplicate <= distinctThreshold) {
@@ -534,10 +521,8 @@ async function runBorderlineReviewPass({
 
     const response = decisionsByPairId.get(pair.pairId);
     const pDuplicate = response?.answers?.is_duplicate?.noul;
-    const pEnoughInfo = response?.answers?.has_enough_info?.noul;
     const classified = classifyDuplicateDecision({
       pDuplicate,
-      pEnoughInfo,
       signals: pair.signals
     });
 

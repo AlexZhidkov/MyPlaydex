@@ -7,7 +7,7 @@ Supersedes [ADR 0017](0017-llm-duplicate-activity-review.md)'s `gemini-3.1-flash
 1. **Keep `gemini-3.1-flash-lite` (Flex) Structured-JSON Batches**: Rejected. Slower (~506 ms/pair on Flex), prone to overconfident `high` buckets (`84/88`), and unnecessary output-token generation when structured deterministic comparison signals suffice in `/admin` and CLI logs.
 2. **Also Widen Same-Venue Paraphrased Titles (`<=500 m`, `jaccard < 0.25`, different `Organizer`)**: Rejected after empirical benchmarking. Of 893 such pairs in the catalog (40 sampled), 0/40 reached `P(dup) >= 0.85` and 39/40 were distinct concurrent classes/events at shared venues (`Optus Stadium`, `Fremantle Arts Centre`, `Adrenaline Vault`).
 3. **Escalate All `P(enough_info) < 0.50` Pairs Regardless of `P(dup)`**: Rejected after benchmarking. `19/88` pairs had `P(enough_info) < 0.50`, mostly obvious `P(dup) <= 0.10` distinct pairs; escalating them would flood `/admin` with ~500+ low-value reviews.
-4. **Single-Pair `gemini-decision-2` (`is_duplicate` + `has_enough_info`) with Asymmetric Thresholds and Widened Fallback/2 km Funnel**: Selected.
+4. **Single-Pair `gemini-decision-2` (`is_duplicate`) with Asymmetric Thresholds and Widened Fallback/2 km Funnel**: Selected.
 
 ## Consequences
 
@@ -15,9 +15,9 @@ Supersedes [ADR 0017](0017-llm-duplicate-activity-review.md)'s `gemini-3.1-flash
   - Retains all [ADR 0010](0010-activity-deduplication-and-source-merging.md) hard gates (same date or weekly weekday, `start_time` within ±60 min, and `hasConflictingActivityLocations` suburb/coordinate exclusion) and classic borderline pairs.
   - Adds **Widened Fallback/2 km** candidates: pairs where either side uses a fallback `Venue` pin or non-fallback coordinates are `<= 2 km` apart, with `jaccard >= 0.45` or `allSmallerContained`. In the 7,864-Activity catalog, this surfaced 1,261 pairs with ~27.5% real missed duplicates (~250–340 projected merges).
 - **Decisions API Evaluation & Asymmetric Thresholds (`src/duplicate-activity-reviewer.js`)**:
-  - Sends single-pair `POST /v1beta/decisions` requests (bounded concurrency) containing pre-computed deterministic comparison signals (date/weekday match, time delta, canonical `Venue`/distance/fallback flags, `Organizer` match, title Jaccard) plus summarized fields, evaluating two `noul` (yes/no) questions: `is_duplicate` and `has_enough_info`.
-  - **Auto-merge (`duplicate`)**: `P(is_duplicate) >= 0.80` **and** `P(has_enough_info) >= 0.40`.
-  - **Auto-distinct (`distinct`)**: `P(is_duplicate) <= 0.20` (writes symmetric `not_duplicate_of` regardless of `P(has_enough_info)`).
-  - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.80`, or `P(is_duplicate) >= 0.80 && P(has_enough_info) < 0.40` (applied to both classic and widened pairs).
+  - Sends single-pair `POST /v1beta/decisions` requests (bounded concurrency) containing pre-computed deterministic comparison signals (date/weekday match, time delta, canonical `Venue`/distance/fallback flags, `Organizer` match, title Jaccard) plus summarized fields, evaluating a single `noul` (yes/no) question: `is_duplicate`.
+  - **Auto-merge (`duplicate`)**: `P(is_duplicate) >= 0.80`.
+  - **Auto-distinct (`distinct`)**: `P(is_duplicate) <= 0.20` (writes symmetric `not_duplicate_of`).
+  - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.80` (applied to both classic and widened pairs).
 - **Structured Rationale Replacing Free-Text `reason`**:
   - Because `gemini-decision-2` generates 0 output tokens, `duplicate_review.reason` stores a deterministic signal summary (e.g., `76% duplicate · same Venue · 0m apart · different Organizer`) alongside `confidence` (`high`/`medium`/`low` or numeric probability) for `/admin` and CLI logs.

@@ -155,8 +155,7 @@ describe('createActivityIngestionCommitter', () => {
       async createDecision() {
         return {
           answers: {
-            is_duplicate: { type: 'noul', noul: 0.94, confidence: 0.94 },
-            has_enough_info: { type: 'noul', noul: 0.90, confidence: 0.90 }
+            is_duplicate: { type: 'noul', noul: 0.94, confidence: 0.94 }
           }
         };
       }

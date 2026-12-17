@@ -695,8 +695,7 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
         assert.match(input, /Comparison Signals:/);
         return {
           answers: {
-            is_duplicate: { type: 'noul', noul: 0.95, confidence: 0.95 },
-            has_enough_info: { type: 'noul', noul: 0.90, confidence: 0.90 }
+            is_duplicate: { type: 'noul', noul: 0.95, confidence: 0.95 }
           }
         };
       }
@@ -740,8 +739,7 @@ test('Slice 8 (Issue #78): parseCliArgs, runActivityDeduplication, formatDedupli
       async createDecision() {
         return {
           answers: {
-            is_duplicate: { type: 'noul', noul: 0.08, confidence: 0.92 },
-            has_enough_info: { type: 'noul', noul: 0.90, confidence: 0.90 }
+            is_duplicate: { type: 'noul', noul: 0.08, confidence: 0.92 }
           }
         };
       }

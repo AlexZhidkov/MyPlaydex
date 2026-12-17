@@ -52,18 +52,13 @@ function makeFakeDecisionClient(scoreFn, { model = 'gemini-decision-2' } = {}) {
   return {
     model,
     async createDecision({ input, questions }) {
-      const { pDuplicate, pEnoughInfo = 0.85 } = scoreFn(input, { questions });
+      const { pDuplicate } = scoreFn(input, { questions });
       return {
         answers: {
           is_duplicate: {
             type: 'noul',
             noul: pDuplicate,
             confidence: Math.max(pDuplicate, 1 - pDuplicate)
-          },
-          has_enough_info: {
-            type: 'noul',
-            noul: pEnoughInfo,
-            confidence: Math.max(pEnoughInfo, 1 - pEnoughInfo)
           }
         }
       };
@@ -72,7 +67,7 @@ function makeFakeDecisionClient(scoreFn, { model = 'gemini-decision-2' } = {}) {
 }
 
 describe('Activity deduplication + Decision 2 borderline review (deduplicateCatalog)', () => {
-  it('resolves high-P(dup) merge, low-P(dup) distinct (even with low info), and uncertain/low-info-dup with duplicate_review', async () => {
+  it('resolves high-P(dup) merge, low-P(dup) distinct, and uncertain P(dup) with duplicate_review', async () => {
     const dupA = makeActivity({
       id: 'facebook_dup_a',
       source: 'facebook',
@@ -120,7 +115,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
       created_at: '2026-10-06T00:00:00.000Z'
     });
 
-    // Distinct with P(enough_info) < 0.40 still auto-dismisses when P(duplicate) <= 0.20
+    // Distinct with unmatched venue still auto-dismisses when P(duplicate) <= 0.20
     const distUnmatchedVenueA = makeActivity({
       id: 'org_venue_a',
       source: 'organizer_website',
@@ -145,7 +140,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
       created_at: '2026-10-07T00:00:00.000Z'
     });
 
-    // Uncertain / low-info-duplicate stays flagged for /admin
+    // Uncertain pair (0.20 < P(duplicate) < 0.80) stays flagged for /admin
     const lowA = makeActivity({
       id: 'eb_low_a',
       source: 'eventbrite',
@@ -172,17 +167,16 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
 
     const decisionClient = makeFakeDecisionClient(input => {
       if (input.includes('Monday Night Futsal')) {
-        return { pDuplicate: 0.94, pEnoughInfo: 0.88 };
+        return { pDuplicate: 0.94 };
       }
       if (input.includes('Tuesday Tennis')) {
-        return { pDuplicate: 0.12, pEnoughInfo: 0.91 };
+        return { pDuplicate: 0.12 };
       }
       if (input.includes('Wednesday Morning Yoga')) {
-        // Low P(enough_info) should NOT block auto-distinct when P(duplicate) <= 0.20
-        return { pDuplicate: 0.05, pEnoughInfo: 0.30 };
+        return { pDuplicate: 0.05 };
       }
-      // High P(duplicate) but P(enough_info) < 0.40 -> escalated to /admin
-      return { pDuplicate: 0.89, pEnoughInfo: 0.35 };
+      // Uncertain P(duplicate) (0.20 < P(dup) < 0.80) -> escalated to /admin
+      return { pDuplicate: 0.55 };
     });
 
     const reviewed = await deduplicateCatalog({
@@ -227,7 +221,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
     assert.equal(updatedVenueB.needs_review, true);
     assert.equal(updatedVenueB.review_reason, 'unmatched_venue');
 
-    // Low-info / uncertain pair stays flagged with deterministic signal summary
+    // Uncertain pair stays flagged with deterministic signal summary
     const updatedLowB = byId.get('fb_low_b');
     assert.equal(updatedLowB.needs_review, true);
     assert.equal(updatedLowB.review_reason, 'possible_duplicate');
@@ -236,8 +230,8 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
     assert.equal(updatedLowB.duplicate_review.candidate_id, 'eb_low_a');
     assert.equal(updatedLowB.duplicate_review.model, 'gemini-decision-2');
     assert.equal(updatedLowB.duplicate_review.reviewed_at, '2026-12-10T01:02:03.000Z');
-    assert.match(updatedLowB.duplicate_review.reason, /89% duplicate/i);
-    assert.match(updatedLowB.duplicate_review.reason, /info 35%/i);
+    assert.match(updatedLowB.duplicate_review.reason, /55% duplicate/i);
+    assert.doesNotMatch(updatedLowB.duplicate_review.reason, /info \d+%/i);
   });
 
   it('evaluates pairs with bounded concurrency, skips existing duplicate_review unless recheck is true, and handles transient vs circuit-breaker errors', async () => {
@@ -282,7 +276,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
     let callCount = 0;
     const client = makeFakeDecisionClient(() => {
       callCount += 1;
-      return { pDuplicate: 0.05, pEnoughInfo: 0.90 };
+      return { pDuplicate: 0.05 };
     });
 
     const firstPass = await deduplicateCatalog({
@@ -319,8 +313,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
         return new Response(
           JSON.stringify({
             answers: {
-              is_duplicate: { type: 'noul', noul: 0.05, confidence: 0.95 },
-              has_enough_info: { type: 'noul', noul: 0.92, confidence: 0.92 }
+              is_duplicate: { type: 'noul', noul: 0.05, confidence: 0.95 }
             }
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -364,7 +357,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
     assert.equal(breakerResult.llmReview.stats.failedBatches, 1);
   });
 
-  it('sends comparison signals, compact Activity JSON, and two noul questions to /v1beta/decisions', async () => {
+  it('sends comparison signals, compact Activity JSON, and a single is_duplicate noul question to /v1beta/decisions', async () => {
     const a = makeActivity({
       id: 'act_compact_a',
       title: 'Sunday Pickleball',
@@ -393,8 +386,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
         return new Response(
           JSON.stringify({
             answers: {
-              is_duplicate: { type: 'noul', noul: 0.96, confidence: 0.96 },
-              has_enough_info: { type: 'noul', noul: 0.91, confidence: 0.91 }
+              is_duplicate: { type: 'noul', noul: 0.96, confidence: 0.96 }
             }
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -410,8 +402,8 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
 
     assert.ok(capturedBody);
     assert.equal(capturedBody.model, 'gemini-decision-2');
+    assert.deepEqual(Object.keys(capturedBody.questions), ['is_duplicate']);
     assert.equal(capturedBody.questions.is_duplicate.type, 'noul');
-    assert.equal(capturedBody.questions.has_enough_info.type, 'noul');
     assert.match(capturedBody.input, /Comparison Signals:/);
     assert.match(capturedBody.input, /Same Canonical Venue: yes/);
     assert.match(capturedBody.input, /Friendly social pickleball\./);
@@ -437,7 +429,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.08, pEnoughInfo: 0.90 }));
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.08 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
@@ -472,7 +464,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.93, pEnoughInfo: 0.87 }));
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.93 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
@@ -512,7 +504,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
       created_at: '2026-10-01T00:00:00.000Z'
     });
 
-    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.92, pEnoughInfo: 0.85 }));
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.92 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
@@ -544,7 +536,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.54, pEnoughInfo: 0.72 }));
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.54 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [incoming],
@@ -589,7 +581,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
       stagedActivities: [staged],
       catalog: [existing, staged],
       persistedIds: new Set(['a1']),
-      decisionClient: makeFakeDecisionClient(() => ({ pDuplicate: 0.1, pEnoughInfo: 0.9 })),
+      decisionClient: makeFakeDecisionClient(() => ({ pDuplicate: 0.1 })),
       noLlm: true,
       logger: { log() {}, warn() {}, error() {} }
     });
@@ -645,7 +637,7 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
       if (questions?.is_duplicate) {
         decisionCalls += 1;
       }
-      return { pDuplicate: 0.08, pEnoughInfo: 0.90 };
+      return { pDuplicate: 0.08 };
     });
 
     const adapter = createMemoryFirestoreAdapter({ activities: [existing] });
@@ -692,7 +684,7 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
       created_at: '2026-11-01T00:00:00.000Z'
     });
 
-    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.11, pEnoughInfo: 0.88 }));
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.11 }));
 
     const adapter = createMemoryFirestoreAdapter({ activities: [existing] });
     const committer = createActivityIngestionCommitter({
@@ -740,7 +732,7 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
       schedule: { recurrence: 'weekly', day_of_week: 2, start_time: '19:00' }
     });
 
-    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.92, pEnoughInfo: 0.9 }));
+    const decisionClient = makeFakeDecisionClient(() => ({ pDuplicate: 0.92 }));
 
     const res = await deduplicateAndReviewIngestion({
       incoming: [redundant],
@@ -758,7 +750,7 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.equal(updatedThird.review_reason, 'possible_duplicate');
   });
 
-  it('auto-merges at P(dup) >= 0.80 and P(info) >= 0.40 while escalating below either threshold', async () => {
+  it('auto-merges solely at P(dup) >= 0.80 while escalating below threshold', async () => {
     const mergeA = makeActivity({
       id: 'org_merge_a',
       source: 'organizer_website',
@@ -801,52 +793,52 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
       created_at: '2026-10-05T00:00:00.000Z'
     });
 
-    const lowInfoA = makeActivity({
-      id: 'org_lowinfo_a',
+    const boundaryA = makeActivity({
+      id: 'org_boundary_a',
       source: 'organizer_website',
       source_url: 'https://club.org/pilates-1',
       title: 'Friday Morning Pilates',
       schedule: { recurrence: 'weekly', weekday: 'Friday', day_of_week: 5, start_date: null, start_time: '09:00' },
       created_at: '2026-10-01T00:00:00.000Z'
     });
-    const lowInfoB = makeActivity({
-      id: 'org_lowinfo_b',
+    const boundaryB = makeActivity({
+      id: 'org_boundary_b',
       source: 'organizer_website',
       source_url: 'https://club.org/pilates-2',
       title: 'Friday Morning Pilates',
       schedule: { recurrence: 'weekly', weekday: 'Friday', day_of_week: 5, start_date: null, start_time: null },
       needs_review: true,
       review_reason: 'possible_duplicate',
-      duplicate_candidate_id: 'org_lowinfo_a',
+      duplicate_candidate_id: 'org_boundary_a',
       created_at: '2026-10-05T00:00:00.000Z'
     });
 
     const decisionClient = makeFakeDecisionClient(input => {
       if (input.includes('General Fencing Session')) {
-        return { pDuplicate: 0.82, pEnoughInfo: 0.44 };
+        return { pDuplicate: 0.82 };
       }
       if (input.includes('Thursday Evening Yoga')) {
-        return { pDuplicate: 0.79, pEnoughInfo: 0.80 };
+        return { pDuplicate: 0.79 };
       }
-      return { pDuplicate: 0.93, pEnoughInfo: 0.39 };
+      return { pDuplicate: 0.80 };
     });
 
     const reviewed = await deduplicateCatalog({
-      existingActivities: [mergeA, mergeB, lowDupA, lowDupB, lowInfoA, lowInfoB],
+      existingActivities: [mergeA, mergeB, lowDupA, lowDupB, boundaryA, boundaryB],
       decisionClient,
       now: () => '2026-12-16T00:00:00.000Z',
       logger: { log() {}, warn() {}, error() {} }
     });
 
-    assert.equal(reviewed.llmReview.stats.merged, 1);
-    assert.equal(reviewed.llmReview.stats.flaggedForAdmin, 2);
-    assert.deepEqual(reviewed.activityIdsToDelete, ['org_merge_b']);
+    assert.equal(reviewed.llmReview.stats.merged, 2);
+    assert.equal(reviewed.llmReview.stats.flaggedForAdmin, 1);
+    assert.deepEqual(reviewed.activityIdsToDelete.sort(), ['org_boundary_b', 'org_merge_b']);
 
     const byId = new Map(reviewed.activitiesToUpdate.map(d => [d.id, d]));
     assert.equal(byId.get('org_lowdup_b').review_reason, 'possible_duplicate');
     assert.equal(byId.get('org_lowdup_b').duplicate_review.confidence, 'low');
-    assert.equal(byId.get('org_lowinfo_b').review_reason, 'possible_duplicate');
-    assert.equal(byId.get('org_lowinfo_b').duplicate_review.confidence, 'low');
+    assert.ok(byId.has('org_merge_a'));
+    assert.ok(byId.has('org_boundary_a'));
   });
 
   it('omits removed fields, source_url, and Shared Normalized URL from AI reviewer input', () => {
