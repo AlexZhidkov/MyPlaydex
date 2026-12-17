@@ -214,12 +214,243 @@ function collectNormalizedSourceUrls(activity = {}) {
   return urls;
 }
 
+function hasSharedNormalizedSourceUrls(urlsA, urlsB) {
+  if (!urlsA || urlsA.size === 0 || !urlsB || urlsB.size === 0) return false;
+  for (const url of urlsA) {
+    if (urlsB.has(url)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function hasSharedNormalizedSourceUrl(a, b) {
   const urlsA = collectNormalizedSourceUrls(a);
   if (urlsA.size === 0) return false;
   const urlsB = collectNormalizedSourceUrls(b);
-  for (const url of urlsA) {
-    if (urlsB.has(url)) {
+  return hasSharedNormalizedSourceUrls(urlsA, urlsB);
+}
+
+function buildActivityMatchFeatures(activity = {}) {
+  const id = typeof activity?.id === 'string' ? activity.id : '';
+  const sourceKey = buildSourceKey(activity);
+  const allKeys = new Set();
+  if (id) allKeys.add(id);
+  if (sourceKey) allKeys.add(sourceKey);
+  if (Array.isArray(activity?.source_keys)) {
+    for (const key of activity.source_keys) {
+      if (typeof key === 'string' && key) allKeys.add(key);
+    }
+  }
+  if (Array.isArray(activity?.sources)) {
+    for (const src of activity.sources) {
+      if (typeof src?.source_key === 'string' && src.source_key) {
+        allKeys.add(src.source_key);
+      }
+    }
+  }
+
+  const sched = activity?.schedule || {};
+  const isWeekly = sched.recurrence === 'weekly';
+  const startDate = typeof sched.start_date === 'string' && sched.start_date ? sched.start_date : null;
+  const dayOfWeek = resolveDayOfWeek(sched);
+  const startMinutes = parseMinutesSinceMidnight(sched.start_time);
+
+  const notDupList = Array.isArray(activity?.not_duplicate_of) ? activity.not_duplicate_of : null;
+  const notDuplicateSet = notDupList && notDupList.length > 0 ? new Set(notDupList) : null;
+
+  const orgId = activity?.organizer?.id;
+  const canonicalOrgId =
+    orgId && !INVALID_ORGANIZER_REVIEW_REASONS.has(activity?.review_reason) ? orgId : null;
+
+  let fallback;
+  let explicitVenueSuburbs;
+  let titleTokens;
+  let titleSlug;
+  let venueNameSlug;
+  let isVirtualVenue;
+  let normalizedSourceUrls;
+
+  return {
+    activity,
+    id,
+    sourceKey,
+    allKeys,
+    isWeekly,
+    startDate,
+    dayOfWeek,
+    startMinutes,
+    notDuplicateSet,
+    canonicalOrgId,
+    getFallback() {
+      if (fallback === undefined) {
+        fallback = isFallbackVenueOrCentroid(activity);
+      }
+      return fallback;
+    },
+    getExplicitVenueSuburbs() {
+      if (explicitVenueSuburbs === undefined) {
+        explicitVenueSuburbs = extractExplicitVenueSuburbs(activity);
+      }
+      return explicitVenueSuburbs;
+    },
+    getTitleTokens() {
+      if (titleTokens === undefined) {
+        titleTokens = tokenizeNormalized(activity?.title || '');
+      }
+      return titleTokens;
+    },
+    getTitleSlug() {
+      if (titleSlug === undefined) {
+        titleSlug = slugify(activity?.title || '');
+      }
+      return titleSlug;
+    },
+    getVenueNameSlug() {
+      if (venueNameSlug === undefined) {
+        venueNameSlug = normalizeVenueNameForDedup(activity?.venue?.name);
+      }
+      return venueNameSlug;
+    },
+    getIsVirtualVenue() {
+      if (isVirtualVenue === undefined) {
+        isVirtualVenue = isVirtualOrOnlineVenueName(activity?.venue?.name);
+      }
+      return isVirtualVenue;
+    },
+    getNormalizedSourceUrls() {
+      if (normalizedSourceUrls === undefined) {
+        normalizedSourceUrls = collectNormalizedSourceUrls(activity);
+      }
+      return normalizedSourceUrls;
+    }
+  };
+}
+
+function addToIndexBucket(map, key, index) {
+  if (key === null || key === undefined || key === '') return;
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(index);
+}
+
+function removeFromIndexBucket(map, key, index) {
+  if (key === null || key === undefined || key === '') return;
+  const set = map.get(key);
+  if (!set) return;
+  set.delete(index);
+  if (set.size === 0) {
+    map.delete(key);
+  }
+}
+
+class CatalogMatchIndex {
+  constructor(initialCatalog = []) {
+    this.featuresByIndex = [];
+    this.byKey = new Map();
+    this.nonWeeklyByDate = new Map();
+    this.nonWeeklyByDow = new Map();
+    this.weeklyByDow = new Map();
+
+    for (let i = 0; i < initialCatalog.length; i++) {
+      this.add(i, initialCatalog[i]);
+    }
+  }
+
+  add(index, doc) {
+    const features = buildActivityMatchFeatures(doc);
+    this.featuresByIndex[index] = features;
+
+    for (const key of features.allKeys) {
+      addToIndexBucket(this.byKey, key, index);
+    }
+
+    if (features.isWeekly) {
+      if (features.dayOfWeek !== null) {
+        addToIndexBucket(this.weeklyByDow, features.dayOfWeek, index);
+      }
+    } else {
+      if (features.startDate) {
+        addToIndexBucket(this.nonWeeklyByDate, features.startDate, index);
+      }
+      if (features.dayOfWeek !== null) {
+        addToIndexBucket(this.nonWeeklyByDow, features.dayOfWeek, index);
+      }
+    }
+  }
+
+  update(index, nextDoc) {
+    const oldFeatures = this.featuresByIndex[index];
+    if (oldFeatures) {
+      for (const key of oldFeatures.allKeys) {
+        removeFromIndexBucket(this.byKey, key, index);
+      }
+      if (oldFeatures.isWeekly) {
+        if (oldFeatures.dayOfWeek !== null) {
+          removeFromIndexBucket(this.weeklyByDow, oldFeatures.dayOfWeek, index);
+        }
+      } else {
+        if (oldFeatures.startDate) {
+          removeFromIndexBucket(this.nonWeeklyByDate, oldFeatures.startDate, index);
+        }
+        if (oldFeatures.dayOfWeek !== null) {
+          removeFromIndexBucket(this.nonWeeklyByDow, oldFeatures.dayOfWeek, index);
+        }
+      }
+    }
+    this.add(index, nextDoc);
+  }
+
+  getCandidateIndices(incomingFeatures) {
+    const candidates = new Set();
+
+    const addBucket = (map, key) => {
+      if (key === null || key === undefined || key === '') return;
+      const set = map.get(key);
+      if (!set) return;
+      for (const idx of set) {
+        candidates.add(idx);
+      }
+    };
+
+    addBucket(this.byKey, incomingFeatures.sourceKey);
+    addBucket(this.byKey, incomingFeatures.id);
+
+    if (incomingFeatures.isWeekly) {
+      if (incomingFeatures.dayOfWeek !== null) {
+        addBucket(this.weeklyByDow, incomingFeatures.dayOfWeek);
+        addBucket(this.nonWeeklyByDow, incomingFeatures.dayOfWeek);
+      }
+    } else {
+      if (incomingFeatures.startDate) {
+        addBucket(this.nonWeeklyByDate, incomingFeatures.startDate);
+      }
+      if (incomingFeatures.dayOfWeek !== null) {
+        addBucket(this.weeklyByDow, incomingFeatures.dayOfWeek);
+      }
+    }
+
+    return candidates;
+  }
+}
+
+function isSuppressedPairFeatures(featA, featB) {
+  if (featA.notDuplicateSet) {
+    if (
+      (featB.id && featA.notDuplicateSet.has(featB.id)) ||
+      (featB.sourceKey && featA.notDuplicateSet.has(featB.sourceKey))
+    ) {
+      return true;
+    }
+  }
+  if (featB.notDuplicateSet) {
+    if (
+      (featA.id && featB.notDuplicateSet.has(featA.id)) ||
+      (featA.sourceKey && featB.notDuplicateSet.has(featA.sourceKey))
+    ) {
       return true;
     }
   }
@@ -316,10 +547,14 @@ function extractExplicitVenueSuburbs(activity = {}) {
   return extractSuburbsFromText(urlPathText);
 }
 
-function hasConflictingActivityLocations(a, b, fallbackA, fallbackB) {
-  const suburbsA = extractExplicitVenueSuburbs(a);
-  const suburbsB = extractExplicitVenueSuburbs(b);
-
+function hasConflictingActivityLocations(
+  a,
+  b,
+  fallbackA,
+  fallbackB,
+  suburbsA = extractExplicitVenueSuburbs(a),
+  suburbsB = extractExplicitVenueSuburbs(b)
+) {
   if (suburbsA.length > 0 && suburbsB.length > 0) {
     let minDistKm = Infinity;
     for (const subA of suburbsA) {
@@ -569,38 +804,99 @@ export function computePairComparisonSignals(incoming = {}, candidate = {}) {
   };
 }
 
-function evaluateCandidateMatch(incoming, candidate) {
-  const incomingKey = buildSourceKey(incoming);
-  if (hasSourceKey(candidate, incomingKey) || (incoming.id && candidate.id === incoming.id)) {
+function evaluateCandidateMatch(
+  incoming,
+  candidate,
+  featA = buildActivityMatchFeatures(incoming),
+  featB = buildActivityMatchFeatures(candidate)
+) {
+  if (
+    (featA.sourceKey && featB.allKeys.has(featA.sourceKey)) ||
+    (featA.id && featB.id === featA.id)
+  ) {
     return { action: 'merge', reason: 'source_key', score: 1000 };
   }
 
-  if (isSuppressedDuplicatePair(incoming, candidate)) {
+  if (isSuppressedPairFeatures(featA, featB)) {
     return { action: 'keep', reason: 'not_duplicate_of', score: 0 };
   }
 
-  const signals = computePairComparisonSignals(incoming, candidate);
-  if (!signals.scheduleDateMatches) {
+  let scheduleDateMatches = false;
+  if (!featA.isWeekly && !featB.isWeekly) {
+    scheduleDateMatches = Boolean(
+      featA.startDate &&
+      featB.startDate &&
+      featA.startDate === featB.startDate
+    );
+  } else {
+    scheduleDateMatches =
+      featA.dayOfWeek !== null &&
+      featB.dayOfWeek !== null &&
+      featA.dayOfWeek === featB.dayOfWeek;
+  }
+
+  if (!scheduleDateMatches) {
     return { action: 'keep', reason: 'different_date', score: 0 };
   }
 
-  const timeDiff = signals.timeDiffMinutes;
+  const minA = featA.startMinutes;
+  const minB = featB.startMinutes;
+  const timeDiff = minA !== null && minB !== null ? Math.abs(minA - minB) : null;
   if (timeDiff !== null && timeDiff > 60) {
     return { action: 'keep', reason: 'different_time', score: 0 };
   }
 
-  const { fallbackA, fallbackB, sameCanonicalVenue, nonFallbackDistanceMeters } = signals;
-  if (!sameCanonicalVenue && hasConflictingActivityLocations(incoming, candidate, fallbackA, fallbackB)) {
+  const fallbackA = featA.getFallback();
+  const fallbackB = featB.getFallback();
+  const sameCanonicalVenue = Boolean(
+    !fallbackA &&
+    !fallbackB &&
+    ((incoming.venue?.id && candidate.venue?.id && incoming.venue.id === candidate.venue.id) ||
+      (incoming.venue?.google_place_id &&
+        candidate.venue?.google_place_id &&
+        incoming.venue.google_place_id === candidate.venue.google_place_id))
+  );
+
+  if (
+    !sameCanonicalVenue &&
+    hasConflictingActivityLocations(
+      incoming,
+      candidate,
+      fallbackA,
+      fallbackB,
+      featA.getExplicitVenueSuburbs(),
+      featB.getExplicitVenueSuburbs()
+    )
+  ) {
     return { action: 'keep', reason: 'different_location', score: 0 };
+  }
+
+  let nonFallbackDistanceMeters = Infinity;
+  if (
+    !fallbackA &&
+    !fallbackB &&
+    hasValidCoordinates(incoming.venue?.coordinates) &&
+    hasValidCoordinates(candidate.venue?.coordinates)
+  ) {
+    nonFallbackDistanceMeters =
+      calculateDistanceKm(incoming.venue.coordinates, candidate.venue.coordinates) * 1000;
   }
 
   const within250m = sameCanonicalVenue || nonFallbackDistanceMeters <= 250;
   const within500m = sameCanonicalVenue || nonFallbackDistanceMeters <= 500;
   const within2km = sameCanonicalVenue || nonFallbackDistanceMeters <= 2000;
 
-  const jaccard = signals.rawJaccard;
-  const { allSmallerContained, sameOrg, minA, minB } = signals;
-  const exactNormalizedTitle = slugify(incoming.title || '') !== '' && slugify(incoming.title || '') === slugify(candidate.title || '');
+  const { jaccard, allSmallerContained } = computeTokenSimilarity(
+    featA.getTitleTokens(),
+    featB.getTitleTokens()
+  );
+  const sameOrg = Boolean(
+    featA.canonicalOrgId &&
+    featB.canonicalOrgId &&
+    featA.canonicalOrgId === featB.canonicalOrgId
+  );
+  const titleSlugA = featA.getTitleSlug();
+  const exactNormalizedTitle = titleSlugA !== '' && titleSlugA === featB.getTitleSlug();
   const strongTitle = jaccard >= 0.65 || allSmallerContained;
   const moderateTitle = jaccard >= 0.35;
   const weakTitle = jaccard >= 0.25;
@@ -608,10 +904,9 @@ function evaluateCandidateMatch(incoming, candidate) {
   const bothMissingStartTime = minA === null && minB === null;
   const timesWithin30 = timeDiff !== null && timeDiff <= 30;
   const timesCompatibleForExactMerge = timesWithin30 || bothMissingStartTime;
-  const venueNameA = normalizeVenueNameForDedup(incoming.venue?.name);
-  const venueNameB = normalizeVenueNameForDedup(candidate.venue?.name);
-  const sameNormalizedVenueName = venueNameA !== '' && venueNameA === venueNameB;
-  const bothVirtualVenue = sameNormalizedVenueName && isVirtualOrOnlineVenueName(incoming.venue?.name);
+  const venueNameA = featA.getVenueNameSlug();
+  const sameNormalizedVenueName = venueNameA !== '' && venueNameA === featB.getVenueNameSlug();
+  const bothVirtualVenue = sameNormalizedVenueName && featA.getIsVirtualVenue();
 
   if (timesWithin30 && within250m && (strongTitle || (sameOrg && moderateTitle))) {
     return {
@@ -621,10 +916,13 @@ function evaluateCandidateMatch(incoming, candidate) {
     };
   }
 
+  const hasSharedUrl = () =>
+    hasSharedNormalizedSourceUrls(featA.getNormalizedSourceUrls(), featB.getNormalizedSourceUrls());
+
   if (
     (bothMissingStartTime && within250m && exactNormalizedTitle) ||
-    (timesCompatibleForExactMerge && exactNormalizedTitle && (signals.sharedUrl || bothVirtualVenue)) ||
-    (timesWithin30 && signals.sharedUrl && sameOrg && strongTitle)
+    (timesCompatibleForExactMerge && exactNormalizedTitle && (bothVirtualVenue || hasSharedUrl())) ||
+    (timesWithin30 && sameOrg && strongTitle && hasSharedUrl())
   ) {
     return {
       action: 'merge',
@@ -876,25 +1174,47 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
   return mergeActivityDocuments(existingDoc, nextForMerge);
 }
 
-function findBestCandidateMatch(incoming, catalog) {
+function findBestCandidateMatch(incoming, catalog, index = null) {
   let bestMergeIndex = -1;
   let bestMergeMatch = null;
   let bestBorderlineIndex = -1;
   let bestBorderlineMatch = null;
 
-  for (let i = 0; i < catalog.length; i++) {
+  const incomingFeatures = buildActivityMatchFeatures(incoming);
+  const candidateIndices = index ? index.getCandidateIndices(incomingFeatures) : null;
+
+  const considerCandidate = (i) => {
     const candidate = catalog[i];
-    const evaluation = evaluateCandidateMatch(incoming, candidate);
+    const candidateFeatures = index ? index.featuresByIndex[i] : undefined;
+    const evaluation = evaluateCandidateMatch(incoming, candidate, incomingFeatures, candidateFeatures);
     if (evaluation.action === 'merge') {
-      if (!bestMergeMatch || evaluation.score > bestMergeMatch.score) {
+      if (
+        !bestMergeMatch ||
+        evaluation.score > bestMergeMatch.score ||
+        (evaluation.score === bestMergeMatch.score && i < bestMergeIndex)
+      ) {
         bestMergeMatch = evaluation;
         bestMergeIndex = i;
       }
     } else if (evaluation.action === 'flag_borderline') {
-      if (!bestBorderlineMatch || evaluation.score > bestBorderlineMatch.score) {
+      if (
+        !bestBorderlineMatch ||
+        evaluation.score > bestBorderlineMatch.score ||
+        (evaluation.score === bestBorderlineMatch.score && i < bestBorderlineIndex)
+      ) {
         bestBorderlineMatch = evaluation;
         bestBorderlineIndex = i;
       }
+    }
+  };
+
+  if (candidateIndices) {
+    for (const i of candidateIndices) {
+      considerCandidate(i);
+    }
+  } else {
+    for (let i = 0; i < catalog.length; i++) {
+      considerCandidate(i);
     }
   }
 
@@ -938,6 +1258,7 @@ function toCreatedAtMillis(value) {
  */
 export function deduplicateActivities(incomingActivities = [], existingActivities = []) {
   const catalog = existingActivities.map(doc => ({ ...doc }));
+  const matchIndex = new CatalogMatchIndex(catalog);
   const upsertMap = new Map();
   const merges = [];
   const stats = {
@@ -953,7 +1274,7 @@ export function deduplicateActivities(incomingActivities = [], existingActivitie
       bestMergeIndex,
       bestMergeMatch,
       bestBorderlineIndex
-    } = findBestCandidateMatch(incoming, catalog);
+    } = findBestCandidateMatch(incoming, catalog, matchIndex);
 
     if (bestMergeIndex !== -1) {
       const merged = mergeMatchedActivities(catalog[bestMergeIndex], incoming);
@@ -970,6 +1291,7 @@ export function deduplicateActivities(incomingActivities = [], existingActivitie
         reason: bestMergeMatch.reason
       });
       catalog[bestMergeIndex] = merged;
+      matchIndex.update(bestMergeIndex, merged);
       upsertMap.set(merged.id, merged);
       stats.merged += 1;
       if (bestMergeMatch.reason === 'source_key') {
@@ -994,7 +1316,9 @@ export function deduplicateActivities(incomingActivities = [], existingActivitie
       stats.distinct += 1;
     }
 
+    const nextIndex = catalog.length;
     catalog.push(prepared);
+    matchIndex.add(nextIndex, prepared);
     upsertMap.set(prepared.id, prepared);
   }
 
@@ -1105,17 +1429,20 @@ export function planActivityDeduplication(existingActivities = []) {
   const sorted = [...existingActivities].sort(compareActivitySurvivorOrder);
 
   const catalog = [];
+  const matchIndex = new CatalogMatchIndex();
   const clustersBySurvivorId = new Map();
   const borderlinePairs = [];
   const dirtyIds = new Set();
   const deletedIds = [];
 
   for (const doc of sorted) {
-    const { bestMergeIndex, bestBorderlineIndex } = findBestCandidateMatch(doc, catalog);
+    const { bestMergeIndex, bestBorderlineIndex } = findBestCandidateMatch(doc, catalog, matchIndex);
 
     if (bestMergeIndex !== -1) {
       const survivor = catalog[bestMergeIndex];
-      catalog[bestMergeIndex] = mergeClusterPair(survivor, doc);
+      const merged = mergeClusterPair(survivor, doc);
+      catalog[bestMergeIndex] = merged;
+      matchIndex.update(bestMergeIndex, merged);
       dirtyIds.add(survivor.id);
 
       if (doc.id && doc.id !== survivor.id) {
@@ -1131,17 +1458,28 @@ export function planActivityDeduplication(existingActivities = []) {
     if (bestBorderlineIndex !== -1) {
       const candidate = catalog[bestBorderlineIndex];
       if (doc.needs_review !== false) {
-        catalog.push(flagBorderlineDoc(doc, candidate, dirtyIds, borderlinePairs));
+        const flagged = flagBorderlineDoc(doc, candidate, dirtyIds, borderlinePairs);
+        const nextIndex = catalog.length;
+        catalog.push(flagged);
+        matchIndex.add(nextIndex, flagged);
       } else {
-        catalog.push({ ...doc });
+        const nextIndex = catalog.length;
+        const copy = { ...doc };
+        catalog.push(copy);
+        matchIndex.add(nextIndex, copy);
         if (candidate.needs_review !== false) {
-          catalog[bestBorderlineIndex] = flagBorderlineDoc(candidate, doc, dirtyIds, borderlinePairs);
+          const flaggedCandidate = flagBorderlineDoc(candidate, doc, dirtyIds, borderlinePairs);
+          catalog[bestBorderlineIndex] = flaggedCandidate;
+          matchIndex.update(bestBorderlineIndex, flaggedCandidate);
         }
       }
       continue;
     }
 
-    catalog.push({ ...doc });
+    const nextIndex = catalog.length;
+    const copy = { ...doc };
+    catalog.push(copy);
+    matchIndex.add(nextIndex, copy);
   }
 
   const catalogById = new Map(catalog.map(doc => [doc.id, doc]));

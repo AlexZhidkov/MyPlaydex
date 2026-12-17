@@ -1824,6 +1824,158 @@ test('Shared normalized URL with same organizer, compatible time, and strong tit
   assert.equal(weakTitleRes.stats.merged, 0);
 });
 
+test('CatalogMatchIndex preserves tie-breaking, cross-date source_key matching, weekly-vs-dated matching, and in-place re-indexing', () => {
+  const datedEarlier = makeActivity({
+    id: 'eventbrite_dup_1',
+    source: 'eventbrite',
+    source_id: 'dup_1',
+    title: 'Perth Social Badminton',
+    venue: {
+      id: 'venue_lords',
+      name: 'Lords Recreation Centre',
+      coordinates: { lat: -31.9465, lng: 115.8266 },
+      geohash: 'qd66hx001'
+    },
+    schedule: {
+      recurrence: 'none',
+      start_date: '2026-12-20',
+      start_time: '18:00',
+      end_date: '2026-12-20',
+      end_time: '20:00',
+      day_of_week: 0
+    },
+    created_at: '2026-12-01T00:00:00.000Z'
+  });
+
+  const datedSecond = makeActivity({
+    ...datedEarlier,
+    id: 'meetup_dup_2',
+    source: 'meetup',
+    source_id: 'dup_2',
+    created_at: '2026-12-02T00:00:00.000Z'
+  });
+
+  // Cross-date idempotent source_key update must still match despite different start_date
+  const sameKeyDifferentDate = makeActivity({
+    ...datedEarlier,
+    id: 'eventbrite_dup_1',
+    source: 'eventbrite',
+    source_id: 'dup_1',
+    schedule: {
+      recurrence: 'none',
+      start_date: '2026-12-27',
+      start_time: '18:00',
+      end_date: '2026-12-27',
+      end_time: '20:00',
+      day_of_week: 0
+    }
+  });
+
+  const keyMatchRes = deduplicateActivities([sameKeyDifferentDate], [datedSecond, datedEarlier]);
+  assert.equal(keyMatchRes.stats.merged, 1);
+  assert.equal(keyMatchRes.stats.idempotentSourceHits, 1);
+  assert.equal(keyMatchRes.activitiesToUpsert[0].id, 'eventbrite_dup_1');
+
+  // Weekly-vs-dated matching and in-place re-indexing after merge in planActivityDeduplication
+  const weeklyDoc = makeActivity({
+    id: 'organizer_website_weekly_badminton',
+    source: 'organizer_website',
+    source_id: 'weekly_badminton',
+    title: 'Perth Social Badminton',
+    venue: {
+      id: 'venue_lords',
+      name: 'Lords Recreation Centre',
+      coordinates: { lat: -31.9465, lng: 115.8266 },
+      geohash: 'qd66hx001'
+    },
+    schedule: {
+      recurrence: 'weekly',
+      weekday: 'Sunday',
+      day_of_week: 0,
+      start_date: null,
+      start_time: '18:00'
+    },
+    created_at: '2026-11-15T00:00:00.000Z'
+  });
+
+  const plan = planActivityDeduplication([weeklyDoc, datedEarlier, datedSecond]);
+  assert.equal(plan.clusters.length, 1);
+  assert.equal(plan.clusters[0].survivorId, 'organizer_website_weekly_badminton');
+  assert.deepEqual(plan.activityIdsToDelete, ['eventbrite_dup_1', 'meetup_dup_2']);
+
+  // Equal-score borderline tie-breaking picks the earliest catalog entry (index 0)
+  const candA = makeActivity({
+    id: 'cand_a',
+    source: 'council',
+    source_id: 'ca',
+    title: 'Subiaco Social Run Club',
+    venue: { id: 'venue_subiaco_park', name: 'Subiaco Common', coordinates: { lat: -31.944, lng: 115.824 }, geohash: 'qd66hx002' },
+    schedule: { recurrence: 'none', start_date: '2026-12-21', start_time: '07:00', day_of_week: 1 }
+  });
+  const candB = makeActivity({
+    ...candA,
+    id: 'cand_b',
+    source_id: 'cb',
+    schedule: { recurrence: 'none', start_date: '2026-12-21', start_time: '08:20', day_of_week: 1 }
+  });
+  const incomingTie = makeActivity({
+    ...candA,
+    id: 'incoming_tie',
+    source: 'facebook',
+    source_id: 'inc_tie',
+    title: 'Subiaco Social Run Club Morning',
+    schedule: { recurrence: 'none', start_date: '2026-12-21', start_time: '07:40', day_of_week: 1 }
+  });
+  const tieRes = deduplicateActivities([incomingTie], [candA, candB]);
+  assert.equal(tieRes.stats.flaggedBorderline, 1);
+  assert.equal(tieRes.activitiesToUpsert[0].duplicate_candidate_id, 'cand_a');
+});
+
+test('Performance regression: planActivityDeduplication completes 4,000 activities well under 2 seconds', () => {
+  const suburbs = [
+    { name: 'Joondalup', lat: -31.745, lng: 115.766 },
+    { name: 'Fremantle', lat: -32.0569, lng: 115.7439 },
+    { name: 'Subiaco', lat: -31.944, lng: 115.824 },
+    { name: 'Midland', lat: -31.889, lng: 116.01 },
+    { name: 'Mandurah', lat: -32.5269, lng: 115.7217 }
+  ];
+  const activities = [];
+  for (let i = 0; i < 4000; i++) {
+    const suburb = suburbs[i % suburbs.length];
+    const isWeekly = i % 4 === 0;
+    const day = i % 7;
+    const dateDay = String((i % 28) + 1).padStart(2, '0');
+    activities.push(
+      makeActivity({
+        id: `perf_act_${i}`,
+        source: i % 2 === 0 ? 'organizer_website' : 'eventbrite',
+        source_id: `perf_${i}`,
+        source_url: `https://example.org.au/events/${suburb.name.toLowerCase()}/activity-${i}`,
+        raw_source_url: `https://example.org.au/events/${suburb.name.toLowerCase()}/activity-${i}`,
+        title: `Community Sport Session ${i} ${suburb.name}`,
+        venue: {
+          id: `venue_${suburb.name.toLowerCase()}_${i % 20}`,
+          name: `${suburb.name} Recreation Centre`,
+          suburb: suburb.name,
+          coordinates: { lat: suburb.lat, lng: suburb.lng }
+        },
+        organizer: { id: `org_${i % 50}`, name: `Club ${i % 50}` },
+        schedule: isWeekly
+          ? { recurrence: 'weekly', day_of_week: day, start_date: null, start_time: '18:00' }
+          : { recurrence: 'none', start_date: `2026-12-${dateDay}`, start_time: '18:00', day_of_week: day },
+        created_at: new Date(Date.UTC(2026, 11, 1, 0, 0, i)).toISOString()
+      })
+    );
+  }
+
+  const startMs = performance.now();
+  const plan = planActivityDeduplication(activities);
+  const elapsedMs = performance.now() - startMs;
+
+  assert.equal(plan.scannedCount, 4000);
+  assert.ok(elapsedMs < 2000, `Expected planActivityDeduplication(4000) < 2000ms, got ${elapsedMs.toFixed(1)}ms`);
+});
+
 
 
 
