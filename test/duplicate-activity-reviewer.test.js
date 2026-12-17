@@ -171,13 +171,13 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
     });
 
     const decisionClient = makeFakeDecisionClient(input => {
-      if (input.includes('facebook_dup_a')) {
+      if (input.includes('Monday Night Futsal')) {
         return { pDuplicate: 0.94, pEnoughInfo: 0.88 };
       }
-      if (input.includes('org_dist_a')) {
+      if (input.includes('Tuesday Tennis')) {
         return { pDuplicate: 0.12, pEnoughInfo: 0.91 };
       }
-      if (input.includes('org_venue_a')) {
+      if (input.includes('Wednesday Morning Yoga')) {
         // Low P(enough_info) should NOT block auto-distinct when P(duplicate) <= 0.20
         return { pDuplicate: 0.05, pEnoughInfo: 0.30 };
       }
@@ -822,10 +822,10 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     });
 
     const decisionClient = makeFakeDecisionClient(input => {
-      if (input.includes('org_merge_a')) {
+      if (input.includes('General Fencing Session')) {
         return { pDuplicate: 0.82, pEnoughInfo: 0.44 };
       }
-      if (input.includes('org_lowdup_a')) {
+      if (input.includes('Thursday Evening Yoga')) {
         return { pDuplicate: 0.79, pEnoughInfo: 0.80 };
       }
       return { pDuplicate: 0.93, pEnoughInfo: 0.39 };
@@ -849,18 +849,48 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.equal(byId.get('org_lowinfo_b').duplicate_review.confidence, 'low');
   });
 
-  it('omits source_url and Shared Normalized URL from AI reviewer input', () => {
+  it('omits removed fields, source_url, and Shared Normalized URL from AI reviewer input', () => {
     const actA = makeActivity({
       id: 'act_url_a',
-      source_url: 'https://www.facebook.com/events/1841998640304789'
+      source: 'facebook',
+      source_url: 'https://www.facebook.com/events/1841998640304789',
+      category: 'sports',
+      subcategory: 'Badminton',
+      venue: {
+        id: 'venue_loftus',
+        name: 'Loftus Recreation Centre',
+        suburb: 'Leederville',
+        address: '99 Loftus St, Leederville'
+      },
+      organizer: {
+        id: 'org_perth_badminton',
+        name: 'Perth Badminton'
+      },
+      cost: {
+        is_free: false,
+        description: '$15 per session'
+      }
     });
     const actB = makeActivity({
       id: 'act_url_b',
+      source: 'eventbrite',
       source_url: 'https://www.facebook.com/events/1748759550151585'
     });
 
     const summary = summarizeActivityForDuplicateReview(actA);
+    assert.equal('id' in summary, false);
+    assert.equal('category' in summary, false);
+    assert.equal('subcategory' in summary, false);
+    assert.equal('cost' in summary, false);
+    assert.equal('source' in summary, false);
     assert.equal('source_url' in summary, false);
+    assert.deepEqual(summary.venue, {
+      name: 'Loftus Recreation Centre',
+      suburb: 'Leederville'
+    });
+    assert.deepEqual(summary.organizer, {
+      name: 'Perth Badminton'
+    });
 
     const input = buildDuplicateDecisionInput(
       { activity: actA, candidate: actB },
@@ -878,9 +908,47 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
       }
     );
 
+    assert.doesNotMatch(input, /Fallback Venue Pin/);
+    assert.doesNotMatch(input, /act_url_a|act_url_b/);
+    assert.doesNotMatch(input, /venue_loftus|99 Loftus St/);
+    assert.doesNotMatch(input, /org_perth_badminton/);
+    assert.doesNotMatch(input, /\$15 per session/);
+    assert.doesNotMatch(input, /"category"|"subcategory"|"cost"|"source"/);
     assert.doesNotMatch(input, /source_url/);
     assert.doesNotMatch(input, /Shared Normalized URL/);
     assert.doesNotMatch(input, /1841998640304789/);
     assert.doesNotMatch(input, /1748759550151585/);
+  });
+
+  it('derives schedule.weekday from day_of_week or start_date and preserves legacy weekday fallback', () => {
+    const weeklyAct = makeActivity({
+      schedule: {
+        recurrence: 'weekly',
+        day_of_week: 5,
+        start_date: null,
+        start_time: '17:30',
+        end_time: '20:00'
+      }
+    });
+    assert.equal(summarizeActivityForDuplicateReview(weeklyAct).schedule.weekday, 'Friday');
+
+    const datedAct = makeActivity({
+      schedule: {
+        recurrence: 'none',
+        start_date: '2026-12-18',
+        start_time: '17:30',
+        end_time: '20:00'
+      }
+    });
+    assert.equal(summarizeActivityForDuplicateReview(datedAct).schedule.weekday, 'Friday');
+
+    const legacyAct = makeActivity({
+      schedule: {
+        recurrence: 'weekly',
+        weekday: 'Monday',
+        start_time: '18:00'
+      }
+    });
+    assert.equal(summarizeActivityForDuplicateReview(legacyAct).schedule.weekday, 'Monday');
   });
 });

@@ -6,7 +6,7 @@
  * distinct pairs, and persisting deterministic signal summaries for /admin inspection.
  */
 
-import { mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
+import { DAY_NAMES, computeScheduleDayOfWeek, mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
 import { DECISION_CIRCUIT_OPEN_CODE } from './gemini-decision-client.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
@@ -68,9 +68,12 @@ export function summarizeActivityForDuplicateReview(activity = {}) {
     ? activity.description.replace(/\s+/g, ' ').trim().slice(0, 400)
     : null;
 
+  const dayOfWeek = activity.schedule ? computeScheduleDayOfWeek(activity.schedule) : null;
+  const weekday = dayOfWeek !== null ? DAY_NAMES[dayOfWeek] : activity.schedule?.weekday;
+
   const scheduleSummary = activity.schedule
     ? compactValue({
-        weekday: activity.schedule.weekday,
+        weekday,
         start_date: activity.schedule.start_date,
         end_date: activity.schedule.end_date,
         start_time: activity.schedule.start_time,
@@ -85,34 +88,21 @@ export function summarizeActivityForDuplicateReview(activity = {}) {
     : undefined;
 
   return compactValue({
-    id: activity.id,
     title: activity.title,
     description,
-    category: activity.category,
-    subcategory: activity.subcategory,
     schedule,
     venue: activity.venue
       ? {
-          id: activity.venue.id,
           name: activity.venue.name,
-          suburb: activity.venue.suburb,
-          address: activity.venue.address
+          suburb: activity.venue.suburb
         }
       : undefined,
     organizer: activity.organizer
       ? {
-          id: activity.organizer.id,
           name: activity.organizer.name
         }
       : undefined,
-    cost: activity.cost
-      ? {
-          is_free: activity.cost.is_free,
-          description: activity.cost.description
-        }
-      : undefined,
-    demographics: activity.demographics,
-    source: activity.source
+    demographics: activity.demographics
   }) || {};
 }
 
@@ -129,7 +119,6 @@ export function buildDuplicateDecisionInput(pair, signals) {
     `Start Time Diff: ${signals.timeDiffMinutes !== null ? `${signals.timeDiffMinutes} minutes` : 'unknown (one or both missing start_time)'}`,
     `Same Canonical Venue: ${signals.sameCanonicalVenue ? 'yes' : 'no'}`,
     `Venue Distance: ${signals.distanceMeters !== null ? `${signals.distanceMeters}m` : 'unknown (fallback pin)'}`,
-    `Fallback Venue Pin: A=${signals.fallbackA ? 'yes' : 'no'}, B=${signals.fallbackB ? 'yes' : 'no'}`,
     `Same Canonical Organizer: ${signals.sameOrg ? 'yes' : 'no'}`,
     `Title Token Jaccard: ${signals.jaccard}${signals.allSmallerContained ? ' (smaller title contained in larger)' : ''}`
   ];
