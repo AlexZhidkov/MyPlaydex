@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createMcpHttpServer } from '../src/mcp/server.js';
 import {
   buildUpcomingDigestHtml,
+  buildUpcomingDigestJson,
   selectUpcomingDigestActivities
 } from '../src/mcp/upcoming-digest.js';
 
@@ -259,6 +260,75 @@ describe('buildUpcomingDigestHtml', () => {
   });
 });
 
+describe('buildUpcomingDigestJson', () => {
+  it('returns structured JSON metadata and all expected item fields', () => {
+    const payload = buildUpcomingDigestJson(
+      [
+        {
+          id: 'act-1',
+          title: 'Perth Twilight Tennis',
+          description: 'Social doubles tennis under lights.',
+          region_id: 'perth',
+          verified: true,
+          needs_review: false,
+          category: 'sports',
+          subcategory: 'tennis',
+          source_url: 'https://club.example.com/register',
+          schedule: { start_date: '2026-12-08', start_time: '18:00', end_date: '2026-12-08' },
+          venue: { id: 'ven-1', name: 'Robertson Park', suburb: 'Perth' },
+          organizer: { id: 'org-1', name: 'Perth Social Tennis Club' }
+        },
+        {
+          id: 'act-2',
+          title: 'Fremantle Markets',
+          region_id: 'perth',
+          verified: true,
+          needs_review: false,
+          category: 'markets',
+          suburb: 'Fremantle',
+          schedule: { start_date: '2026-12-09' }
+        }
+      ],
+      { now: REFERENCE_DATE }
+    );
+
+    assert.equal(payload.generated_at, REFERENCE_DATE.toISOString());
+    assert.equal(payload.window_days, 7);
+    assert.equal(payload.region_id, 'perth');
+    assert.equal(payload.count, 2);
+    assert.deepEqual(payload.items, [
+      {
+        id: 'act-1',
+        title: 'Perth Twilight Tennis',
+        category: 'sports',
+        subcategory: 'tennis',
+        start_date: '2026-12-08',
+        start_time: '18:00',
+        end_date: '2026-12-08',
+        venue: 'Robertson Park',
+        suburb: 'Perth',
+        organizer: 'Perth Social Tennis Club',
+        url: 'https://club.example.com/register',
+        description: 'Social doubles tennis under lights.'
+      },
+      {
+        id: 'act-2',
+        title: 'Fremantle Markets',
+        category: 'markets',
+        subcategory: null,
+        start_date: '2026-12-09',
+        start_time: null,
+        end_date: null,
+        venue: 'Fremantle',
+        suburb: 'Fremantle',
+        organizer: null,
+        url: null,
+        description: null
+      }
+    ]);
+  });
+});
+
 describe('GET /upcoming-digest', () => {
   it('returns 200 indexable HTML, caches collection loads, and rejects non-GET with 405', async () => {
     const { baseUrl, getLoadCalls } = await startTestServer([
@@ -295,5 +365,91 @@ describe('GET /upcoming-digest', () => {
     const postRes = await fetch(`${baseUrl}/upcoming-digest`, { method: 'POST' });
     assert.equal(postRes.status, 405);
     assert.equal(postRes.headers.get('allow'), 'GET');
+  });
+
+  it('returns JSON for ?format=json and Accept: application/json with parity to HTML selection, while keeping browser Accept as HTML', async () => {
+    const activities = [
+      {
+        id: 'act-1',
+        title: 'Perth Twilight Tennis',
+        description: 'Social doubles tennis under lights.',
+        region_id: 'perth',
+        verified: true,
+        needs_review: false,
+        category: 'sports',
+        subcategory: 'tennis',
+        source_url: 'https://club.example.com/register',
+        schedule: { start_date: '2026-12-08', start_time: '18:00', end_date: '2026-12-08' },
+        venue: { id: 'ven-1', name: 'Robertson Park', suburb: 'Perth' },
+        organizer: { id: 'org-1', name: 'Perth Social Tennis Club' }
+      },
+      {
+        id: 'act-unverified',
+        title: 'Unverified Activity',
+        region_id: 'perth',
+        verified: false,
+        needs_review: false,
+        schedule: { start_date: '2026-12-08', start_time: '19:00' }
+      }
+    ];
+
+    const { baseUrl } = await startTestServer(activities);
+
+    const queryRes = await fetch(`${baseUrl}/upcoming-digest?format=json`, {
+      headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
+    });
+    assert.equal(queryRes.status, 200);
+    assert.equal(queryRes.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(queryRes.headers.get('cache-control'), 'public, max-age=300');
+    const queryJson = await queryRes.json();
+
+    assert.equal(queryJson.generated_at, REFERENCE_DATE.toISOString());
+    assert.equal(queryJson.window_days, 7);
+    assert.equal(queryJson.region_id, 'perth');
+    assert.equal(queryJson.count, 1);
+    assert.deepEqual(queryJson.items, [
+      {
+        id: 'act-1',
+        title: 'Perth Twilight Tennis',
+        category: 'sports',
+        subcategory: 'tennis',
+        start_date: '2026-12-08',
+        start_time: '18:00',
+        end_date: '2026-12-08',
+        venue: 'Robertson Park',
+        suburb: 'Perth',
+        organizer: 'Perth Social Tennis Club',
+        url: 'https://club.example.com/register',
+        description: 'Social doubles tennis under lights.'
+      }
+    ]);
+
+    const acceptRes = await fetch(`${baseUrl}/upcoming-digest`, {
+      headers: { accept: 'application/json' }
+    });
+    assert.equal(acceptRes.status, 200);
+    assert.equal(acceptRes.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(acceptRes.headers.get('cache-control'), 'public, max-age=300');
+    const acceptJson = await acceptRes.json();
+    assert.deepEqual(acceptJson, queryJson);
+
+    const preferJsonRes = await fetch(`${baseUrl}/upcoming-digest`, {
+      headers: { accept: 'application/json, text/html;q=0.9' }
+    });
+    assert.equal(preferJsonRes.headers.get('content-type'), 'application/json; charset=utf-8');
+
+    const preferHtmlRes = await fetch(`${baseUrl}/upcoming-digest`, {
+      headers: { accept: 'text/html, application/json;q=0.5' }
+    });
+    assert.match(preferHtmlRes.headers.get('content-type') || '', /^text\/html;\s*charset=utf-8/i);
+
+    const htmlRes = await fetch(`${baseUrl}/upcoming-digest`, {
+      headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' }
+    });
+    const html = await htmlRes.text();
+    assert.equal(htmlRes.status, 200);
+    assert.match(htmlRes.headers.get('content-type') || '', /^text\/html;\s*charset=utf-8/i);
+    assert.match(html, /Perth Twilight Tennis/);
+    assert.doesNotMatch(html, /Unverified Activity/);
   });
 });

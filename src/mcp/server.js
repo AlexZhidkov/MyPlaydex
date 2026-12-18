@@ -9,7 +9,7 @@ import {
 } from '../../public/shared/listing-domain.js';
 import { createCollectionCache, DEFAULT_TTL_MS } from './cache.js';
 import { buildDailyDigestHtml } from './daily-digest.js';
-import { buildUpcomingDigestHtml } from './upcoming-digest.js';
+import { buildUpcomingDigestHtml, buildUpcomingDigestJson } from './upcoming-digest.js';
 import { createFirestoreCollectionLoader } from './firestore-loader.js';
 import {
   getCollectionForListingType,
@@ -162,7 +162,56 @@ function writeJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload));
 }
 
-async function handleHtmlDigestRequest(req, res, { cache, options, buildHtml }) {
+function parseAcceptQuality(acceptHeader, targetType) {
+  if (typeof acceptHeader !== 'string' || !acceptHeader.trim()) {
+    return null;
+  }
+
+  let bestQuality = null;
+  for (const rawRange of acceptHeader.split(',')) {
+    const parts = rawRange.split(';').map((part) => part.trim().toLowerCase());
+    if (parts[0] !== targetType) {
+      continue;
+    }
+
+    let quality = 1;
+    for (const param of parts.slice(1)) {
+      if (param.startsWith('q=')) {
+        const parsed = Number(param.slice(2));
+        if (Number.isFinite(parsed)) {
+          quality = parsed;
+        }
+      }
+    }
+
+    if (quality > 0 && (bestQuality === null || quality > bestQuality)) {
+      bestQuality = quality;
+    }
+  }
+  return bestQuality;
+}
+
+function wantsJsonResponse(url, req) {
+  const formatParam = url?.searchParams.get('format')?.trim().toLowerCase();
+  if (formatParam === 'json') {
+    return true;
+  }
+  if (formatParam === 'html') {
+    return false;
+  }
+
+  const acceptHeader = req.headers.accept;
+  const jsonQuality = parseAcceptQuality(acceptHeader, 'application/json');
+  if (jsonQuality === null) {
+    return false;
+  }
+  const htmlQuality = parseAcceptQuality(acceptHeader, 'text/html');
+  return htmlQuality === null || jsonQuality >= htmlQuality;
+}
+
+const DIGEST_CACHE_CONTROL = 'public, max-age=300';
+
+async function handleDigestRequest(req, res, { url, cache, options, buildHtml, buildJson }) {
   if (req.method !== 'GET') {
     writeJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' });
     return;
@@ -173,10 +222,20 @@ async function handleHtmlDigestRequest(req, res, { cache, options, buildHtml }) 
     const effectiveNow = options.referenceDate
       ? new Date(options.referenceDate)
       : (typeof options.now === 'function' ? new Date(options.now()) : new Date());
+
+    if (buildJson && wantsJsonResponse(url, req)) {
+      const payload = buildJson(activities, { now: effectiveNow });
+      writeJson(res, 200, payload, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': DIGEST_CACHE_CONTROL
+      });
+      return;
+    }
+
     const html = buildHtml(activities, { now: effectiveNow });
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
-      'cache-control': 'public, max-age=300'
+      'cache-control': DIGEST_CACHE_CONTROL
     });
     res.end(html);
   } catch (error) {
@@ -214,7 +273,8 @@ export function createMcpHttpServer(options = {}) {
     }
 
     if (url.pathname === '/daily-digest') {
-      await handleHtmlDigestRequest(req, res, {
+      await handleDigestRequest(req, res, {
+        url,
         cache,
         options,
         buildHtml: buildDailyDigestHtml
@@ -223,10 +283,12 @@ export function createMcpHttpServer(options = {}) {
     }
 
     if (url.pathname === '/upcoming-digest') {
-      await handleHtmlDigestRequest(req, res, {
+      await handleDigestRequest(req, res, {
+        url,
         cache,
         options,
-        buildHtml: buildUpcomingDigestHtml
+        buildHtml: buildUpcomingDigestHtml,
+        buildJson: buildUpcomingDigestJson
       });
       return;
     }

@@ -126,7 +126,9 @@ export function selectUpcomingDigestActivities(activities, options = {}) {
     totalCount,
     truncated: totalCount > maxItems,
     startDateAwst,
-    endDateAwst
+    endDateAwst,
+    windowDays,
+    generatedAt: referenceDate.toISOString()
   };
 }
 
@@ -163,47 +165,61 @@ function resolveSubcategoryDisplay(activity) {
   return '';
 }
 
-function resolveVenueDisplay(activity, title) {
-  const venueLabel = resolveDigestVenueLabel(activity, title);
-  const suburb = trimNonEmpty(activity.venue?.suburb) || trimNonEmpty(activity.suburb);
+function formatVenueWithSuburb(venueLabel, suburb) {
   if (venueLabel && suburb && !venueLabel.toLowerCase().includes(suburb.toLowerCase())) {
     return `${venueLabel}, ${suburb}`;
   }
   return venueLabel || suburb;
 }
 
-function renderUpcomingActivityItem({ activity, date, time }) {
+function normalizeUpcomingActivityItem({ activity, date, time }) {
   const title = trimNonEmpty(activity.title) || 'Untitled Activity';
-  const whenLabel = formatAwstWhen(date, time);
-  const datetimeAttr = formatAwstDatetimeAttr(date, time);
-  const category = trimNonEmpty(activity.category);
-  const subcategory = resolveSubcategoryDisplay(activity);
-  const venueLabel = resolveVenueDisplay(activity, title);
-  const organizerName = trimNonEmpty(activity.organizer?.name);
-  const description = trimNonEmpty(activity.description);
-  const referralUrl = isValidHttpUrl(activity.source_url) ? activity.source_url.trim() : '';
+  const venueLabel = resolveDigestVenueLabel(activity, title);
+  const suburb = trimNonEmpty(activity.venue?.suburb) || trimNonEmpty(activity.suburb);
+
+  return {
+    id: trimNonEmpty(activity.id) || null,
+    title,
+    category: trimNonEmpty(activity.category) || null,
+    subcategory: resolveSubcategoryDisplay(activity) || null,
+    start_date: date || null,
+    start_time: time || null,
+    end_date: trimNonEmpty(activity.schedule?.end_date || activity.end_date) || null,
+    venueLabel: venueLabel || null,
+    suburb: suburb || null,
+    venueDisplay: formatVenueWithSuburb(venueLabel, suburb),
+    organizer: trimNonEmpty(activity.organizer?.name) || null,
+    url: isValidHttpUrl(activity.source_url) ? activity.source_url.trim() : null,
+    description: trimNonEmpty(activity.description) || null
+  };
+}
+
+function renderUpcomingActivityItem(entry) {
+  const item = normalizeUpcomingActivityItem(entry);
+  const whenLabel = formatAwstWhen(entry.date, entry.time);
+  const datetimeAttr = formatAwstDatetimeAttr(entry.date, entry.time);
 
   const parts = [
-    `<h2>${escapeHtml(title)}</h2>`,
+    `<h2>${escapeHtml(item.title)}</h2>`,
     `<p><strong>When:</strong> <time datetime="${escapeHtml(datetimeAttr)}">${escapeHtml(whenLabel)}</time></p>`
   ];
-  if (category) {
-    parts.push(`<p><strong>Category:</strong> ${escapeHtml(category)}</p>`);
+  if (item.category) {
+    parts.push(`<p><strong>Category:</strong> ${escapeHtml(item.category)}</p>`);
   }
-  if (subcategory) {
-    parts.push(`<p><strong>Subcategory:</strong> ${escapeHtml(subcategory)}</p>`);
+  if (item.subcategory) {
+    parts.push(`<p><strong>Subcategory:</strong> ${escapeHtml(item.subcategory)}</p>`);
   }
-  if (venueLabel) {
-    parts.push(`<p><strong>Venue:</strong> ${escapeHtml(venueLabel)}</p>`);
+  if (item.venueDisplay) {
+    parts.push(`<p><strong>Venue:</strong> ${escapeHtml(item.venueDisplay)}</p>`);
   }
-  if (organizerName) {
-    parts.push(`<p><strong>Organizer:</strong> ${escapeHtml(organizerName)}</p>`);
+  if (item.organizer) {
+    parts.push(`<p><strong>Organizer:</strong> ${escapeHtml(item.organizer)}</p>`);
   }
-  if (description) {
-    parts.push(`<p>${escapeHtml(description)}</p>`);
+  if (item.description) {
+    parts.push(`<p>${escapeHtml(item.description)}</p>`);
   }
-  if (referralUrl) {
-    parts.push(`<p><a href="${escapeHtml(referralUrl)}" rel="noopener noreferrer">Official listing / details</a></p>`);
+  if (item.url) {
+    parts.push(`<p><a href="${escapeHtml(item.url)}" rel="noopener noreferrer">Official listing / details</a></p>`);
   }
 
   return renderDigestArticleItem(parts);
@@ -239,4 +255,58 @@ export function renderUpcomingDigestHtml(digest, options = {}) {
 export function buildUpcomingDigestHtml(activities, options = {}) {
   const digest = selectUpcomingDigestActivities(activities, options);
   return renderUpcomingDigestHtml(digest, options);
+}
+
+function projectUpcomingDigestJsonItem(entry) {
+  const item = normalizeUpcomingActivityItem(entry);
+  return {
+    id: item.id,
+    title: item.title,
+    category: item.category,
+    subcategory: item.subcategory,
+    start_date: item.start_date,
+    start_time: item.start_time,
+    end_date: item.end_date,
+    venue: item.venueLabel,
+    suburb: item.suburb,
+    organizer: item.organizer,
+    url: item.url,
+    description: item.description
+  };
+}
+
+/**
+ * Renders the upcoming digest selection as a structured JSON payload.
+ *
+ * @param {{ entries: Array<{ activity: object, date: string, time: string | null }>, generatedAt?: string, windowDays?: number }} digest
+ * @param {object} [options={}]
+ * @param {Date|string|number} [options.now]
+ * @param {number} [options.windowDays=UPCOMING_DIGEST_WINDOW_DAYS]
+ * @returns {{ generated_at: string, window_days: number, region_id: string, count: number, items: Array<object> }}
+ */
+export function renderUpcomingDigestJson(digest, options = {}) {
+  const items = digest.entries.map(projectUpcomingDigestJsonItem);
+  const generatedAt = digest.generatedAt
+    || (options.now instanceof Date ? options.now : new Date(options.now ?? Date.now())).toISOString();
+  const windowDays = options.windowDays ?? digest.windowDays ?? UPCOMING_DIGEST_WINDOW_DAYS;
+
+  return {
+    generated_at: generatedAt,
+    window_days: windowDays,
+    region_id: DEFAULT_REGION_ID,
+    count: items.length,
+    items
+  };
+}
+
+/**
+ * Filters, orders, caps, and renders the `/upcoming-digest` JSON payload.
+ *
+ * @param {Array<object>} activities
+ * @param {object} [options={}]
+ * @returns {{ generated_at: string, window_days: number, region_id: string, count: number, items: Array<object> }}
+ */
+export function buildUpcomingDigestJson(activities, options = {}) {
+  const digest = selectUpcomingDigestActivities(activities, options);
+  return renderUpcomingDigestJson(digest, options);
 }
