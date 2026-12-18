@@ -9,8 +9,13 @@ import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
   DEFAULT_MAX_PAGES,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_MAX_RETRY_DELAY_MS,
   DEFAULT_PAGE_DELAY_MS,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_RETRY_JITTER_MS,
   deriveDeterministicCouncilSourceId,
+  fetchWithRetry,
   filterCouncilItem,
   formatHttpErrorDiagnostics,
   paginateCouncilPages,
@@ -681,6 +686,12 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
   const requiredListingFields = config.requiredListingFields || ['address', 'time', 'tags'];
   const horizonDays = typeof options.horizonDays === 'number' ? options.horizonDays : (config.horizonDays || DEFAULT_HORIZON_DAYS);
   const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
+  const randomFn = options.randomFn || Math.random;
+  const maxRetries = options.maxRetries ?? config.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const detailMaxRetries = options.detailMaxRetries ?? config.detailMaxRetries ?? 1;
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const maxRetryDelayMs = options.maxRetryDelayMs ?? config.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  const retryJitterMs = options.retryJitterMs ?? config.retryJitterMs ?? DEFAULT_RETRY_JITTER_MS;
   const filterOptions = {
     now: options.now,
     horizonDays
@@ -720,17 +731,29 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
             IncludeFirst: page === 1 ? (config.includeFirst ?? true) : false
           };
 
-          const signal = createTimeoutSignal(options.signal, timeoutMs);
-          const response = await fetchFn(config.endpoint, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Accept: 'application/json',
-              'User-Agent': DEFAULT_USER_AGENT,
-              ...(config.headers || {})
+          const response = await fetchWithRetry({
+            requestFn: () => {
+              const signal = createTimeoutSignal(options.signal, timeoutMs);
+              return fetchFn(config.endpoint, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                  'User-Agent': DEFAULT_USER_AGENT,
+                  ...(config.headers || {})
+                },
+                body: JSON.stringify(payloadBody),
+                ...(signal ? { signal } : {})
+              });
             },
-            body: JSON.stringify(payloadBody),
-            ...(signal ? { signal } : {})
+            maxRetries,
+            retryBaseDelayMs,
+            maxRetryDelayMs,
+            retryJitterMs,
+            delayFn,
+            randomFn,
+            now: options.now,
+            signal: options.signal
           });
 
           if (!response.ok) {
@@ -766,15 +789,27 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
                 await delayFn(detailDelayMs);
               }
               try {
-                const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
-                const detailRes = await fetchFn(item.url, {
-                  method: 'GET',
-                  headers: {
-                    Accept: 'text/html,application/xhtml+xml',
-                    'User-Agent': DEFAULT_USER_AGENT,
-                    ...(config.headers || {})
+                const detailRes = await fetchWithRetry({
+                  requestFn: () => {
+                    const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
+                    return fetchFn(item.url, {
+                      method: 'GET',
+                      headers: {
+                        Accept: 'text/html,application/xhtml+xml',
+                        'User-Agent': DEFAULT_USER_AGENT,
+                        ...(config.headers || {})
+                      },
+                      ...(detailSignal ? { signal: detailSignal } : {})
+                    });
                   },
-                  ...(detailSignal ? { signal: detailSignal } : {})
+                  maxRetries: detailMaxRetries,
+                  retryBaseDelayMs,
+                  maxRetryDelayMs,
+                  retryJitterMs,
+                  delayFn,
+                  randomFn,
+                  now: options.now,
+                  signal: options.signal
                 });
                 if (detailRes.ok && typeof detailRes.text === 'function') {
                   const detailHtml = await detailRes.text();

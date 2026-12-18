@@ -570,6 +570,7 @@ test('Slice 5: throws descriptive errors on missing config or HTTP failure and a
     },
     {
       pageDelayMs: 0,
+      maxRetries: 0,
       fetchFn: async () => ({ ok: false, status: 503, statusText: 'Service Unavailable' })
     }
   );
@@ -739,6 +740,103 @@ test('OpenCities HTML adapter emits empty cost when upstream cost and Free/Ticke
   const paid = items.find(i => i.source_id === 'oc-paid');
   assert.equal(paid.display_price, '$15');
   assert.equal(paid.is_free, false);
+});
+
+test('OpenCities HTML adapter exposes concurrencyGroup=opencities and retries transient listing and detail timeouts', async () => {
+  const listingSignals = [];
+  const detailSignals = [];
+  let listingCalls = 0;
+  let detailCalls = 0;
+
+  const listingHtml = `<html><body>
+    <article data-event-id="oc-retry-1">
+      <h2 class="list-item-title"><a href="/events/retry-event">Retry Test Event</a></h2>
+      <div class="event-dates">20 Dec 2026</div>
+    </article>
+  </body></html>`;
+  const detailHtml = `<html><body>
+    <div class="event-content"><h1>Retry Test Event</h1></div>
+    <p><i class="fa-location-dot"></i> Loftus Recreation Centre, Leederville</p>
+  </body></html>`;
+
+  const crawler = createOpenCitiesHtmlCrawler(
+    {
+      source: 'test_opencities_retry',
+      label: 'Test OpenCities Retry',
+      endpoint: 'https://example.wa.gov.au/events/',
+      baseUrl: 'https://example.wa.gov.au'
+    },
+    {
+      now: TEST_NOW,
+      pageDelayMs: 0,
+      detailDelayMs: 0,
+      retryBaseDelayMs: 1,
+      retryJitterMs: 0,
+      delayFn: async () => {},
+      fetchFn: async (url, init) => {
+        if (url === 'https://example.wa.gov.au/events/') {
+          listingCalls += 1;
+          listingSignals.push(init?.signal);
+          if (listingCalls === 1) {
+            const err = new Error('The operation timed out');
+            err.name = 'TimeoutError';
+            throw err;
+          }
+          return { ok: true, async text() { return listingHtml; } };
+        }
+        detailCalls += 1;
+        detailSignals.push(init?.signal);
+        if (detailCalls === 1) {
+          const err = new Error('The operation timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return { ok: true, async text() { return detailHtml; } };
+      }
+    }
+  );
+
+  assert.equal(crawler.concurrencyGroup, 'opencities');
+  const items = await crawler.fetchListings();
+  assert.equal(listingCalls, 2);
+  assert.equal(detailCalls, 2);
+  assert.notEqual(listingSignals[0], listingSignals[1]);
+  assert.notEqual(detailSignals[0], detailSignals[1]);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].venue_name, 'Loftus Recreation Centre, Leederville');
+
+  // Detail failure after 1 retry still degrades cleanly to listing-card data
+  let degradeDetailCalls = 0;
+  const degradeCrawler = createOpenCitiesHtmlCrawler(
+    {
+      source: 'test_opencities_degrade',
+      label: 'Test OpenCities Degrade',
+      endpoint: 'https://example.wa.gov.au/events/',
+      baseUrl: 'https://example.wa.gov.au'
+    },
+    {
+      now: TEST_NOW,
+      pageDelayMs: 0,
+      detailDelayMs: 0,
+      retryBaseDelayMs: 1,
+      retryJitterMs: 0,
+      delayFn: async () => {},
+      fetchFn: async (url) => {
+        if (url === 'https://example.wa.gov.au/events/') {
+          return { ok: true, async text() { return listingHtml; } };
+        }
+        degradeDetailCalls += 1;
+        const err = new Error('The operation timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+    }
+  );
+
+  const degradedItems = await degradeCrawler.fetchListings();
+  assert.equal(degradeDetailCalls, 2); // 1 initial + 1 detailMaxRetries
+  assert.equal(degradedItems.length, 1);
+  assert.equal(degradedItems[0].title, 'Retry Test Event');
 });
 
 

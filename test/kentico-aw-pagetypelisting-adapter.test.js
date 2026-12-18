@@ -344,7 +344,8 @@ test('Slice 4: Filters civic/admin notices, online-only items, Expired Activity 
 
   const errorCrawler = createKenticoAwPageTypeListingCrawler(BASE_CONFIG, {
     fetchFn: async () => ({ ok: false, status: 503, statusText: 'Service Unavailable' }),
-    pageDelayMs: 0
+    pageDelayMs: 0,
+    maxRetries: 0
   });
   await assert.rejects(() => errorCrawler.fetchListings(), /HTTP 503/);
 });
@@ -424,4 +425,40 @@ test('Slice 5: Extracts data-docid, description paragraphs, feature Free badges,
   assert.equal(pottery.is_free, false);
   assert.equal(pottery.display_price, '');
   assert.equal(pottery.cost_description, '');
+});
+
+test('Slice 6: Retries transient 503/timeout on listing page via fetchWithRetry', async () => {
+  let calls = 0;
+  const crawler = createKenticoAwPageTypeListingCrawler(BASE_CONFIG, {
+    pageDelayMs: 0,
+    retryBaseDelayMs: 1,
+    retryJitterMs: 0,
+    delayFn: async () => {},
+    now: TEST_NOW,
+    fetchFn: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { ok: false, status: 503, statusText: 'Service Unavailable', headers: new Headers() };
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            htmlResult: `
+              <div class="hotboxes-wrapper">
+                ${makeCardHtml({ href: '/events/retry-beach', title: 'Retry Beach Event', dateText: '12 Dec 2026', venue: 'Mullaloo Beach', tags: ['Sport'] })}
+              </div>
+              <input id="recordCountValue" value="1" type="hidden"/>
+              <input id="hasnextpage" value="false" type="hidden"/>
+            `
+          };
+        }
+      };
+    }
+  });
+
+  const listings = await crawler.fetchListings();
+  assert.equal(calls, 2);
+  assert.equal(listings.length, 1);
+  assert.equal(listings[0].title, 'Retry Beach Event');
 });

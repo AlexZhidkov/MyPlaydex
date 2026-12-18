@@ -9,8 +9,13 @@ import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
   DEFAULT_MAX_PAGES,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_MAX_RETRY_DELAY_MS,
   DEFAULT_PAGE_DELAY_MS,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_RETRY_JITTER_MS,
   deriveDeterministicCouncilSourceId,
+  fetchWithRetry,
   filterCouncilItem,
   isCivicAdminNotice,
   isOnlineOnlyItem,
@@ -709,6 +714,12 @@ export function createCockburnCrawler(options = {}) {
   const pageDelayMs = options.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS;
   const detailDelayMs = options.detailDelayMs ?? config.detailDelayMs ?? DEFAULT_DETAIL_DELAY_MS;
   const delayFn = options.delayFn || sleepMs;
+  const randomFn = options.randomFn || Math.random;
+  const maxRetries = options.maxRetries ?? config.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const detailMaxRetries = options.detailMaxRetries ?? config.detailMaxRetries ?? 1;
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const maxRetryDelayMs = options.maxRetryDelayMs ?? config.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  const retryJitterMs = options.retryJitterMs ?? config.retryJitterMs ?? DEFAULT_RETRY_JITTER_MS;
   const horizonDays = options.horizonDays ?? DEFAULT_HORIZON_DAYS;
   const hydrateDetail = options.hydrateDetail ?? config.hydrateDetail ?? true;
   const minExpectedListings = typeof options.minExpectedListings === 'number'
@@ -743,12 +754,23 @@ export function createCockburnCrawler(options = {}) {
         delayFn,
         fetchPage: async (page) => {
           const pageUrl = buildCockburnPageUrl(config.endpoint, page);
-          const signal = createTimeoutSignal(options.signal, timeoutMs);
-
-          const response = await fetchFn(pageUrl, {
-            method: 'GET',
-            headers,
-            ...(signal ? { signal } : {})
+          const response = await fetchWithRetry({
+            requestFn: () => {
+              const signal = createTimeoutSignal(options.signal, timeoutMs);
+              return fetchFn(pageUrl, {
+                method: 'GET',
+                headers,
+                ...(signal ? { signal } : {})
+              });
+            },
+            maxRetries,
+            retryBaseDelayMs,
+            maxRetryDelayMs,
+            retryJitterMs,
+            delayFn,
+            randomFn,
+            now: options.now,
+            signal: options.signal
           });
 
           if (!response.ok) {
@@ -798,11 +820,23 @@ export function createCockburnCrawler(options = {}) {
                 await delayFn(detailDelayMs);
               }
               try {
-                const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
-                const detailRes = await fetchFn(card.url, {
-                  method: 'GET',
-                  headers,
-                  ...(detailSignal ? { signal: detailSignal } : {})
+                const detailRes = await fetchWithRetry({
+                  requestFn: () => {
+                    const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
+                    return fetchFn(card.url, {
+                      method: 'GET',
+                      headers,
+                      ...(detailSignal ? { signal: detailSignal } : {})
+                    });
+                  },
+                  maxRetries: detailMaxRetries,
+                  retryBaseDelayMs,
+                  maxRetryDelayMs,
+                  retryJitterMs,
+                  delayFn,
+                  randomFn,
+                  now: options.now,
+                  signal: options.signal
                 });
                 if (detailRes.ok) {
                   const detailHtml = await detailRes.text();

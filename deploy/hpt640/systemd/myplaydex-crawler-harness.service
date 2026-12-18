@@ -1,0 +1,15 @@
+[Unit]
+Description=MyPlaydex Default Crawler Harness Sync (Councils, Volleyball WA, Meetup)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Source/MyPlaydex
+Environment=CRAWLER_CONCURRENCY=2
+ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/crawler-runner.js --crawler=all
+Nice=10
+TimeoutStartSec=30min
+Restart=no
+StandardOutput=journal
+StandardError=journal

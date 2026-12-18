@@ -410,3 +410,49 @@ test('getDefaultCrawlers excludes cockburn by default and marks cockburn localOn
   assert.equal(cockburn.group, 'councils');
   assert.equal(cockburn.localOnly, true);
 });
+
+test('createCockburnCrawler retries transient listing timeout via fetchWithRetry', async () => {
+  let calls = 0;
+  const html = `<!DOCTYPE html><html><body>
+    <div id="eventslistingResultsFB" class="eventslisting landingpage hotboxes eventfb">
+      <ul class="uk-grid eventfb">
+        <li class="uk-width-1-1">
+          <div class="landingpage-item">
+            <a href="/City-and-Council/Events-and-News/Events-and-Workshops/ARC/retry-event">
+              <div class="hotbox-item">
+                <div><span><h2>Cockburn Retry Event</h2></span></div>
+                <div>
+                  <div><span><i class="uk-icon-map-marker"></i></span><span>Cockburn ARC</span><br /></div>
+                  <div><span><i class="uk-icon-calendar"></i></span><span>15 Nov 2026</span><br /></div>
+                </div>
+              </div>
+            </a>
+          </div>
+        </li>
+      </ul>
+    </div>
+  </body></html>`;
+
+  const crawler = createCockburnCrawler({
+    pageDelayMs: 0,
+    hydrateDetail: false,
+    retryBaseDelayMs: 1,
+    retryJitterMs: 0,
+    delayFn: async () => {},
+    now: TEST_NOW,
+    fetchFn: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error('The operation timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return { ok: true, async text() { return html; } };
+    }
+  });
+
+  const items = await crawler.fetchListings();
+  assert.equal(calls, 2);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, 'Cockburn Retry Event');
+});

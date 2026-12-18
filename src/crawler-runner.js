@@ -14,6 +14,7 @@ import { getCliFlagValue, withCliRuntime } from './cli-runtime.js';
 import { createFirestoreAdapter } from './firestore-adapter.js';
 import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { createUrlVerifier } from './url-verifier.js';
+import { sleepMs } from './crawlers/council-utils.js';
 import { createStirlingCrawler } from './crawlers/stirling-crawler.js';
 import { createVisitPerthCrawler } from './crawlers/visit-perth-crawler.js';
 import { createCockburnCrawler } from './crawlers/cockburn-crawler.js';
@@ -57,6 +58,15 @@ export const MAX_INVALID_DROP_RATE = 0.20;
 /** Default bounded concurrency for executing independent crawlers */
 export const DEFAULT_CRAWLER_CONCURRENCY = 4;
 
+/** Default number of in-process sequential retry passes for failed crawlers */
+export const DEFAULT_RETRY_FAILED_PASSES = 1;
+
+/** Default cooldown in ms before retrying failed crawlers in-process */
+export const DEFAULT_RETRY_FAILED_DELAY_MS = 15000;
+
+/** Error codes that should not be retried in-process */
+export const NON_RETRYABLE_ERROR_CODES = new Set(['ERR_SCHEMA_DRIFT']);
+
 /**
  * Resolves a positive integer concurrency limit, falling back to `fallback`
  * for missing, non-numeric, or non-positive values.
@@ -88,7 +98,8 @@ function createResultRecord({
   validCount = 0,
   invalidCount = 0,
   upsertedCount = 0,
-  durationMs = 0
+  durationMs = 0,
+  attempts = 1
 }) {
   return {
     crawlerName,
@@ -99,7 +110,8 @@ function createResultRecord({
     validCount,
     invalidCount,
     upsertedCount,
-    durationMs
+    durationMs,
+    attempts
   };
 }
 
@@ -276,6 +288,65 @@ async function executeCrawler({
 }
 
 /**
+ * Executes crawlers with bounded worker concurrency while serializing crawlers
+ * that share a non-empty `concurrencyGroup` (at most 1 active per group).
+ */
+async function runCrawlersWithGroupConcurrency({ crawlers, concurrency, runOne }) {
+  const results = new Array(crawlers.length);
+  if (crawlers.length === 0) return results;
+
+  const pending = crawlers.map((crawler, index) => ({ index, crawler }));
+  const activeGroups = new Set();
+  const waiters = [];
+
+  function notifyWaiters() {
+    while (waiters.length > 0) {
+      const resolveWaiter = waiters.shift();
+      resolveWaiter();
+    }
+  }
+
+  function waitForChange() {
+    return new Promise(resolveWaiter => {
+      waiters.push(resolveWaiter);
+    });
+  }
+
+  const workerCount = Math.min(concurrency, crawlers.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (pending.length > 0) {
+      const pickIdx = pending.findIndex(({ crawler }) => {
+        const group = typeof crawler?.concurrencyGroup === 'string' ? crawler.concurrencyGroup.trim() : '';
+        return !group || !activeGroups.has(group);
+      });
+
+      if (pickIdx === -1) {
+        await waitForChange();
+        continue;
+      }
+
+      const [{ index, crawler }] = pending.splice(pickIdx, 1);
+      const group = typeof crawler?.concurrencyGroup === 'string' ? crawler.concurrencyGroup.trim() : '';
+      if (group) {
+        activeGroups.add(group);
+      }
+
+      try {
+        results[index] = await runOne(crawler);
+      } finally {
+        if (group) {
+          activeGroups.delete(group);
+        }
+        notifyWaiters();
+      }
+    }
+  });
+
+  await Promise.all(workers);
+  return results;
+}
+
+/**
  * Executes a suite of crawlers through the sanitization and ingestion pipeline.
  *
  * @param {object} params
@@ -331,28 +402,61 @@ export async function runCrawlerHarness({ crawlers = [], adapter, options = {} }
     noLlm: Boolean(options.noLlm),
     logger
   });
-  const results = new Array(activeCrawlers.length);
+  let results = new Array(activeCrawlers.length);
+
+  const retryFailedPasses = typeof options.retryFailedPasses === 'number' && options.retryFailedPasses >= 0
+    ? Math.floor(options.retryFailedPasses)
+    : DEFAULT_RETRY_FAILED_PASSES;
+  const retryFailedDelayMs = typeof options.retryFailedDelayMs === 'number' && options.retryFailedDelayMs >= 0
+    ? options.retryFailedDelayMs
+    : DEFAULT_RETRY_FAILED_DELAY_MS;
+  const delayFn = options.delayFn || sleepMs;
 
   if (activeCrawlers.length > 0) {
-    let nextIndex = 0;
-    const workerCount = Math.min(concurrency, activeCrawlers.length);
+    const runSingleCrawler = (crawler) => executeCrawler({
+      crawler,
+      urlVerifier,
+      venueResolver,
+      venuesCatalog,
+      organizersCatalog,
+      committer,
+      options,
+      logger
+    });
+
     try {
-      const workers = Array.from({ length: workerCount }, async () => {
-        while (nextIndex < activeCrawlers.length) {
-          const idx = nextIndex++;
-          results[idx] = await executeCrawler({
-            crawler: activeCrawlers[idx],
-            urlVerifier,
-            venueResolver,
-            venuesCatalog,
-            organizersCatalog,
-            committer,
-            options,
-            logger
-          });
-        }
+      results = await runCrawlersWithGroupConcurrency({
+        crawlers: activeCrawlers,
+        concurrency,
+        runOne: runSingleCrawler
       });
-      await Promise.all(workers);
+
+      for (let pass = 1; pass <= retryFailedPasses; pass++) {
+        const failedIndices = [];
+        for (let i = 0; i < results.length; i++) {
+          const res = results[i];
+          if (res?.status === 'failed' && !NON_RETRYABLE_ERROR_CODES.has(res.errorCode)) {
+            failedIndices.push(i);
+          }
+        }
+        if (failedIndices.length === 0) break;
+
+        const failedNames = failedIndices.map(i => activeCrawlers[i].name).join(', ');
+        logger.log?.(`[Harness] Retrying ${failedIndices.length} failed crawler(s) in-process after ${retryFailedDelayMs}ms cooldown (pass ${pass}/${retryFailedPasses}): ${failedNames}`);
+        if (retryFailedDelayMs > 0) {
+          await delayFn(retryFailedDelayMs);
+        }
+
+        for (const idx of failedIndices) {
+          const prevAttempts = results[idx]?.attempts ?? 1;
+          const retryResult = await runSingleCrawler(activeCrawlers[idx]);
+          results[idx] = {
+            ...retryResult,
+            attempts: prevAttempts + 1
+          };
+        }
+      }
+
       await committer.flush();
     } finally {
       await options.placesVenueLookup?.flushCache?.();
@@ -558,6 +662,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       const rawMinExpected = getCliFlagValue(args, 'min-expected') ?? getCliFlagValue(args, 'min-expected-listings');
       const minExpectedListings = rawMinExpected !== undefined ? parseInt(rawMinExpected, 10) : undefined;
       const noLlm = args.includes('--no-llm');
+      const retryFailedPasses = args.includes('--no-retry-failed') ? 0 : options.retryFailedPasses;
       const rawConcurrency = getCliFlagValue(args, 'concurrency') ?? (env.CRAWLER_CONCURRENCY ?? options.concurrency);
       const concurrency = resolveCrawlerConcurrency(rawConcurrency);
 
@@ -603,6 +708,9 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
           decisionClient,
           placesVenueLookup,
           noLlm,
+          retryFailedPasses,
+          retryFailedDelayMs: options.retryFailedDelayMs,
+          delayFn: options.delayFn,
           logger: rtLogger
         }
       });

@@ -132,7 +132,8 @@ test('Seam 4: runCrawlerHarness isolates crawler failure so other crawlers still
 
   const summary = await runCrawlerHarness({
     crawlers: [failingCrawler, healthyCrawler],
-    adapter
+    adapter,
+    options: { retryFailedPasses: 0 }
   });
 
   assert.equal(summary.totalCrawlers, 2);
@@ -179,7 +180,8 @@ test('Seam 4A: runCrawlerHarness marks crawler returning fewer than minExpectedL
   const adapter = createFirestoreAdapter({ dryRun: true });
   const summary = await runCrawlerHarness({
     crawlers: [emptyCrawler],
-    adapter
+    adapter,
+    options: { retryFailedPasses: 0 }
   });
 
   assert.equal(summary.totalCrawlers, 1);
@@ -286,7 +288,8 @@ test('Seam 4A: runCrawlerHarness isolates zero-yield, schema drift, and network 
   const adapter = createFirestoreAdapter({ dryRun: true });
   const summary = await runCrawlerHarness({
     crawlers: [zeroYieldCrawler, driftCrawler, networkFailCrawler, healthyCrawler],
-    adapter
+    adapter,
+    options: { retryFailedPasses: 0 }
   });
 
   assert.equal(summary.totalCrawlers, 4);
@@ -641,7 +644,7 @@ test('Seam 7: runCrawlerHarness targets dlgsc, volleyball_wa, eventbrite, and me
   const dlgscSummary = await runCrawlerHarness({
     crawlers: testCrawlers,
     adapter: mockAdapter,
-    options: { crawler: 'dlgsc' }
+    options: { crawler: 'dlgsc', retryFailedPasses: 0 }
   });
   assert.deepEqual(executed, ['dlgsc']);
   assert.equal(dlgscSummary.successfulCrawlers, 1);
@@ -2062,6 +2065,7 @@ test('Issue #121: runCrawlerHarness isolates fetch, zero-yield, schema-drift, an
     options: {
       concurrency: 4,
       skipUrlVerification: true,
+      retryFailedPasses: 0,
       logger: { log() {}, warn() {}, error() {} }
     }
   });
@@ -2382,6 +2386,189 @@ test('runDripSyncPersistence forwards placesVenueLookup and flushes its cache vi
   assert.equal(lookupCalled, true);
   assert.equal(cacheFlushed, true);
   assert.equal(summary.upserted, 1);
+});
+
+test('runCrawlerHarness serializes crawlers sharing a concurrencyGroup while running ungrouped crawlers concurrently', async () => {
+  const active = new Set();
+  let maxConcurrentOpenCities = 0;
+  let ungroupedOverlappedOpenCities = false;
+
+  const makeItem = (source, id) => ({
+    source,
+    source_id: id,
+    title: `${source} Activity`,
+    sport: 'tennis',
+    coordinates: { lat: -31.95, lng: 115.86 },
+    venue_name: 'Perth Tennis Club'
+  });
+
+  const crawlers = [
+    {
+      name: 'oc_1',
+      concurrencyGroup: 'opencities',
+      async fetchListings() {
+        active.add('oc_1');
+        const ocCount = [...active].filter(n => n.startsWith('oc_')).length;
+        maxConcurrentOpenCities = Math.max(maxConcurrentOpenCities, ocCount);
+        await new Promise(r => setTimeout(r, 30));
+        active.delete('oc_1');
+        return [makeItem('oc_1', '1')];
+      }
+    },
+    {
+      name: 'oc_2',
+      concurrencyGroup: 'opencities',
+      async fetchListings() {
+        active.add('oc_2');
+        const ocCount = [...active].filter(n => n.startsWith('oc_')).length;
+        maxConcurrentOpenCities = Math.max(maxConcurrentOpenCities, ocCount);
+        await new Promise(r => setTimeout(r, 30));
+        active.delete('oc_2');
+        return [makeItem('oc_2', '2')];
+      }
+    },
+    {
+      name: 'ungrouped',
+      async fetchListings() {
+        active.add('ungrouped');
+        if ([...active].some(n => n.startsWith('oc_'))) {
+          ungroupedOverlappedOpenCities = true;
+        }
+        await new Promise(r => setTimeout(r, 15));
+        active.delete('ungrouped');
+        return [makeItem('ungrouped', '3')];
+      }
+    }
+  ];
+
+  const adapter = createFirestoreAdapter({ dryRun: true });
+  const summary = await runCrawlerHarness({
+    crawlers,
+    adapter,
+    options: {
+      concurrency: 4,
+      skipUrlVerification: true,
+      retryFailedPasses: 0,
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  assert.equal(summary.successfulCrawlers, 3);
+  assert.equal(maxConcurrentOpenCities, 1);
+  assert.equal(ungroupedOverlappedOpenCities, true);
+});
+
+test('runCrawlerHarness retries only failed crawlers in-process, recovers transient and zero-yield failures, and skips ERR_SCHEMA_DRIFT', async () => {
+  const callCounts = {
+    healthy: 0,
+    transient_fail: 0,
+    zero_yield_flaky: 0,
+    schema_drift: 0,
+    persistent_fail: 0
+  };
+  const retryDelays = [];
+
+  const makeValid = (source, id) => ({
+    source,
+    source_id: id,
+    title: `${source} ${id}`,
+    sport: 'tennis',
+    coordinates: { lat: -31.95, lng: 115.86 },
+    venue_name: 'Perth Tennis Club'
+  });
+
+  const crawlers = [
+    {
+      name: 'healthy',
+      async fetchListings() {
+        callCounts.healthy += 1;
+        return [makeValid('healthy', '1')];
+      }
+    },
+    {
+      name: 'transient_fail',
+      async fetchListings() {
+        callCounts.transient_fail += 1;
+        if (callCounts.transient_fail === 1) {
+          const err = new Error('The operation timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return [makeValid('transient_fail', '1')];
+      }
+    },
+    {
+      name: 'zero_yield_flaky',
+      async fetchListings() {
+        callCounts.zero_yield_flaky += 1;
+        if (callCounts.zero_yield_flaky === 1) {
+          return [];
+        }
+        return [makeValid('zero_yield_flaky', '1')];
+      }
+    },
+    {
+      name: 'schema_drift',
+      async fetchListings() {
+        callCounts.schema_drift += 1;
+        return [
+          makeValid('schema_drift', '1'),
+          { source: 'schema_drift', source_id: 'bad', title: 'Missing coords' }
+        ];
+      }
+    },
+    {
+      name: 'persistent_fail',
+      async fetchListings() {
+        callCounts.persistent_fail += 1;
+        throw new Error('503 Service Unavailable');
+      }
+    }
+  ];
+
+  const adapter = createFirestoreAdapter({ dryRun: true });
+  const summary = await runCrawlerHarness({
+    crawlers,
+    adapter,
+    options: {
+      concurrency: 4,
+      skipUrlVerification: true,
+      retryFailedPasses: 1,
+      retryFailedDelayMs: 50,
+      delayFn: async (ms) => { retryDelays.push(ms); },
+      logger: { log() {}, warn() {}, error() {} }
+    }
+  });
+
+  assert.deepEqual(retryDelays, [50]);
+  assert.equal(callCounts.healthy, 1);
+  assert.equal(callCounts.transient_fail, 2);
+  assert.equal(callCounts.zero_yield_flaky, 2);
+  assert.equal(callCounts.schema_drift, 1);
+  assert.equal(callCounts.persistent_fail, 2);
+
+  assert.equal(summary.totalCrawlers, 5);
+  assert.equal(summary.successfulCrawlers, 3);
+  assert.equal(summary.failedCrawlers, 2);
+
+  const byName = Object.fromEntries(summary.results.map(r => [r.crawlerName, r]));
+  assert.equal(byName.healthy.status, 'ok');
+  assert.equal(byName.healthy.attempts, 1);
+
+  assert.equal(byName.transient_fail.status, 'ok');
+  assert.equal(byName.transient_fail.attempts, 2);
+  assert.equal(byName.transient_fail.upsertedCount, 1);
+
+  assert.equal(byName.zero_yield_flaky.status, 'ok');
+  assert.equal(byName.zero_yield_flaky.attempts, 2);
+  assert.equal(byName.zero_yield_flaky.upsertedCount, 1);
+
+  assert.equal(byName.schema_drift.status, 'failed');
+  assert.equal(byName.schema_drift.errorCode, 'ERR_SCHEMA_DRIFT');
+  assert.equal(byName.schema_drift.attempts, 1);
+
+  assert.equal(byName.persistent_fail.status, 'failed');
+  assert.equal(byName.persistent_fail.attempts, 2);
 });
 
 

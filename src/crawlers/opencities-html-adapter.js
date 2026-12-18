@@ -9,7 +9,12 @@ import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
   DEFAULT_MAX_PAGES,
+  DEFAULT_MAX_RETRIES,
+  DEFAULT_MAX_RETRY_DELAY_MS,
   DEFAULT_PAGE_DELAY_MS,
+  DEFAULT_RETRY_BASE_DELAY_MS,
+  DEFAULT_RETRY_JITTER_MS,
+  fetchWithRetry,
   filterCouncilItem,
   isCivicAdminNotice,
   isOnlineOnlyItem,
@@ -32,6 +37,7 @@ import {
 export { normalizeTimeRangeText };
 
 export const DEFAULT_DETAIL_DELAY_MS = 250;
+export const DEFAULT_DETAIL_MAX_RETRIES = 1;
 
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (compatible; MyPlaydexCrawler/1.0; +https://myplaydex.com/bot)';
 
@@ -691,6 +697,12 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
   const pageDelayMs = options.pageDelayMs ?? config.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS;
   const detailDelayMs = options.detailDelayMs ?? config.detailDelayMs ?? DEFAULT_DETAIL_DELAY_MS;
   const delayFn = options.delayFn || sleepMs;
+  const randomFn = options.randomFn || Math.random;
+  const maxRetries = options.maxRetries ?? config.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const detailMaxRetries = options.detailMaxRetries ?? config.detailMaxRetries ?? DEFAULT_DETAIL_MAX_RETRIES;
+  const retryBaseDelayMs = options.retryBaseDelayMs ?? config.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+  const maxRetryDelayMs = options.maxRetryDelayMs ?? config.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  const retryJitterMs = options.retryJitterMs ?? config.retryJitterMs ?? DEFAULT_RETRY_JITTER_MS;
   const horizonDays = options.horizonDays ?? config.horizonDays ?? DEFAULT_HORIZON_DAYS;
   const hydrateDetail = options.hydrateDetail ?? config.hydrateDetail ?? 'when_missing';
   const requiredListingFields = config.requiredListingFields || ['dateWithYear', 'location'];
@@ -701,6 +713,7 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
   return {
     name: config.source,
     group: config.group || 'councils',
+    concurrencyGroup: config.concurrencyGroup ?? 'opencities',
     ...(typeof minExpectedListings === 'number' ? { minExpectedListings } : {}),
     ...(config.fallbackCentroid ? { fallbackCentroid: config.fallbackCentroid } : {}),
 
@@ -729,15 +742,28 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
             return { items: [], hasMore: false };
           }
 
-          const signal = createTimeoutSignal(options.signal, timeoutMs);
           const reqHeaders = nextRequest.method === 'POST'
             ? { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' }
             : headers;
-          const response = await fetchFn(nextRequest.url, {
-            method: nextRequest.method,
-            headers: reqHeaders,
-            ...(nextRequest.formBody ? { body: nextRequest.formBody.toString() } : {}),
-            ...(signal ? { signal } : {})
+          const requestSnapshot = nextRequest;
+          const response = await fetchWithRetry({
+            requestFn: () => {
+              const signal = createTimeoutSignal(options.signal, timeoutMs);
+              return fetchFn(requestSnapshot.url, {
+                method: requestSnapshot.method,
+                headers: reqHeaders,
+                ...(requestSnapshot.formBody ? { body: requestSnapshot.formBody.toString() } : {}),
+                ...(signal ? { signal } : {})
+              });
+            },
+            maxRetries,
+            retryBaseDelayMs,
+            maxRetryDelayMs,
+            retryJitterMs,
+            delayFn,
+            randomFn,
+            now: options.now,
+            signal: options.signal
           });
 
           if (!response.ok) {
@@ -776,11 +802,23 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
                 await delayFn(detailDelayMs);
               }
               try {
-                const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
-                const detailRes = await fetchFn(card.url, {
-                  method: 'GET',
-                  headers,
-                  ...(detailSignal ? { signal: detailSignal } : {})
+                const detailRes = await fetchWithRetry({
+                  requestFn: () => {
+                    const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
+                    return fetchFn(card.url, {
+                      method: 'GET',
+                      headers,
+                      ...(detailSignal ? { signal: detailSignal } : {})
+                    });
+                  },
+                  maxRetries: detailMaxRetries,
+                  retryBaseDelayMs,
+                  maxRetryDelayMs,
+                  retryJitterMs,
+                  delayFn,
+                  randomFn,
+                  now: options.now,
+                  signal: options.signal
                 });
                 if (detailRes.ok) {
                   const detailHtml = await detailRes.text();

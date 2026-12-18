@@ -768,3 +768,47 @@ test('Slice 8: HTTP 403 error includes endpoint URL, WAF/server headers, and tru
     /City of Fremantle responded with HTTP 403: Forbidden \(https:\/\/www\.fremantle\.wa\.gov\.au\/wp-json\/aw\/v1\/event\)/
   );
 });
+
+test('Slice 10: AgencyWeb adapter retries transient timeout on listing page via fetchWithRetry', async () => {
+  let calls = 0;
+  const crawler = createFremantleCrawler({
+    pageDelayMs: 0,
+    hydrateDetail: 'never',
+    retryBaseDelayMs: 1,
+    retryJitterMs: 0,
+    delayFn: async () => {},
+    now: TEST_NOW,
+    fetchFn: async () => {
+      calls += 1;
+      if (calls === 1) {
+        const err = new Error('The operation timed out');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            total: 1,
+            total_pages: 1,
+            data: [
+              {
+                ID: 901,
+                post_title: 'Fremantle Retry Event',
+                permalink: 'https://www.fremantle.wa.gov.au/whats-on/retry-event',
+                venue: 'South Beach',
+                categories: ['Sport']
+              }
+            ],
+            sorted_events: [{ id: 901, next_date: '2026-12-12' }]
+          };
+        }
+      };
+    }
+  });
+
+  const listings = await crawler.fetchListings();
+  assert.equal(calls, 2);
+  assert.equal(listings.length, 1);
+  assert.equal(listings[0].title, 'Fremantle Retry Event');
+});

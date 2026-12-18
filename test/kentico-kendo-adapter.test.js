@@ -779,5 +779,53 @@ test('Kentico/Kendo adapter extracts structured schedules from ArticleReleaseDat
   assert.equal(byId.undated_club.start_time, null);
 });
 
+test('Kentico/Kendo adapter retries transient 503/timeout via fetchWithRetry', async () => {
+  let calls = 0;
+  const crawler = createKenticoKendoCrawler(
+    {
+      source: 'test_kendo_retry',
+      label: 'Test Kendo Retry',
+      endpoint: 'https://example.wa.gov.au/api/events',
+      baseUrl: 'https://example.wa.gov.au'
+    },
+    {
+      pageDelayMs: 0,
+      retryBaseDelayMs: 1,
+      retryJitterMs: 0,
+      delayFn: async () => {},
+      now: new Date('2026-12-01T00:00:00Z'),
+      fetchFn: async () => {
+        calls += 1;
+        if (calls === 1) {
+          return { ok: false, status: 503, statusText: 'Service Unavailable', headers: new Headers() };
+        }
+        return {
+          ok: true,
+          async json() {
+            return {
+              Total: 1,
+              Data: [
+                {
+                  ArticleTitle: 'Kendo Retry Event',
+                  Categories: ['Sports'],
+                  EventLocationTitle: 'Stirling Leisure Centre',
+                  ArticleReleaseDate: '2026-12-15T09:00:00',
+                  ArticleReleaseDateString: '15 December 2026',
+                  PageUrl: '/events/kendo-retry'
+                }
+              ]
+            };
+          }
+        };
+      }
+    }
+  );
+
+  const items = await crawler.fetchListings();
+  assert.equal(calls, 2);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, 'Kendo Retry Event');
+});
+
 
 
