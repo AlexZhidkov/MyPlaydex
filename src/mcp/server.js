@@ -9,6 +9,7 @@ import {
 } from '../../public/shared/listing-domain.js';
 import { createCollectionCache, DEFAULT_TTL_MS } from './cache.js';
 import { buildDailyDigestHtml } from './daily-digest.js';
+import { buildUpcomingDigestHtml } from './upcoming-digest.js';
 import { createFirestoreCollectionLoader } from './firestore-loader.js';
 import {
   getCollectionForListingType,
@@ -161,7 +162,7 @@ function writeJson(res, statusCode, payload, extraHeaders = {}) {
   res.end(JSON.stringify(payload));
 }
 
-async function handleDailyDigestRequest(req, res, { cache, options }) {
+async function handleHtmlDigestRequest(req, res, { cache, options, buildHtml }) {
   if (req.method !== 'GET') {
     writeJson(res, 405, { error: 'Method not allowed.' }, { allow: 'GET' });
     return;
@@ -172,7 +173,7 @@ async function handleDailyDigestRequest(req, res, { cache, options }) {
     const effectiveNow = options.referenceDate
       ? new Date(options.referenceDate)
       : (typeof options.now === 'function' ? new Date(options.now()) : new Date());
-    const html = buildDailyDigestHtml(activities, { now: effectiveNow });
+    const html = buildHtml(activities, { now: effectiveNow });
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'public, max-age=300'
@@ -213,7 +214,20 @@ export function createMcpHttpServer(options = {}) {
     }
 
     if (url.pathname === '/daily-digest') {
-      await handleDailyDigestRequest(req, res, { cache, options });
+      await handleHtmlDigestRequest(req, res, {
+        cache,
+        options,
+        buildHtml: buildDailyDigestHtml
+      });
+      return;
+    }
+
+    if (url.pathname === '/upcoming-digest') {
+      await handleHtmlDigestRequest(req, res, {
+        cache,
+        options,
+        buildHtml: buildUpcomingDigestHtml
+      });
       return;
     }
 

@@ -3,30 +3,18 @@ import {
   parseDateInput
 } from '../../public/shared/discovery-engine.js';
 import {
+  escapeHtml,
+  renderDigestArticleItem,
+  renderDigestDocument,
+  resolveDigestVenueLabel
+} from './digest-common.js';
+import {
   PUBLIC_APP_ORIGIN,
   trimNonEmpty
 } from './search-common.js';
 
 export const DAILY_DIGEST_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const DAILY_DIGEST_MAX_ITEMS = 200;
-
-const HTML_ESCAPE_MAP = {
-  '&': '&amp;',
-  '<': '&lt;',
-  '>': '&gt;',
-  '"': '&quot;',
-  "'": '&#39;'
-};
-
-/**
- * Escapes special HTML characters in dynamic text.
- *
- * @param {string} value
- * @returns {string}
- */
-function escapeHtml(value) {
-  return String(value).replace(/[&<>"']/g, (ch) => HTML_ESCAPE_MAP[ch]);
-}
 
 /**
  * Converts a Firestore Timestamp, Date, ISO string, or epoch ms into epoch milliseconds.
@@ -107,29 +95,6 @@ function formatSummaryLine({ items, totalCount, truncated }) {
   return `${totalCount} new ${noun} added in the last 24 hours.`;
 }
 
-function resolveDigestVenueLabel(activity, title) {
-  const titleLower = title.toLowerCase();
-  const hasCanonicalVenue = Boolean(trimNonEmpty(activity.venue?.id)) || Boolean(trimNonEmpty(activity.venue?.google_place_id));
-  const candidates = [
-    activity.venue?.name,
-    activity.venue?.address,
-    activity.address,
-    activity.venue?.suburb,
-    activity.suburb
-  ];
-
-  for (const rawCandidate of candidates) {
-    const candidate = trimNonEmpty(rawCandidate);
-    if (!candidate) {
-      continue;
-    }
-    if (hasCanonicalVenue || candidate.toLowerCase() !== titleLower) {
-      return candidate;
-    }
-  }
-  return '';
-}
-
 function renderActivityItem(activity) {
   const title = trimNonEmpty(activity.title) || 'Untitled Activity';
   const venueLabel = resolveDigestVenueLabel(activity, title);
@@ -147,7 +112,7 @@ function renderActivityItem(activity) {
     parts.push(`<p>${escapeHtml(description)}</p>`);
   }
 
-  return `      <li>\n        <article>\n          ${parts.join('\n          ')}\n        </article>\n      </li>`;
+  return renderDigestArticleItem(parts);
 }
 
 /**
@@ -159,30 +124,12 @@ function renderActivityItem(activity) {
  * @returns {string}
  */
 export function renderDailyDigestHtml(digest, options = {}) {
-  const siteUrl = options.siteUrl || PUBLIC_APP_ORIGIN;
-  const summaryLine = formatSummaryLine(digest);
-  const listHtml = digest.items.length > 0
-    ? `\n    <ol>\n${digest.items.map(renderActivityItem).join('\n')}\n    </ol>`
-    : '';
-
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MyPlaydex — New Activities (Last 24 Hours)</title>
-</head>
-<body>
-  <header>
-    <h1>MyPlaydex — New Activities (Last 24 Hours)</h1>
-    <p>Discover local activities on <a href="${escapeHtml(siteUrl)}">${escapeHtml(siteUrl)}</a>.</p>
-    <p>${escapeHtml(summaryLine)}</p>
-  </header>
-  <main>${listHtml}
-  </main>
-</body>
-</html>
-`;
+  return renderDigestDocument({
+    title: 'MyPlaydex — New Activities (Last 24 Hours)',
+    summaryLine: formatSummaryLine(digest),
+    itemHtmlList: digest.items.map(renderActivityItem),
+    siteUrl: options.siteUrl || PUBLIC_APP_ORIGIN
+  });
 }
 
 /**

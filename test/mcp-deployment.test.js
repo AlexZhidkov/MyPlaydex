@@ -6,7 +6,7 @@ import path from 'node:path';
 const REPO_ROOT = path.resolve('.');
 
 describe('MCP Cloud Run & Firebase Hosting deployment configuration', () => {
-  for (const route of ['/mcp', '/daily-digest']) {
+  for (const route of ['/mcp', '/daily-digest', '/upcoming-digest']) {
     it(`firebase.json rewrites ${route} to Cloud Run myplaydex-mcp before the ** SPA fallback`, () => {
       const firebaseJson = JSON.parse(
         fs.readFileSync(path.join(REPO_ROOT, 'firebase.json'), 'utf8')
