@@ -14,6 +14,7 @@ import {
   HUMANITIX_PERTH_FEEDS,
   HUMANITIX_PERTH_SEARCH_URL,
   HUMANITIX_REQUEST_HEADERS,
+  buildHumanitixDataUrl,
   buildHumanitixFeedUrl,
   buildHumanitixSearchApiBody,
   collectHumanitixPage,
@@ -253,7 +254,9 @@ export async function runHumanitixSync({
       }
 
       stats.liveFetches += 1;
-      const targetUrl = candidate.isApiPage ? apiUrl : candidate.cacheKey;
+      const targetUrl = candidate.isApiPage
+        ? apiUrl
+        : buildHumanitixDataUrl(candidate.feedState.feed, baseUrl);
       let response;
       try {
         response = candidate.isApiPage
@@ -268,7 +271,10 @@ export async function runHumanitixSync({
             })
           : await fetchFn(targetUrl, {
               method: 'GET',
-              headers: HUMANITIX_REQUEST_HEADERS
+              headers: {
+                ...HUMANITIX_REQUEST_HEADERS,
+                'Accept': 'application/json'
+              }
             });
       } catch (err) {
         stats.failedFetches += 1;
@@ -321,6 +327,12 @@ export async function runHumanitixSync({
           defaultCategory: candidate.feedState.feed.category,
           now: runNow
         });
+        if (!parsed.payloadFound) {
+          stats.failedFetches += 1;
+          logger?.warn?.(`[Humanitix Sync] Unrecognized search payload from ${targetUrl} (no SvelteKit __data.json or __NEXT_DATA__ found); skipping cache write as Humanitix SSR/API format may have changed.`);
+          candidate.feedState.exhausted = true;
+          continue;
+        }
       }
 
       stats.successfulFetches += 1;

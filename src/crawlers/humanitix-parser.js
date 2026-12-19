@@ -69,6 +69,142 @@ export function extractHumanitixNextData(html = '') {
   }
 }
 
+function unflattenSvelteKitDevalue(data, chunks = new Map()) {
+  if (!Array.isArray(data) || data.length === 0) return null;
+  const hydrated = new Array(data.length);
+
+  function hydrate(index) {
+    if (index === -1) return undefined;
+    if (index === -2) return NaN;
+    if (index === -3) return Infinity;
+    if (index === -4) return -Infinity;
+    if (index === -5) return -0;
+    if (typeof index !== 'number' || index < 0 || index >= data.length) {
+      return undefined;
+    }
+    if (index in hydrated) return hydrated[index];
+
+    const value = data[index];
+    if (!value || typeof value !== 'object') {
+      return (hydrated[index] = value);
+    }
+
+    if (Array.isArray(value)) {
+      if (value[0] === 'Date') {
+        return (hydrated[index] = value[1]);
+      }
+      if (value[0] === 'Promise') {
+        const chunkId = hydrate(value[1]);
+        return (hydrated[index] = chunks.has(chunkId) ? chunks.get(chunkId) : null);
+      }
+      if (value[0] === 'Set') {
+        return (hydrated[index] = value.slice(1).map(hydrate));
+      }
+      const arr = [];
+      hydrated[index] = arr;
+      for (let i = 0; i < value.length; i++) {
+        arr[i] = hydrate(value[i]);
+      }
+      return arr;
+    }
+
+    const obj = {};
+    hydrated[index] = obj;
+    for (const key of Object.keys(value)) {
+      obj[key] = hydrate(value[key]);
+    }
+    return obj;
+  }
+
+  return hydrate(0);
+}
+
+/**
+ * Extracts Humanitix search SSR state (`initialEvents`, `geobox`, `stateKey`, `locale`)
+ * from a SvelteKit `/__data.json` NDJSON response.
+ *
+ * @param {string} [payload='']
+ * @returns {{ initialEvents: Array<object>, geobox: object|null, stateKey: string|null, locale: string|null }}
+ */
+export function extractHumanitixSvelteKitData(payload = '') {
+  if (!payload || typeof payload !== 'string') {
+    return { initialEvents: [], geobox: null, stateKey: null, locale: null };
+  }
+
+  const lines = payload.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (lines.length === 0) {
+    return { initialEvents: [], geobox: null, stateKey: null, locale: null };
+  }
+
+  const messages = [];
+  for (const line of lines) {
+    try {
+      messages.push(JSON.parse(line));
+    } catch {
+      return { initialEvents: [], geobox: null, stateKey: null, locale: null };
+    }
+  }
+
+  const dataMsg = messages.find(msg => msg?.type === 'data' && Array.isArray(msg.nodes));
+  if (!dataMsg) {
+    return { initialEvents: [], geobox: null, stateKey: null, locale: null };
+  }
+
+  const chunks = new Map();
+  for (const msg of messages) {
+    if (msg?.type === 'chunk' && msg.id !== undefined && Array.isArray(msg.data)) {
+      chunks.set(msg.id, unflattenSvelteKitDevalue(msg.data, chunks));
+    }
+  }
+
+  const nodes = dataMsg.nodes
+    .filter(node => node?.type === 'data' && Array.isArray(node.data))
+    .map(node => unflattenSvelteKitDevalue(node.data, chunks));
+  if (nodes.length === 0) {
+    return { initialEvents: [], geobox: null, stateKey: null, locale: null };
+  }
+
+  const root = nodes[0] || {};
+  const leaf = nodes[nodes.length - 1] || {};
+  const events = Array.isArray(leaf.events)
+    ? leaf.events
+    : (Array.isArray(leaf.initialEvents) ? leaf.initialEvents : []);
+  const geobox = leaf.geocodingResult && typeof leaf.geocodingResult === 'object'
+    ? leaf.geocodingResult
+    : (leaf.geobox && typeof leaf.geobox === 'object' ? leaf.geobox : null);
+  const stateKey = typeof leaf.stateKey === 'string'
+    ? leaf.stateKey
+    : (typeof leaf.initialStateKey === 'string' ? leaf.initialStateKey : null);
+  const locale = typeof root.userCountry === 'string'
+    ? root.userCountry
+    : (typeof leaf.locale === 'string' ? leaf.locale : (typeof leaf.region === 'string' ? leaf.region.toUpperCase() : null));
+
+  return { initialEvents: events, geobox, stateKey, locale };
+}
+
+function extractHumanitixSearchPayload(body = '') {
+  if (!body || typeof body !== 'string') {
+    return { initialEvents: [], geobox: null, stateKey: null, locale: null, format: null };
+  }
+
+  const trimmed = body.trimStart();
+  if (trimmed.startsWith('{')) {
+    const sk = extractHumanitixSvelteKitData(trimmed);
+    const hasRecognizedFields = sk.initialEvents.length > 0 || Boolean(sk.stateKey) || Boolean(sk.geobox);
+    if (hasRecognizedFields) {
+      return { ...sk, format: 'sveltekit' };
+    }
+    return { initialEvents: [], geobox: null, stateKey: null, locale: null, format: null };
+  }
+
+  if (/<script\b[^>]*\bid=["']__NEXT_DATA__["']/i.test(body)) {
+    const nextData = extractHumanitixNextData(body);
+    return { ...nextData, format: 'next-data' };
+  }
+
+  return { initialEvents: [], geobox: null, stateKey: null, locale: null, format: null };
+}
+
 /**
  * Builds the canonical Humanitix event URL from `hostname` and `slug`.
  *
@@ -451,15 +587,16 @@ export function parseHumanitixApiEvents(events = [], options = {}) {
 }
 
 /**
- * Parses a Humanitix search SSR HTML page into mapped listings, raw `_id`s,
- * and pagination metadata (`geobox`, `stateKey`, `locale`).
+ * Parses a Humanitix search response (SvelteKit `/__data.json` NDJSON or legacy
+ * `__NEXT_DATA__` SSR HTML) into mapped listings, raw `_id`s, pagination metadata
+ * (`geobox`, `stateKey`, `locale`), and format detection flags.
  *
- * @param {string} [html='']
+ * @param {string} [body='']
  * @param {object} [options={}]
- * @returns {{ listings: Array<object>, rawIds: Array<string>, geobox: object|null, stateKey: string|null, locale: string|null }}
+ * @returns {{ listings: Array<object>, rawIds: Array<string>, geobox: object|null, stateKey: string|null, locale: string|null, format: string|null, payloadFound: boolean }}
  */
-export function parseHumanitixSearchPage(html = '', options = {}) {
-  const { initialEvents, geobox, stateKey, locale } = extractHumanitixNextData(html);
+export function parseHumanitixSearchPage(body = '', options = {}) {
+  const { initialEvents, geobox, stateKey, locale, format } = extractHumanitixSearchPayload(body);
   const { listings, rawIds } = parseHumanitixApiEvents(initialEvents, options);
-  return { listings, rawIds, geobox, stateKey, locale };
+  return { listings, rawIds, geobox, stateKey, locale, format, payloadFound: Boolean(format) };
 }

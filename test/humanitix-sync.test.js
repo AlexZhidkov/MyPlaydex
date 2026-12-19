@@ -433,3 +433,46 @@ test('Humanitix Sync: forwards placesVenueLookup so unmatched Humanitix venues r
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Humanitix Sync: warns, counts failedFetch, and skips caching when SSR payload is unrecognized', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'hx-sync-unrec-'));
+  const cachePath = path.join(tmpDir, 'humanitix-sync-cache.json');
+  const cacheStore = createFileCacheStore(cachePath, { flushEvery: 1 });
+  const feeds = [
+    { slug: 'sportsAndFitness', humanitixCategory: 'sportsAndFitness', category: 'sports', priority: 1 }
+  ];
+  const warnings = [];
+  const adapter = createMemoryAdapter();
+
+  try {
+    const summary = await runHumanitixSync({
+      adapter,
+      cacheStore,
+      sleepFn: async () => {},
+      options: {
+        feeds,
+        maxPages: 2,
+        maxFetches: 2,
+        delayMs: 0,
+        now: '2026-12-19T12:00:00+08:00'
+      },
+      fetchFn: async () => ({
+        ok: true,
+        status: 200,
+        text: async () => '<html><body>Unrecognized SPA shell</body></html>'
+      }),
+      logger: { log() {}, warn: (msg) => warnings.push(msg), error() {} }
+    });
+
+    assert.equal(summary.liveFetches, 1);
+    assert.equal(summary.successfulFetches, 0);
+    assert.equal(summary.failedFetches, 1);
+    assert.equal(summary.valid, 0);
+    assert.ok(warnings.some(msg => /unrecognized|no recognized|changed/i.test(msg)), `Expected warning, got: ${JSON.stringify(warnings)}`);
+
+    const cached = await cacheStore.read('https://humanitix.com/au/search/au--wa--perth?categories=sportsAndFitness');
+    assert.equal(cached, null, 'Must not cache unrecognized SSR response');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

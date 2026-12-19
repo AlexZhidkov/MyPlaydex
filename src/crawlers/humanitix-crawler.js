@@ -7,6 +7,7 @@
 
 import {
   extractHumanitixNextData,
+  extractHumanitixSvelteKitData,
   buildHumanitixEventUrl,
   resolveHumanitixSchedule,
   resolveHumanitixLocation,
@@ -44,6 +45,7 @@ export const HUMANITIX_REQUEST_HEADERS = Object.freeze({
 
 export {
   extractHumanitixNextData,
+  extractHumanitixSvelteKitData,
   buildHumanitixEventUrl,
   resolveHumanitixSchedule,
   resolveHumanitixLocation,
@@ -64,6 +66,24 @@ export {
  */
 export function buildHumanitixFeedUrl(feed, baseUrl = HUMANITIX_PERTH_SEARCH_URL) {
   const parsed = new URL(baseUrl);
+  const cat = feed?.humanitixCategory || feed?.slug;
+  if (cat) {
+    parsed.searchParams.set('categories', cat);
+  }
+  return parsed.toString();
+}
+
+/**
+ * Builds the SvelteKit `/__data.json` NDJSON search URL for a Humanitix Perth category feed.
+ *
+ * @param {object} feed
+ * @param {string} [baseUrl=HUMANITIX_PERTH_SEARCH_URL]
+ * @returns {string}
+ */
+export function buildHumanitixDataUrl(feed, baseUrl = HUMANITIX_PERTH_SEARCH_URL) {
+  const parsed = new URL(baseUrl);
+  const cleanPath = parsed.pathname.replace(/\/+$/, '');
+  parsed.pathname = cleanPath.endsWith('/__data.json') ? cleanPath : `${cleanPath}/__data.json`;
   const cat = feed?.humanitixCategory || feed?.slug;
   if (cat) {
     parsed.searchParams.set('categories', cat);
@@ -157,7 +177,7 @@ export function collectHumanitixPage(parsed, feedState, collected, page, maxPage
   }
 
   const nextPage = page + 1;
-  const hasApiContext = Boolean(feedState.stateKey && feedState.geobox);
+  const hasApiContext = Boolean(feedState.stateKey && feedState.geobox) && parsed.format !== 'sveltekit';
   const exhausted = nextPage >= maxPages || newIdsOnPage === 0 || !hasApiContext;
   return { exhausted, newIdsOnPage };
 }
@@ -243,9 +263,9 @@ export function createHumanitixCrawler(options = {}) {
           locale: 'AU'
         };
 
-        const ssrUrl = buildHumanitixFeedUrl(feed, baseUrl);
-        const html = await fetchHumanitixSsrHtml(fetchFn, ssrUrl, { timeoutMs, signal: options.signal });
-        const ssrParsed = parseHumanitixSearchPage(html, {
+        const dataUrl = buildHumanitixDataUrl(feed, baseUrl);
+        const body = await fetchHumanitixSsrHtml(fetchFn, dataUrl, { timeoutMs, signal: options.signal });
+        const ssrParsed = parseHumanitixSearchPage(body, {
           defaultCategory: feed.category,
           now: options.now
         });

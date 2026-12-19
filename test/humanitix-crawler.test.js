@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   HUMANITIX_PERTH_FEEDS,
+  buildHumanitixDataUrl,
   buildHumanitixFeedUrl,
   buildHumanitixSearchApiBody,
   createHumanitixCrawler,
   deduplicateHumanitixListings,
   extractHumanitixNextData,
+  extractHumanitixSvelteKitData,
   inferCategoryForOtherFeed,
   mapHumanitixEventToListing,
   parseHumanitixCost,
@@ -222,7 +224,7 @@ test('Humanitix Crawler: paginates via POST /api/search and falls back gracefull
   const feeds = [
     { slug: 'sportsAndFitness', humanitixCategory: 'sportsAndFitness', category: 'sports', priority: 1 }
   ];
-  const ssrUrl = buildHumanitixFeedUrl(feeds[0]);
+  const dataUrl = buildHumanitixDataUrl(feeds[0]);
   const apiBodies = [];
 
   const crawler = createHumanitixCrawler({
@@ -230,7 +232,7 @@ test('Humanitix Crawler: paginates via POST /api/search and falls back gracefull
     maxPages: 3,
     now: '2026-11-27T00:00:00Z',
     fetchFn: async (url, init) => {
-      if (url === ssrUrl) {
+      if (url === dataUrl) {
         return {
           ok: true,
           status: 200,
@@ -268,4 +270,154 @@ test('Humanitix Crawler: paginates via POST /api/search and falls back gracefull
   assert.equal(mapped.coordinates, undefined);
   assert.ok(mapped.fallback_centroid);
   assert.equal(mapped.suburb, 'Leederville');
+});
+
+function flattenDevalue(root) {
+  const out = [];
+  function add(val) {
+    if (val === undefined) return -1;
+    if (val === null || typeof val !== 'object') {
+      const idx = out.length;
+      out.push(val);
+      return idx;
+    }
+    const idx = out.length;
+    if (Array.isArray(val)) {
+      const slot = [];
+      out.push(slot);
+      for (const item of val) slot.push(add(item));
+      return idx;
+    }
+    const slot = {};
+    out.push(slot);
+    for (const [k, v] of Object.entries(val)) {
+      slot[k] = add(v);
+    }
+    return idx;
+  }
+  add(root);
+  return out;
+}
+
+function buildSvelteKitDataNdjson(events, extra = {}) {
+  const line1 = {
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: flattenDevalue({ userCountry: extra.locale ?? 'AU' })
+      },
+      null,
+      {
+        type: 'data',
+        data: [
+          { region: 1, geocodingResult: 2, events: 3, stateKey: 5 },
+          'au',
+          extra.geocodingResult ?? {
+            name: 6,
+            countryCode: 7,
+            address: 8,
+            latLng: 9,
+            northeast: 10,
+            southwest: 11,
+            area: 12
+          },
+          ['Promise', 4],
+          1,
+          extra.stateKey ?? 'sk-svelte-123',
+          'Perth',
+          'au',
+          'Perth WA, Australia',
+          { lat: 13, lng: 14 },
+          { lat: 15, lng: 16 },
+          { lat: 17, lng: 18 },
+          4834.5,
+          -31.9514,
+          115.8617,
+          -31.6245,
+          116.239,
+          -32.4556,
+          115.684
+        ]
+      }
+    ]
+  };
+  const line2 = {
+    type: 'chunk',
+    id: 1,
+    data: flattenDevalue(events)
+  };
+  return `${JSON.stringify(line1)}\n${JSON.stringify(line2)}`;
+}
+
+test('Humanitix Parser: extracts SvelteKit __data.json NDJSON and handles missing payloads', () => {
+  const dataUrl = buildHumanitixDataUrl(HUMANITIX_PERTH_FEEDS[0]);
+  assert.equal(dataUrl, 'https://humanitix.com/au/search/au--wa--perth/__data.json?categories=sportsAndFitness');
+
+  const svelteEvent = makeHumanitixEvent({
+    _id: 'sk-ev-1',
+    name: 'Armadale Pickleball Social',
+    dates: [
+      {
+        _id: 'd1',
+        startDate: 'Sat Dec 19 2026 09:30:00 GMT+0000 (Coordinated Universal Time)',
+        endDate: 'Sat Dec 19 2026 11:30:00 GMT+0000 (Coordinated Universal Time)'
+      }
+    ]
+  });
+  const ndjson = buildSvelteKitDataNdjson([svelteEvent]);
+  const extracted = extractHumanitixSvelteKitData(ndjson);
+  assert.equal(extracted.initialEvents.length, 1);
+  assert.equal(extracted.stateKey, 'sk-svelte-123');
+  assert.equal(extracted.geobox.name, 'Perth');
+  assert.equal(extracted.locale, 'AU');
+
+  const parsed = parseHumanitixSearchPage(ndjson, {
+    defaultCategory: 'sports',
+    now: '2026-11-27T00:00:00Z'
+  });
+  assert.equal(parsed.payloadFound, true);
+  assert.equal(parsed.format, 'sveltekit');
+  assert.equal(parsed.rawIds.length, 1);
+  assert.equal(parsed.listings.length, 1);
+  assert.equal(parsed.listings[0].source_id, 'sk-ev-1');
+  assert.equal(parsed.listings[0].start_date, '2026-12-19');
+  assert.equal(parsed.listings[0].start_time, '17:30');
+
+  const missing = parseHumanitixSearchPage('<html><body>No __NEXT_DATA__ here</body></html>', {
+    defaultCategory: 'sports'
+  });
+  assert.equal(missing.payloadFound, false);
+  assert.equal(missing.format, null);
+  assert.equal(missing.listings.length, 0);
+});
+
+test('Humanitix Crawler: uses __data.json endpoint and skips legacy /api/search on SvelteKit payloads', async () => {
+  const feeds = [
+    { slug: 'sportsAndFitness', humanitixCategory: 'sportsAndFitness', category: 'sports', priority: 1 }
+  ];
+  const expectedDataUrl = buildHumanitixDataUrl(feeds[0]);
+  const requestedUrls = [];
+
+  const crawler = createHumanitixCrawler({
+    feeds,
+    maxPages: 3,
+    now: '2026-11-27T00:00:00Z',
+    fetchFn: async (url) => {
+      requestedUrls.push(url);
+      if (url === expectedDataUrl) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => buildSvelteKitDataNdjson([makeHumanitixEvent({ _id: 'sk-1', name: 'Perth Run' })])
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+
+  const listings = await crawler.fetchListings();
+  assert.deepEqual(requestedUrls, [expectedDataUrl]);
+  assert.equal(listings.length, 1);
+  assert.equal(listings[0].source_id, 'sk-1');
 });
