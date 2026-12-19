@@ -7,12 +7,32 @@ SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
 
 mkdir -p "$SYSTEMD_USER_DIR"
 
-ln -sfn "$SYSTEMD_SRC_DIR/myplaydex-crawler-harness.service" "$SYSTEMD_USER_DIR/myplaydex-crawler-harness.service"
-ln -sfn "$SYSTEMD_SRC_DIR/myplaydex-crawler-harness.timer" "$SYSTEMD_USER_DIR/myplaydex-crawler-harness.timer"
+shopt -s nullglob
+unit_files=("$SYSTEMD_SRC_DIR"/*.service "$SYSTEMD_SRC_DIR"/*.timer)
+if ((${#unit_files[@]} == 0)); then
+  echo "No unit files found in $SYSTEMD_SRC_DIR" >&2
+  exit 1
+fi
+
+enable_units=()
+installed_links=()
+for src in "${unit_files[@]}"; do
+  unit="$(basename "$src")"
+  dest="$SYSTEMD_USER_DIR/$unit"
+  ln -sfn "$src" "$dest"
+  installed_links+=("$dest")
+  if grep -q '^\[Install\]' "$src"; then
+    enable_units+=("$unit")
+  fi
+done
 
 systemctl --user daemon-reload
-systemctl --user enable --now myplaydex-crawler-harness.timer
+if ((${#enable_units[@]} > 0)); then
+  systemctl --user enable --now "${enable_units[@]}"
+fi
 
 echo "Installed symlinks in $SYSTEMD_USER_DIR:"
-ls -l "$SYSTEMD_USER_DIR/myplaydex-crawler-harness.service" "$SYSTEMD_USER_DIR/myplaydex-crawler-harness.timer"
-systemctl --user status myplaydex-crawler-harness.timer --no-pager || true
+ls -l "${installed_links[@]}"
+if ((${#enable_units[@]} > 0)); then
+  systemctl --user list-units --all --no-pager "${enable_units[@]}" || true
+fi

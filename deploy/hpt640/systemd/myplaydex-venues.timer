@@ -1,0 +1,10 @@
+[Unit]
+Description=Run MyPlaydex Major Venue Calendar Sync daily at 03:00 AWST
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Australia/Perth
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

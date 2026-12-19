@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MyPlaydex Organizer Website Drip Sync every 4 hours
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=4h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

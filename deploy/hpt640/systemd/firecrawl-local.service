@@ -1,0 +1,17 @@
+[Unit]
+Description=Firecrawl Local HTTP Sidecar (MyPlaydex)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=FIRECRAWL_CLOUD=off
+ExecStart=%h/.local/bin/firecrawl-local serve --host 127.0.0.1 --port 3002 --browser always
+Restart=always
+RestartSec=5
+Nice=15
+MemoryHigh=2560M
+MemoryMax=3072M
+CPUQuota=100%
+
+[Install]
+WantedBy=default.target

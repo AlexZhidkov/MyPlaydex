@@ -1,0 +1,17 @@
+[Unit]
+Description=MyPlaydex Major Venue Calendar Sync (Firecrawl + Gemini Flash)
+After=network-online.target firecrawl-local.service
+Wants=network-online.target firecrawl-local.service
+StartLimitIntervalSec=30min
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/alex/Source/MyPlaydex
+ExecStart=/usr/bin/node /home/alex/Source/MyPlaydex/src/venue-website-sync.js --apply
+Nice=15
+TimeoutStartSec=25min
+Restart=on-failure
+RestartSec=5min
+StandardOutput=journal
+StandardError=journal

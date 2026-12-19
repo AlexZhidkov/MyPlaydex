@@ -1,0 +1,13 @@
+[Unit]
+Description=MyPlaydex Firecrawl Organizer Website & PDF Timetable Drip Sync
+After=firecrawl-local.service
+Wants=firecrawl-local.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/alex/Source/MyPlaydex
+ExecStart=/usr/bin/node /home/alex/Source/MyPlaydex/src/organizer-website-sync.js --apply --max-domains=15
+Nice=15
+TimeoutStartSec=20min
+StandardOutput=journal
+StandardError=journal

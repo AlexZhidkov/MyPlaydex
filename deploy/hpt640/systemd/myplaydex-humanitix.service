@@ -1,0 +1,11 @@
+[Unit]
+Description=MyPlaydex Humanitix Perth Rolling Drip Sync
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/alex/Source/MyPlaydex
+ExecStart=/usr/bin/node /home/alex/Source/MyPlaydex/src/humanitix-sync.js --max-fetches=12 --delay-ms=5000
+Nice=10
+TimeoutStartSec=10min
+StandardOutput=journal
+StandardError=journal

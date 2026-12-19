@@ -1,0 +1,11 @@
+[Unit]
+Description=Run MyPlaydex Facebook Sync every 1 hour (Safe Maximum drip)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=1h
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

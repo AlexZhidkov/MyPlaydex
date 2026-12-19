@@ -1,0 +1,17 @@
+[Unit]
+Description=MyPlaydex Activity Deduplication & LLM Duplicate Review
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=60min
+StartLimitBurst=2
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/alex/Source/MyPlaydex
+ExecStart=/usr/bin/node /home/alex/Source/MyPlaydex/src/dedupe-activities-cli.js --apply
+Nice=15
+TimeoutStartSec=15min
+Restart=on-failure
+RestartSec=5min
+StandardOutput=journal
+StandardError=journal

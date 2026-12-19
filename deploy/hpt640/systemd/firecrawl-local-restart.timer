@@ -1,0 +1,9 @@
+[Unit]
+Description=Restart Firecrawl Local Sidecar daily during off-peak window (02:30 AWST)
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Australia/Perth
+Persistent=false
+
+[Install]
+WantedBy=timers.target
