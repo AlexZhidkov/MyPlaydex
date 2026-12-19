@@ -7,8 +7,8 @@ StartLimitBurst=2
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/alex/Source/MyPlaydex
-ExecStart=/usr/bin/node /home/alex/Source/MyPlaydex/src/venue-website-sync.js --apply
+WorkingDirectory=%h/Source/MyPlaydex
+ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/venue-website-sync.js --apply
 Nice=15
 TimeoutStartSec=25min
 Restart=on-failure

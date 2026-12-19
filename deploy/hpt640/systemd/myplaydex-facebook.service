@@ -3,8 +3,8 @@ Description=MyPlaydex Facebook Public Events Rolling Drip Sync
 
 [Service]
 Type=oneshot
-WorkingDirectory=/home/alex/Source/MyPlaydex
-ExecStart=/usr/bin/node /home/alex/Source/MyPlaydex/src/facebook-sync.js --max-fetches=25 --delay-ms=8000
+WorkingDirectory=%h/Source/MyPlaydex
+ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/facebook-sync.js --max-fetches=25 --delay-ms=8000
 Nice=10
 TimeoutStartSec=15min
 StandardOutput=journal
