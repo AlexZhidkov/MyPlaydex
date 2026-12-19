@@ -7,6 +7,7 @@ Wants=firecrawl-local.service
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
 ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/organizer-website-sync.js --apply --max-domains=15
+ExecStopPost=-/usr/bin/systemctl --user start --no-block firecrawl-local-restart.service
 Nice=15
 TimeoutStartSec=20min
 StandardOutput=journal
