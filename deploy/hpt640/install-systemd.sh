@@ -15,6 +15,7 @@ if ((${#unit_files[@]} == 0)); then
 fi
 
 enable_units=()
+timer_units=()
 installed_links=()
 for src in "${unit_files[@]}"; do
   unit="$(basename "$src")"
@@ -23,6 +24,9 @@ for src in "${unit_files[@]}"; do
   installed_links+=("$dest")
   if grep -q '^\[Install\]' "$src"; then
     enable_units+=("$unit")
+    if [[ "$unit" == *.timer ]]; then
+      timer_units+=("$unit")
+    fi
   fi
 done
 
@@ -30,9 +34,15 @@ systemctl --user daemon-reload
 if ((${#enable_units[@]} > 0)); then
   systemctl --user enable --now "${enable_units[@]}"
 fi
+if ((${#timer_units[@]} > 0)); then
+  systemctl --user restart "${timer_units[@]}"
+fi
 
 echo "Installed symlinks in $SYSTEMD_USER_DIR:"
 ls -l "${installed_links[@]}"
 if ((${#enable_units[@]} > 0)); then
   systemctl --user list-units --all --no-pager "${enable_units[@]}" || true
+fi
+if ((${#timer_units[@]} > 0)); then
+  systemctl --user list-timers --all --no-pager "${timer_units[@]}" || true
 fi
