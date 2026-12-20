@@ -1,9 +1,9 @@
 [Unit]
-Description=Run MyPlaydex Activity Deduplication daily at 04:00 AWST
+Description=Run MyPlaydex Activity Deduplication daily at 05:20 AWST
 
 [Timer]
-OnCalendar=*-*-* 04:00:00 Australia/Perth
-RandomizedDelaySec=15min
+OnCalendar=*-*-* 05:20:00 Australia/Perth
+RandomizedDelaySec=10min
 Persistent=true
 
 [Install]

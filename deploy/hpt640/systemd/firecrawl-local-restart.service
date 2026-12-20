@@ -1,7 +1,7 @@
 [Unit]
-Description=Restart Firecrawl Local HTTP Sidecar (waits for active MyPlaydex syncs)
+Description=Restart Firecrawl Local HTTP Sidecar (waits for active Firecrawl-dependent MyPlaydex syncs)
 
 [Service]
 Type=oneshot
 TimeoutStartSec=30min
-ExecStart=/bin/sh -c 'while [ -n "$(systemctl --user list-units --type=service --state=active,activating,reloading --no-legend "myplaydex-*.service")" ]; do sleep 10; done; systemctl --user restart firecrawl-local.service; sleep 2; for i in $(seq 1 15); do curl -fs --max-time 5 http://127.0.0.1:3002/health >/dev/null && exit 0; sleep 1; done; echo "firecrawl-local health check failed after restart" >&2; exit 1'
+ExecStart=/bin/sh -c 'while [ -n "$(systemctl --user list-units --type=service --state=active,activating,reloading --no-legend myplaydex-organizer-websites.service myplaydex-venues.service)" ]; do sleep 10; done; systemctl --user restart firecrawl-local.service; sleep 2; for i in $(seq 1 15); do curl -fs --max-time 5 http://127.0.0.1:3002/health >/dev/null && exit 0; sleep 1; done; echo "firecrawl-local health check failed after restart" >&2; exit 1'

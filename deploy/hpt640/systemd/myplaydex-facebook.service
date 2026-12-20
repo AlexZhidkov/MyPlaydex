@@ -1,5 +1,7 @@
 [Unit]
 Description=MyPlaydex Facebook Public Events Rolling Drip Sync
+After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot

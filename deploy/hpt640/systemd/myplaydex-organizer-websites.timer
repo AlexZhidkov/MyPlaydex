@@ -2,8 +2,8 @@
 Description=Run MyPlaydex Organizer Website Drip Sync every 4 hours
 
 [Timer]
-OnCalendar=*-*-* 00/4:00:00 Australia/Perth
-RandomizedDelaySec=15min
+OnCalendar=*-*-* 00/4:20:00 Australia/Perth
+RandomizedDelaySec=5min
 Persistent=true
 
 [Install]
