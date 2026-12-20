@@ -29,11 +29,13 @@ import {
   DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
   DEFAULT_DNS_CANARY_HOST,
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   createDnsPreflightSession
 } from './dns-preflight.js';
 export {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD
 };
 import { createFileCacheStore } from './file-cache.js';
@@ -633,7 +635,8 @@ export async function selectDripOrganizerTargets({
   failureBackoffMs = DEFAULT_FAILURE_BACKOFF_MS,
   deadDomainBackoffMs = DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
   transientDnsFailureThreshold = DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
-  transientDnsCooldownMs = DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  transientDnsCooldownMs = undefined,
+  transientDnsCooldownScheduleMs = undefined,
   skipDomains = DEFAULT_SKIPPED_ORGANIZER_DOMAINS
 } = {}) {
   const nowMs = now instanceof Date ? now.getTime() : Date.parse(now);
@@ -641,6 +644,7 @@ export async function selectDripOrganizerTargets({
     cacheStore,
     transientFailureThreshold: transientDnsFailureThreshold,
     transientCooldownMs: transientDnsCooldownMs,
+    transientCooldownScheduleMs: transientDnsCooldownScheduleMs,
     now
   });
   const activitiesByOrgId = new Map();
@@ -972,7 +976,8 @@ export async function runOrganizerWebsiteSync({
   const maxUrlsPerDomain = options.maxUrlsPerDomain ?? DEFAULT_MAX_URLS_PER_DOMAIN;
   const maxPreflightRejections = options.maxPreflightRejections ?? (maxDomains * DEFAULT_PREFLIGHT_REJECTION_MULTIPLIER);
   const transientDnsFailureThreshold = options.transientDnsFailureThreshold ?? DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD;
-  const transientDnsCooldownMs = options.transientDnsCooldownMs ?? DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
+  const transientDnsCooldownMs = options.transientDnsCooldownMs;
+  const transientDnsCooldownScheduleMs = options.transientDnsCooldownScheduleMs;
   const now = options.now instanceof Date ? options.now : (options.now ? new Date(options.now) : new Date());
   const llmEnabled = Boolean(geminiClient);
 
@@ -1077,6 +1082,7 @@ export async function runOrganizerWebsiteSync({
     consecutiveFailureThreshold: options.dnsConsecutiveFailureThreshold ?? DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
     transientFailureThreshold: transientDnsFailureThreshold,
     transientCooldownMs: transientDnsCooldownMs,
+    transientCooldownScheduleMs: transientDnsCooldownScheduleMs,
     writeDeadCheckpoint: writeDeadDomainCheckpoint,
     dryRun,
     now,
@@ -1099,6 +1105,7 @@ export async function runOrganizerWebsiteSync({
     maxDomains: maxDomains + maxPreflightRejections,
     transientDnsFailureThreshold,
     transientDnsCooldownMs,
+    transientDnsCooldownScheduleMs,
     ...(options.skipDomains !== undefined ? { skipDomains: options.skipDomains } : {})
   });
 

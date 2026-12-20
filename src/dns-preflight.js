@@ -13,6 +13,11 @@ export const DEFAULT_DNS_TIMEOUT_MS = 5000;
 export const DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD = 3;
 export const DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD = 3;
 export const DEFAULT_TRANSIENT_DNS_COOLDOWN_MS = 48 * 60 * 60 * 1000;
+export const DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS = Object.freeze([
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  7 * 24 * 60 * 60 * 1000,
+  30 * 24 * 60 * 60 * 1000
+]);
 
 const NOT_FOUND_DNS_CODES = new Set(['ENOTFOUND', 'EAI_NONAME']);
 const TRANSIENT_DNS_KEY_PREFIX = 'dns_transient|';
@@ -84,6 +89,31 @@ function parseTimestampMs(value) {
   return NaN;
 }
 
+function formatCooldownDuration(ms) {
+  const hourMs = 60 * 60 * 1000;
+  const dayMs = 24 * hourMs;
+  if (ms >= 72 * hourMs && ms % dayMs === 0) {
+    return `${ms / dayMs}d`;
+  }
+  return `${Math.round((ms / hourMs) * 10) / 10}h`;
+}
+
+function normalizeCooldownSchedule(transientCooldownScheduleMs, transientCooldownMs) {
+  if (Array.isArray(transientCooldownScheduleMs)) {
+    const valid = transientCooldownScheduleMs.filter(v => Number.isFinite(v) && v >= 0);
+    if (valid.length > 0) {
+      return valid;
+    }
+  }
+  if (transientCooldownMs !== undefined) {
+    if (Number.isFinite(transientCooldownMs) && transientCooldownMs >= 0) {
+      return [transientCooldownMs];
+    }
+    return DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS;
+  }
+  return DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS;
+}
+
 /**
  * Creates a unified per-run DNS pre-flight session owning:
  * - transient DNS cooldown checks, recording, and recovery clearing
@@ -106,7 +136,8 @@ export function createDnsPreflightSession({
   canaryHost = DEFAULT_DNS_CANARY_HOST,
   consecutiveFailureThreshold = DEFAULT_CONSECUTIVE_DNS_FAILURE_THRESHOLD,
   transientFailureThreshold = DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
-  transientCooldownMs = DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  transientCooldownMs = undefined,
+  transientCooldownScheduleMs = undefined,
   writeDeadCheckpoint = null,
   dryRun = false,
   now = new Date(),
@@ -125,9 +156,21 @@ export function createDnsPreflightSession({
   const effectiveTransientThreshold = Number.isFinite(transientFailureThreshold) && transientFailureThreshold >= 1
     ? Math.floor(transientFailureThreshold)
     : DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD;
-  const effectiveCooldownMs = Number.isFinite(transientCooldownMs) && transientCooldownMs >= 0
-    ? transientCooldownMs
-    : DEFAULT_TRANSIENT_DNS_COOLDOWN_MS;
+  const effectiveCooldownScheduleMs = normalizeCooldownSchedule(
+    transientCooldownScheduleMs,
+    transientCooldownMs
+  );
+
+  function resolveCooldownMs(failures) {
+    if (!Number.isFinite(failures) || failures < effectiveTransientThreshold) {
+      return 0;
+    }
+    const idx = Math.min(
+      failures - effectiveTransientThreshold,
+      effectiveCooldownScheduleMs.length - 1
+    );
+    return effectiveCooldownScheduleMs[idx];
+  }
 
   const hostResults = new Map();
   let consecutiveFailures = 0;
@@ -158,13 +201,18 @@ export function createDnsPreflightSession({
       return false;
     }
 
+    const cooldownMs = resolveCooldownMs(failures);
+    if (cooldownMs <= 0) {
+      return false;
+    }
+
     const lastFailedAtMs = entry?.lastFailedAt ? Date.parse(entry.lastFailedAt) : NaN;
     const nowMs = parseTimestampMs(nowOverride);
     if (!Number.isFinite(nowMs) || !Number.isFinite(lastFailedAtMs)) {
       return false;
     }
 
-    return (nowMs - lastFailedAtMs) < effectiveCooldownMs;
+    return (nowMs - lastFailedAtMs) < cooldownMs;
   }
 
   async function recordTransientFailure(urlOrHost, {
@@ -185,9 +233,10 @@ export function createDnsPreflightSession({
     const firstFailedAt = prevFailures > 0 && typeof prev?.firstFailedAt === 'string'
       ? prev.firstFailedAt
       : nowIso;
-    const cooldownActive = nextFailures >= effectiveTransientThreshold && effectiveCooldownMs > 0;
+    const cooldownMs = resolveCooldownMs(nextFailures);
+    const cooldownActive = cooldownMs > 0;
     const cooldownUntil = cooldownActive
-      ? new Date(effectiveNowMs + effectiveCooldownMs).toISOString()
+      ? new Date(effectiveNowMs + cooldownMs).toISOString()
       : null;
 
     const nextEntry = {
@@ -202,7 +251,8 @@ export function createDnsPreflightSession({
     await cacheStore.write(key, nextEntry);
     return {
       ...nextEntry,
-      cooldownActive
+      cooldownActive,
+      cooldownMs
     };
   }
 
@@ -259,7 +309,6 @@ export function createDnsPreflightSession({
 
     if (pendingTransientDnsFailures.length > 0) {
       if (!dryRun && cacheStore) {
-        const cooldownHours = Math.round((effectiveCooldownMs / (60 * 60 * 1000)) * 10) / 10;
         for (const item of pendingTransientDnsFailures) {
           const state = await recordTransientFailure(item.target.websiteUrl, {
             code: item.code,
@@ -268,7 +317,7 @@ export function createDnsPreflightSession({
           if (state?.cooldownActive) {
             dnsTransientCooldowns += 1;
             logger?.warn?.(
-              `${logPrefix} Activating ${cooldownHours}h transient DNS cooldown for ${state.hostname} after ${state.consecutiveFailures} consecutive ${state.lastCode} failures (until ${state.cooldownUntil}).`
+              `${logPrefix} Activating ${formatCooldownDuration(state.cooldownMs)} transient DNS cooldown for ${state.hostname} after ${state.consecutiveFailures} consecutive ${state.lastCode} failures (until ${state.cooldownUntil}).`
             );
           }
         }

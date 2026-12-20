@@ -2109,6 +2109,69 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.deepEqual(stillEligible.map(t => t.organizer.id), ['org_flaky']);
   });
 
+  it('Seam 19b: runOrganizerWebsiteSync escalates persistent EAI_AGAIN/SERVFAIL through 48h -> 7d -> 30d using defaults', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-org-dns-escalate-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+    const t0Ms = new Date('2026-12-20T16:08:00+08:00').getTime();
+
+    const organizers = [
+      { id: 'org_servfail', name: 'Servfail Club', website: 'https://servfail-club.com.au/', needs_review: false }
+    ];
+    const firecrawlClient = {
+      async checkHealth() { return { ok: true, reason: 'ok', detail: 'ok' }; },
+      async map() { return { links: ['https://servfail-club.com.au/'] }; },
+      async scrape() { return { html: '<html><body></body></html>', markdown: '' }; }
+    };
+
+    let resolves = false;
+    const dnsLookup = async (hostname) => {
+      if (hostname === 'google.com' || (resolves && hostname === 'servfail-club.com.au')) {
+        return { address: '93.184.216.34', family: 4 };
+      }
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    const syncAt = (atMs) => runOrganizerWebsiteSync({
+      adapter: createMemoryAdapter({ organizers, venues: [] }),
+      firecrawlClient,
+      cacheStore,
+      dnsLookup,
+      options: { dryRun: false, maxDomains: 1, now: new Date(atMs) },
+      logger: { log() {}, warn() {}, error() {} }
+    });
+
+    // Failures 1-3 activate 48h cooldown
+    await syncAt(t0Ms);
+    await syncAt(t0Ms + 4 * hourMs);
+    const f3Ms = t0Ms + 8 * hourMs;
+    await syncAt(f3Ms);
+
+    assert.equal((await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now: new Date(f3Ms + 47 * hourMs) })).length, 0);
+
+    // Failure 4 after 48h escalates to 7d
+    const f4Ms = f3Ms + 48 * hourMs;
+    const r4 = await syncAt(f4Ms);
+    assert.equal(r4.dnsTransientCooldowns, 1);
+    assert.equal((await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now: new Date(f4Ms + 3 * dayMs) })).length, 0);
+    assert.equal((await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now: new Date(f4Ms + 7 * dayMs) })).length, 1);
+
+    // Failure 5 after 7d escalates to 30d
+    const f5Ms = f4Ms + 7 * dayMs;
+    const r5 = await syncAt(f5Ms);
+    assert.equal(r5.dnsTransientCooldowns, 1);
+    assert.equal((await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now: new Date(f5Ms + 15 * dayMs) })).length, 0);
+    assert.equal((await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now: new Date(f5Ms + 15 * dayMs), force: true })).length, 1);
+    assert.equal((await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now: new Date(f5Ms + 30 * dayMs) })).length, 1);
+
+    // Recovery clears cooldown
+    resolves = true;
+    const recovered = await syncAt(f5Ms + 30 * dayMs);
+    assert.equal(recovered.processedDomains, 1);
+    assert.equal(await cacheStore.read('dns_transient|servfail-club.com.au'), null);
+  });
+
   it('Seam 20 (ADR 0020): deduplicates shared-host multi-branch Organizers to canonical parent while preserving multi-tenant platforms', async () => {
     const now = new Date('2026-12-03T10:00:00+08:00');
     const organizers = [

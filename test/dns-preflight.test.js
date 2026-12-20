@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createFileCacheStore } from '../src/file-cache.js';
 import {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
+  DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   createDnsPreflightSession
 } from '../src/dns-preflight.js';
@@ -288,5 +289,138 @@ describe('DNS Pre-Flight Session', () => {
     });
     await stubRecover.checkTarget({ websiteUrl: 'https://flaky.org.au/' });
     assert.equal(await stubRecover.isInCooldown('https://flaky.org.au/', new Date(t0Ms + hourMs)), false);
+  });
+
+  it('escalates repeated transient DNS failures through 48h -> 7d -> 30d, applies immediately to existing entries, and clears on recovery', async () => {
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+    assert.deepEqual(
+      DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS,
+      [48 * hourMs, 7 * dayMs, 30 * dayMs]
+    );
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-escalate-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const t0Ms = new Date('2026-12-20T16:08:00+08:00').getTime();
+    const warnings = [];
+    const logger = { log() {}, warn(msg) { warnings.push(String(msg)); } };
+
+    let resolveHost = false;
+    const lookupFn = async (hostname) => {
+      if (hostname === 'google.com' || (resolveHost && hostname === 'servfail.com.au')) {
+        return { address: '93.184.216.34', family: 4 };
+      }
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    const runCheck = async (atMs) => {
+      const session = createDnsPreflightSession({
+        cacheStore,
+        now: new Date(atMs),
+        lookupFn,
+        logger
+      });
+      await session.checkTarget({ websiteUrl: 'https://servfail.com.au/' });
+      await session.finalize();
+      return session;
+    };
+
+    // Failures 1-2: no cooldown
+    await runCheck(t0Ms);
+    await runCheck(t0Ms + 4 * hourMs);
+    const reader = createDnsPreflightSession({ cacheStore });
+    assert.equal(await reader.isInCooldown('servfail.com.au', t0Ms + 5 * hourMs), false);
+
+    // Failure 3: 48h cooldown
+    const f3Ms = t0Ms + 8 * hourMs;
+    warnings.length = 0;
+    await runCheck(f3Ms);
+    assert.match(warnings[warnings.length - 1] || '', /48h/);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f3Ms + 47 * hourMs + 59 * 60 * 1000), true);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f3Ms + 48 * hourMs), false);
+
+    // Failure 4 (after 48h expiry): escalates to 7d cooldown
+    const f4Ms = f3Ms + 48 * hourMs;
+    warnings.length = 0;
+    await runCheck(f4Ms);
+    assert.match(warnings[warnings.length - 1] || '', /7d/);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f4Ms + 6 * dayMs + 23 * hourMs), true);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f4Ms + 7 * dayMs), false);
+
+    // Failure 5 (after 7d expiry): escalates to 30d cooldown
+    const f5Ms = f4Ms + 7 * dayMs;
+    warnings.length = 0;
+    await runCheck(f5Ms);
+    assert.match(warnings[warnings.length - 1] || '', /30d/);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f5Ms + 29 * dayMs + 23 * hourMs), true);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f5Ms + 30 * dayMs), false);
+
+    // Failure 6 (after 30d expiry): stays capped at 30d
+    const f6Ms = f5Ms + 30 * dayMs;
+    warnings.length = 0;
+    await runCheck(f6Ms);
+    assert.match(warnings[warnings.length - 1] || '', /30d/);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f6Ms + 29 * dayMs + 23 * hourMs), true);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f6Ms + 30 * dayMs), false);
+
+    // Pre-existing HPt640 cache entry with consecutiveFailures: 5 from 10 days ago is immediately suppressed
+    await cacheStore.write('dns_transient|legacy-servfail.com.au', {
+      hostname: 'legacy-servfail.com.au',
+      consecutiveFailures: 5,
+      firstFailedAt: new Date(f6Ms - 20 * dayMs).toISOString(),
+      lastFailedAt: new Date(f6Ms - 10 * dayMs).toISOString(),
+      cooldownUntil: new Date(f6Ms - 8 * dayMs).toISOString(),
+      lastCode: 'EAI_AGAIN',
+      lastError: 'getaddrinfo EAI_AGAIN legacy-servfail.com.au'
+    });
+    assert.equal(await reader.isInCooldown('legacy-servfail.com.au', f6Ms), true);
+
+    // Recovery after escalation clears the cache entry
+    resolveHost = true;
+    await runCheck(f6Ms + 30 * dayMs);
+    assert.equal(await cacheStore.read('dns_transient|servfail.com.au'), null);
+    assert.equal(await reader.isInCooldown('servfail.com.au', f6Ms + 30 * dayMs), false);
+  });
+
+  it('supports backward-compatible flat transientCooldownMs and custom transientCooldownScheduleMs', async () => {
+    const hourMs = 60 * 60 * 1000;
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-custom-sched-'));
+    const flatStore = createFileCacheStore(path.join(tmpDir, 'flat.json'));
+    const schedStore = createFileCacheStore(path.join(tmpDir, 'sched.json'));
+    const t0Ms = new Date('2026-12-20T16:08:00+08:00').getTime();
+
+    const failLookup = async (hostname) => {
+      if (hostname === 'google.com') return { address: '142.250.70.46', family: 4 };
+      throw Object.assign(new Error(`getaddrinfo EAI_AGAIN ${hostname}`), { code: 'EAI_AGAIN' });
+    };
+
+    // Flat transientCooldownMs: stays 12h at failure 3 and failure 4
+    const flatOpts = { cacheStore: flatStore, transientFailureThreshold: 3, transientCooldownMs: 12 * hourMs, lookupFn: failLookup, logger: { log() {}, warn() {} } };
+    for (let i = 0; i < 4; i += 1) {
+      const s = createDnsPreflightSession({ ...flatOpts, now: new Date(t0Ms + i * 13 * hourMs) });
+      await s.checkTarget({ websiteUrl: 'https://flat.example/' });
+      await s.finalize();
+    }
+    const flatReader = createDnsPreflightSession({ cacheStore: flatStore, transientFailureThreshold: 3, transientCooldownMs: 12 * hourMs });
+    assert.equal(await flatReader.isInCooldown('flat.example', t0Ms + 3 * 13 * hourMs + 11 * hourMs), true);
+    assert.equal(await flatReader.isInCooldown('flat.example', t0Ms + 3 * 13 * hourMs + 12 * hourMs), false);
+
+    // Custom transientCooldownScheduleMs: 2h -> 6h
+    const schedOpts = { cacheStore: schedStore, transientFailureThreshold: 2, transientCooldownScheduleMs: [2 * hourMs, 6 * hourMs], lookupFn: failLookup, logger: { log() {}, warn() {} } };
+    const s1 = createDnsPreflightSession({ ...schedOpts, now: new Date(t0Ms) });
+    await s1.checkTarget({ websiteUrl: 'https://custom.example/' });
+    await s1.finalize();
+    const s2 = createDnsPreflightSession({ ...schedOpts, now: new Date(t0Ms + hourMs) });
+    await s2.checkTarget({ websiteUrl: 'https://custom.example/' });
+    await s2.finalize();
+    const schedReader = createDnsPreflightSession({ cacheStore: schedStore, transientFailureThreshold: 2, transientCooldownScheduleMs: [2 * hourMs, 6 * hourMs] });
+    assert.equal(await schedReader.isInCooldown('custom.example', t0Ms + 2 * hourMs), true);
+    assert.equal(await schedReader.isInCooldown('custom.example', t0Ms + 3 * hourMs), false);
+
+    const s3 = createDnsPreflightSession({ ...schedOpts, now: new Date(t0Ms + 3 * hourMs) });
+    await s3.checkTarget({ websiteUrl: 'https://custom.example/' });
+    await s3.finalize();
+    assert.equal(await schedReader.isInCooldown('custom.example', t0Ms + 8 * hourMs), true);
+    assert.equal(await schedReader.isInCooldown('custom.example', t0Ms + 9 * hourMs), false);
   });
 });
