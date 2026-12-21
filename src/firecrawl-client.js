@@ -461,7 +461,7 @@ export function createFirecrawlClient({
 
         if (cacheStore) {
           try {
-            // Store largest HTML payload in `body` so file-cache.js gzip-compresses > 64 KB payloads
+            // Store largest HTML payload in `body` so file-cache.js gzip-compresses > 8 KB payloads
             const primaryHtml = rawHtml || html || '';
             await cacheStore.write(cacheKey, {
               url,
@@ -552,7 +552,7 @@ export function createFirecrawlClient({
             return false;
           }
           return (nowMs - fetchedAtMs) > maxAgeMs;
-        });
+        }, { sweepOrphans: true });
       }
       await cacheStore?.flush?.();
     }

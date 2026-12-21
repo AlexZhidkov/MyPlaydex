@@ -394,6 +394,9 @@ test('createFirecrawlClient flushCache prunes entries older than max(cacheTtlMs,
       lastYieldCount: 2
     });
 
+    const orphanFile = path.join(sidecarDir, 'orphan.markdown.gz');
+    await fs.writeFile(orphanFile, 'orphan-bytes');
+
     const client = createFirecrawlClient({
       baseUrl: 'http://127.0.0.1:3002',
       cacheStore,

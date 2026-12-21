@@ -1,6 +1,6 @@
 /**
  * JSON file-backed checkpoint cache store with gzip-compressed sidecar files
- * for large (> 64 KB) string payloads and batched/explicit index flushing.
+ * for large (> 8 KB) string payloads and batched/explicit index flushing.
  */
 
 import { createHash } from 'node:crypto';
@@ -9,7 +9,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzip, gzip } from 'node:zlib';
 
-const LARGE_CACHE_BODY_THRESHOLD = 65536;
+const LARGE_CACHE_BODY_THRESHOLD = 8192;
 const SIDECAR_FIELDS = [
   { field: 'body', fileField: 'bodyFile', ext: '.body.gz' },
   { field: 'markdown', fileField: 'markdownFile', ext: '.markdown.gz' },
@@ -65,6 +65,50 @@ async function removeSidecarFile(sidecarDir, bodyFile) {
   await fs.rm(path.join(sidecarDir, bodyFile), { force: true });
 }
 
+async function listSidecarFiles(sidecarDir) {
+  try {
+    return new Set(await fs.readdir(sidecarDir));
+  } catch (err) {
+    if (err.code === 'ENOENT') return new Set();
+    throw err;
+  }
+}
+
+async function sweepOrphanedSidecars(sidecarDir, index) {
+  const referencedSidecars = new Set();
+  for (const entry of Object.values(index)) {
+    for (const file of getEntrySidecarFiles(entry)) {
+      referencedSidecars.add(file);
+    }
+  }
+  const sidecarFiles = await listSidecarFiles(sidecarDir);
+  let removedOrphanedSidecars = 0;
+  for (const file of sidecarFiles) {
+    if (!referencedSidecars.has(file)) {
+      await removeSidecarFile(sidecarDir, file);
+      removedOrphanedSidecars += 1;
+    }
+  }
+  return removedOrphanedSidecars;
+}
+
+async function stripEntryPayloads(sidecarDir, entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  let changed = false;
+  for (const { field, fileField } of SIDECAR_FIELDS) {
+    if (fileField in entry) {
+      await removeSidecarFile(sidecarDir, entry[fileField]);
+      delete entry[fileField];
+      changed = true;
+    }
+    if (field in entry) {
+      delete entry[field];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 /**
  * Compacts a JSON file-backed cache store by removing entries matching `shouldRemove`
  * (plus orphaned sidecar files) and compressing any remaining uncompressed sidecar files
@@ -72,9 +116,10 @@ async function removeSidecarFile(sidecarDir, bodyFile) {
  *
  * @param {string} cachePath
  * @param {(ctx: { key: string, entry: object, body: string|null }) => boolean | Promise<boolean>} [shouldRemove]
+ * @param {{ loadBody?: boolean }} [options={}]
  * @returns {Promise<{ total: number, removed: number, compressedSidecars: number, removedOrphanedSidecars: number, remaining: number }>}
  */
-export async function compactFileCache(cachePath, shouldRemove) {
+export async function compactFileCache(cachePath, shouldRemove, { loadBody = true } = {}) {
   let index;
   try {
     index = JSON.parse(await fs.readFile(cachePath, 'utf8'));
@@ -86,18 +131,26 @@ export async function compactFileCache(cachePath, shouldRemove) {
   }
 
   const sidecarDir = `${cachePath}.d`;
+  const existingSidecars = loadBody ? null : await listSidecarFiles(sidecarDir);
   const total = Object.keys(index).length;
   let removed = 0;
   let compressedSidecars = 0;
-  let removedOrphanedSidecars = 0;
-  const referencedSidecars = new Set();
 
   for (const [key, entry] of Object.entries(index)) {
     let body = typeof entry?.body === 'string' ? entry.body : null;
     if (body === null && entry?.bodyFile) {
-      try {
-        body = await readSidecarBody(sidecarDir, entry.bodyFile);
-      } catch {
+      if (loadBody) {
+        try {
+          body = await readSidecarBody(sidecarDir, entry.bodyFile);
+        } catch {
+          delete index[key];
+          for (const file of getEntrySidecarFiles(entry)) {
+            await removeSidecarFile(sidecarDir, file);
+          }
+          removed += 1;
+          continue;
+        }
+      } else if (!existingSidecars.has(entry.bodyFile)) {
         delete index[key];
         for (const file of getEntrySidecarFiles(entry)) {
           await removeSidecarFile(sidecarDir, file);
@@ -134,21 +187,10 @@ export async function compactFileCache(cachePath, shouldRemove) {
           continue;
         }
       }
-      referencedSidecars.add(entry[fileField]);
     }
   }
 
-  try {
-    const sidecarFiles = await fs.readdir(sidecarDir);
-    for (const file of sidecarFiles) {
-      if (!referencedSidecars.has(file)) {
-        await removeSidecarFile(sidecarDir, file);
-        removedOrphanedSidecars += 1;
-      }
-    }
-  } catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-  }
+  const removedOrphanedSidecars = await sweepOrphanedSidecars(sidecarDir, index);
 
   await fs.writeFile(cachePath, JSON.stringify(index), 'utf8');
   return { total, removed, compressedSidecars, removedOrphanedSidecars, remaining: Object.keys(index).length };
@@ -156,12 +198,12 @@ export async function compactFileCache(cachePath, shouldRemove) {
 
 /**
  * Creates a JSON file-backed checkpoint cache store keyed by suburb name or URL.
- * Large string `body`, `markdown`, and `html` payloads (> 64 KB) are stored as
+ * Large string `body`, `markdown`, and `html` payloads (> 8 KB) are stored as
  * gzip-compressed `.gz` sidecar files under `${cachePath}.d/` so the main JSON index stays compact.
  *
  * @param {string} [cachePath='.scratch/places-sync-cache.json']
  * @param {{ autoFlush?: boolean, flushEvery?: number }} [options={}]
- * @returns {{ readMeta: (key: string) => Promise<object|null>, read: (key: string) => Promise<object|null>, write: (key: string, val: object) => Promise<void>, delete: (key: string) => Promise<void>, prune: (predicate: (ctx: { key: string, entry: object }) => boolean) => Promise<{ removed: number }>, flush: () => Promise<void> }}
+ * @returns {{ readMeta: (key: string) => Promise<object|null>, read: (key: string) => Promise<object|null>, write: (key: string, val: object) => Promise<void>, delete: (key: string) => Promise<void>, prune: (predicate: (ctx: { key: string, entry: object }) => boolean|'delete'|'strip', options?: { sweepOrphans?: boolean }) => Promise<{ removed: number, stripped: number, removedOrphanedSidecars: number }>, flush: () => Promise<void> }}
  */
 export function createFileCacheStore(
   cachePath = path.resolve(process.cwd(), '.scratch/places-sync-cache.json'),
@@ -282,20 +324,24 @@ export function createFileCacheStore(
       }
       await markDirtyAndMaybeFlush();
     },
-    async prune(predicate) {
+    async prune(predicate, { sweepOrphans = false } = {}) {
       if (typeof predicate !== 'function' || !memoryCache) {
-        return { removed: 0 };
+        return { removed: 0, stripped: 0, removedOrphanedSidecars: 0 };
       }
 
-      const keysToRemove = [];
+      const keysToDelete = [];
+      const keysToStrip = [];
       for (const [key, entry] of Object.entries(memoryCache)) {
-        if (predicate({ key, entry })) {
-          keysToRemove.push(key);
+        const action = predicate({ key, entry });
+        if (action === 'strip') {
+          keysToStrip.push(key);
+        } else if (action === true || action === 'delete') {
+          keysToDelete.push(key);
         }
       }
 
       let removed = 0;
-      for (const key of keysToRemove) {
+      for (const key of keysToDelete) {
         const prevSidecars = getEntrySidecarFiles(memoryCache[key]);
         delete memoryCache[key];
         for (const file of prevSidecars) {
@@ -304,11 +350,22 @@ export function createFileCacheStore(
         removed += 1;
       }
 
-      if (removed > 0) {
+      let stripped = 0;
+      for (const key of keysToStrip) {
+        if (await stripEntryPayloads(sidecarDir, memoryCache[key])) {
+          stripped += 1;
+        }
+      }
+
+      if (removed > 0 || stripped > 0) {
         dirty = true;
       }
 
-      return { removed };
+      const removedOrphanedSidecars = sweepOrphans
+        ? await sweepOrphanedSidecars(sidecarDir, memoryCache)
+        : 0;
+
+      return { removed, stripped, removedOrphanedSidecars };
     },
     async flush() {
       await flushIndex();

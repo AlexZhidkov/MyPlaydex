@@ -3422,4 +3422,98 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
     assert.equal(placesEv3003.venue.google_place_id, 'ChIJ_rac_arena');
     assert.equal(placesEv3003.needs_review, false);
   });
+
+  it('runFacebookSync prunes expired event details, strips expired organizer bodies while preserving fetchedAt stubs, keeps checkpoints/fresh entries, and sweeps orphan sidecars', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-fb-prune-'));
+    const cachePath = path.join(tmpDir, 'facebook-sync-cache.json');
+    const sidecarDir = `${cachePath}.d`;
+    const now = new Date('2026-12-21T10:00:00.000Z');
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+    const largeBody = '<html>' + 'X'.repeat(10 * 1024) + '</html>';
+
+    const expiredEventKey = 'https://www.facebook.com/events/111111111';
+    const freshEventKey = 'https://www.facebook.com/events/222222222';
+    const expiredOrgKey = 'https://www.facebook.com/expiredclub/events';
+    const freshOrgKey = 'https://www.facebook.com/freshclub/events';
+    const checkpointKey = 'drip_checkpoint|https://www.facebook.com/expiredclub/events';
+
+    try {
+      const cacheStore = createFileCacheStore(cachePath, { flushEvery: 25 });
+      await cacheStore.write(expiredEventKey, {
+        url: expiredEventKey,
+        fetchedAt: new Date(now.getTime() - 15 * dayMs).toISOString(),
+        body: largeBody
+      });
+      await cacheStore.write(freshEventKey, {
+        url: freshEventKey,
+        fetchedAt: new Date(now.getTime() - 3 * dayMs).toISOString(),
+        body: largeBody
+      });
+      await cacheStore.write(expiredOrgKey, {
+        url: expiredOrgKey,
+        fetchedAt: new Date(now.getTime() - 50 * hourMs).toISOString(),
+        body: largeBody
+      });
+      await cacheStore.write(freshOrgKey, {
+        url: freshOrgKey,
+        fetchedAt: new Date(now.getTime() - 12 * hourMs).toISOString(),
+        body: largeBody
+      });
+      await cacheStore.write(checkpointKey, {
+        url: expiredOrgKey,
+        lastCheckedAt: new Date(now.getTime() - 20 * dayMs).toISOString(),
+        lastOutcome: 'zero_valid',
+        consecutiveZeroValid: 3,
+        cooldownUntil: new Date(now.getTime() + 5 * dayMs).toISOString(),
+        retired: false
+      });
+      await cacheStore.flush();
+
+      const orphanPath = path.join(sidecarDir, 'orphan.body.gz');
+      await fs.writeFile(orphanPath, 'orphan');
+
+      const adapter = {
+        getOrganizers: async () => [],
+        getVenues: async () => [],
+        batchUpsertActivities: async () => ({ upserted: 0 }),
+        batchUpsertVenues: async () => ({ upserted: 0 })
+      };
+
+      await runFacebookSync({
+        adapter,
+        fetchFn: async () => {
+          throw new Error('Unexpected live fetch');
+        },
+        cacheStore,
+        options: {
+          url: freshOrgKey,
+          now,
+          dryRun: false
+        },
+        logger: { log: () => {}, warn: () => {} }
+      });
+
+      const reloaded = createFileCacheStore(cachePath);
+      assert.equal(await reloaded.readMeta(expiredEventKey), null);
+      assert.ok((await reloaded.readMeta(freshEventKey))?.bodyFile);
+
+      const expiredOrgMeta = await reloaded.readMeta(expiredOrgKey);
+      assert.ok(expiredOrgMeta, 'Expired organizer metadata stub must be preserved for oldest-first rotation');
+      assert.equal(expiredOrgMeta.fetchedAt, new Date(now.getTime() - 50 * hourMs).toISOString());
+      assert.equal(expiredOrgMeta.body, undefined);
+      assert.equal(expiredOrgMeta.bodyFile, undefined);
+
+      assert.ok((await reloaded.readMeta(freshOrgKey))?.bodyFile);
+
+      const checkpointMeta = await reloaded.readMeta(checkpointKey);
+      assert.ok(checkpointMeta, 'drip_checkpoint entry must be preserved');
+      assert.equal(checkpointMeta.consecutiveZeroValid, 3);
+
+      const sidecars = await fs.readdir(sidecarDir);
+      assert.equal(sidecars.length, 2, 'Only fresh event and fresh organizer sidecars should remain');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

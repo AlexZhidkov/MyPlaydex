@@ -302,6 +302,29 @@ function isFacebookCacheExpired(cached, canonicalUrl, now) {
   return (nowMs - fetchedAtMs) > ttlMs;
 }
 
+function classifyFacebookCacheEntryForPrune(key, entry, nowMs) {
+  if (key.startsWith(TARGET_CHECKPOINT_PREFIX)) {
+    return false;
+  }
+  if (!entry || typeof entry !== 'object' || !entry.fetchedAt) {
+    return false;
+  }
+  const fetchedAtMs = Date.parse(entry.fetchedAt);
+  if (!Number.isFinite(fetchedAtMs) || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  if (!isFacebookCacheExpired(entry, key, new Date(nowMs))) {
+    return false;
+  }
+  if (isNegativeCachedEntry(entry) || isCometNonEntityCachedEntry(entry)) {
+    return 'strip';
+  }
+  if (extractFacebookEventIdFromUrl(key)) {
+    return 'delete';
+  }
+  return 'strip';
+}
+
 class RateLimitedError extends Error {
   constructor(message) {
     super(message);
@@ -1014,6 +1037,16 @@ export async function runFacebookSync({
     if (!dryRun && clearedOrganizerIds.length > 0 && adapter?.batchClearOrganizerFacebook) {
       const clearRes = await adapter.batchClearOrganizerFacebook(clearedOrganizerIds);
       clearedTargets = clearRes?.updated ?? clearedOrganizerIds.length;
+    }
+    if (typeof cacheStore?.prune === 'function') {
+      try {
+        await cacheStore.prune(
+          ({ key, entry }) => classifyFacebookCacheEntryForPrune(key, entry, now.getTime()),
+          { sweepOrphans: true }
+        );
+      } catch (err) {
+        logger?.warn?.(`[Facebook Sync] Cache prune failed: ${err.message}`);
+      }
     }
     await cacheStore?.flush?.();
     await committer.flush();
