@@ -6,6 +6,7 @@
  */
 
 import { decodeHtmlEntities } from './crawlers/html-utils.js';
+import { isExcludedFixturePortalHost } from './excluded-sources.js';
 
 export const DEFAULT_DIRECTORY_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 const DIRECTORY_HARVEST_QUEUE_KEY = 'tier2_harvested_domains';
@@ -162,6 +163,9 @@ function deriveNameFromHost(host) {
 function isExcludedHost(host, directoryHost) {
   if (!host) return true;
   if (directoryHost && matchesDomainSuffix(host, directoryHost)) {
+    return true;
+  }
+  if (isExcludedFixturePortalHost(host)) {
     return true;
   }
   if (SOCIAL_PLATFORM_SUFFIXES.some(suffix => matchesDomainSuffix(host, suffix))) {

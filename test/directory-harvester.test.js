@@ -49,6 +49,9 @@ describe('Directory Harvester (Issue #55)', () => {
           <li><a href="https://www.stirling.wa.gov.au/parks">Stirling Parks</a></li>
           <li><a href="https://kidsport.dlgsc.wa.gov.au/find-a-club/">DLGSC KidSport</a></li>
           <li><a href="https://www.mycommunitydirectory.com.au/perth">My Community Directory</a></li>
+          <li><a href="https://indoorbeach.spawtz.com/External/Fixtures">Spawtz Fixtures</a></li>
+          <li><a href="https://www.playhq.com/basketball-wa/org/perth">PlayHQ</a></li>
+          <li><a href="https://myclub.revolutionise.com.au/events">Hybrid Revolutionise Club</a></li>
           <li><a href="mailto:info@perthrowing.org.au">Email Us</a></li>
           <li><a href="/local-relative-link">Relative</a></li>
         </ul>
@@ -81,6 +84,11 @@ describe('Directory Harvester (Issue #55)', () => {
           host: 'scarboroughsurf.com.au',
           websiteUrl: 'https://scarboroughsurf.com.au/',
           organizerName: 'Scarborough Surf Life Saving'
+        },
+        {
+          host: 'myclub.revolutionise.com.au',
+          websiteUrl: 'https://myclub.revolutionise.com.au/',
+          organizerName: 'Hybrid Revolutionise Club'
         },
         {
           host: 'northbeachtennis.org.au',

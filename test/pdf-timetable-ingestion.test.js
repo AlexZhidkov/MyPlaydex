@@ -27,6 +27,9 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
     assert.equal(isPdfUrl('https://example.wa.gov.au/events'), false);
     assert.equal(isTimetablePdfUrl('https://example.wa.gov.au/wp-content/uploads/2026/11/group-fitness-timetable.pdf'), true);
     assert.equal(isTimetablePdfUrl('https://example.wa.gov.au/docs/annual-report-2026.pdf'), false);
+    assert.equal(isTimetablePdfUrl('https://example.wa.gov.au/docs/summer-fixtures-2027.pdf'), false);
+    assert.equal(isTimetablePdfUrl('https://example.wa.gov.au/docs/division-ladder.pdf'), false);
+    assert.equal(isTimetablePdfUrl('https://indoorbeach.spawtz.com/docs/timetable.pdf'), false);
 
     const baseUrl = 'https://www.bayswaterwaves.wa.gov.au/';
     const mapLinks = [

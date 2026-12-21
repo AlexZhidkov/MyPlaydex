@@ -96,7 +96,7 @@ function normalizeSourceReference(ref = {}) {
  * @param {object} [activity={}]
  * @returns {Array<object>}
  */
-function extractSourceReferences(activity = {}) {
+export function extractSourceReferences(activity = {}) {
   const byKey = new Map();
   const existingSources = Array.isArray(activity.sources) ? activity.sources : [];
 

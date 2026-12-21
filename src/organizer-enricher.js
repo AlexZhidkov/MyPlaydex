@@ -8,6 +8,7 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { withCliRuntime } from './cli-runtime.js';
+import { isExcludedFixturePortalHost } from './excluded-sources.js';
 import { DEFAULT_FACEBOOK_CACHE_PATH, isCachedFacebookNonEntity } from './facebook-sync.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
@@ -339,7 +340,7 @@ async function resolveEnrichmentTarget(org, { force = false, facebookCacheStore 
   }
 
   const websiteUrl = normalizeEligibleWebsiteUrl(org.website);
-  if (!websiteUrl) {
+  if (!websiteUrl || isExcludedFixturePortalHost(websiteUrl)) {
     return null;
   }
 

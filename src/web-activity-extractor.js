@@ -14,6 +14,7 @@ import {
   resolvePerthCoordinates
 } from './crawlers/eventbrite-parser.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
+import { isExcludedFixtureUrl } from './excluded-sources.js';
 import { CANONICAL_CATEGORIES, normalizeSport, parseSchedule } from './sanitizer.js';
 
 export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
@@ -72,6 +73,7 @@ export const ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION = [
   '- When the page includes a direct ticketing or booking checkout URL for an Activity (e.g. Ticketek, Ticketmaster, Moshtix, Eventbrite, Humanitix, Oztix, TryBooking), set ticket_url to that exact URL; otherwise set ticket_url to null.',
   '- When an index listing links to a show detail page without a direct ticketing URL, set detail_url to that show detail URL; otherwise set detail_url to null.',
   '- Mark is_noise: true (or omit) for AGMs, committee notices, job ads, volunteer recruitment, generic "contact us for private lessons" enquiries, or news articles without a scheduled session.',
+  '- Mark is_noise: true (or omit) for league match fixtures, division draws, ladders, standings, results, and team-vs-team round schedules (e.g. "Monday Mixed 6-A-Side Summer 2027 Div A", "Round 4: Team A vs Team B"), while still extracting high-level recurring social or competition sessions (e.g. "Mixed 6-A-Side Volleyball" on Mondays at 18:00).',
   '- Set confidence to "high", "medium", or "low" based on how clearly the schedule and venue are stated.'
 ].join('\n');
 
@@ -396,6 +398,9 @@ export function resolvePreferredActivityUrl(ticketUrl, scrapedUrl) {
   try {
     const parsed = new URL(candidate);
     if ((parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.hostname.includes('.')) {
+      if (isExcludedFixtureUrl(parsed.href)) {
+        return scrapedUrl;
+      }
       return parsed.href;
     }
   } catch {
@@ -444,7 +449,7 @@ export function filterAndNormalizeGeminiActivities(
   rawItems = [],
   { scrapedUrl, organizer = null, source = DEFAULT_WEBSITE_SOURCE, now = new Date() } = {}
 ) {
-  if (!Array.isArray(rawItems) || !scrapedUrl) {
+  if (!Array.isArray(rawItems) || !scrapedUrl || isExcludedFixtureUrl(scrapedUrl)) {
     return [];
   }
 
@@ -770,7 +775,7 @@ export function extractJsonLdWebsiteActivities(html = '', {
   pickOutboundUrl = null,
   now = new Date()
 } = {}) {
-  if (!html || typeof html !== 'string' || !scrapedUrl) {
+  if (!html || typeof html !== 'string' || !scrapedUrl || isExcludedFixtureUrl(scrapedUrl)) {
     return [];
   }
 

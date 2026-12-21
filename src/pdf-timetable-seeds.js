@@ -4,6 +4,8 @@
  * and PDF URL classification/scoring helpers for `/v2/map` discovery.
  */
 
+import { isExcludedFixtureUrl } from './excluded-sources.js';
+
 export const DEFAULT_PDF_SCRAPE_TIMEOUT_MS = 60000;
 
 export const DEFAULT_PDF_TIMETABLE_SEEDS = Object.freeze([
@@ -65,8 +67,8 @@ export const DEFAULT_PDF_TIMETABLE_SEEDS = Object.freeze([
   }
 ]);
 
-const TIMETABLE_PDF_KEYWORD_REGEX = /(?:timetable|schedule|classes|sessions|program|programme|fitness|aquatic|pool|swim|fixtures|events|calendar|whats-on|whatson|activities)/i;
-const NOISE_PDF_KEYWORD_REGEX = /(?:privacy|policy|terms|conditions|annual[-_ ]report|agm|minutes|constitution|bylaw|code[-_ ]of[-_ ]conduct|waiver|membership[-_ ]form|application[-_ ]form|invoice|receipt|floor[-_ ]?plan|parking[-_ ]?map|site[-_ ]?map)/i;
+const TIMETABLE_PDF_KEYWORD_REGEX = /(?:timetable|schedule|classes|sessions|program|programme|fitness|aquatic|pool|swim|events|calendar|whats-on|whatson|activities)/i;
+const NOISE_PDF_KEYWORD_REGEX = /(?:privacy|policy|terms|conditions|annual[-_ ]report|agm|minutes|constitution|bylaw|code[-_ ]of[-_ ]conduct|waiver|membership[-_ ]form|application[-_ ]form|invoice|receipt|floor[-_ ]?plan|parking[-_ ]?map|site[-_ ]?map|fixtures?|ladders?|draws?|standings|results|match[-_ ]?centre|scores)/i;
 
 /**
  * Checks whether a URL's pathname points to a `.pdf` document.
@@ -109,6 +111,10 @@ function extractPdfLowerPath(rawOrParsedUrl) {
  * @returns {boolean}
  */
 export function isTimetablePdfUrl(rawUrl) {
+  const urlString = typeof rawUrl === 'string' ? rawUrl : rawUrl?.href;
+  if (isExcludedFixtureUrl(urlString)) {
+    return false;
+  }
   const lowerPath = extractPdfLowerPath(rawUrl);
   if (!lowerPath || NOISE_PDF_KEYWORD_REGEX.test(lowerPath)) {
     return false;

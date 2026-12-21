@@ -101,6 +101,8 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       'https://www.perthclub.org.au/classes',
       'https://www.perthclub.org.au/sessions',
       'https://www.perthclub.org.au/fixtures',
+      'https://www.perthclub.org.au/ladders',
+      'https://www.perthclub.org.au/draws',
       'https://www.perthclub.org.au/docs/spring-timetable.pdf',
       'https://www.perthclub.org.au/events#top',
       'https://other-domain.com/events'
@@ -110,7 +112,15 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(filtered5.length, 5);
     assert.ok(filtered5.every(u => u.includes('perthclub.org.au')));
     assert.ok(!filtered5.some(u => u.includes('/about') || u.includes('/contact')));
+    assert.ok(!filtered5.some(u => u.includes('/fixtures') || u.includes('/ladders') || u.includes('/draws')));
     assert.ok(!filtered5.some(u => u.includes('other-domain.com')));
+
+    const excludedBaseFallback = filterCandidateUrls(
+      ['https://indoorbeach.spawtz.com/External/Fixtures'],
+      'https://indoorbeach.spawtz.com/External/Fixtures',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(excludedBaseFallback, []);
 
     const filtered3 = filterCandidateUrls(links, baseUrl, { maxUrls: 3 });
     assert.equal(filtered3.length, 3);
@@ -641,10 +651,12 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       { id: 'org_cred', name: 'Email As URL', website: 'https://paul.hempsall@oss.wa.gov.au/' },
       { id: 'org_a_socks_fail', name: 'Socks Fail', website: 'https://dead-socks.org.au/' },
       { id: 'org_b_timeout_fail', name: 'Timeout Fail', website: 'https://flaky-timeout.org.au/' },
-      { id: 'org_c_healthy', name: 'Healthy Club', website: 'https://healthy-club.org.au/' }
+      { id: 'org_c_healthy', name: 'Healthy Club', website: 'https://healthy-club.org.au/' },
+      { id: 'org_fixture_portal', name: 'Fixture Portal', website: 'https://indoorbeach.spawtz.com/External/Fixtures' }
     ];
 
-    // Skip list excludes org_dead_list by default, but allows explicit --organizer or --force
+    // Skip list excludes org_dead_list by default, but allows explicit --organizer or --force.
+    // Excluded fixture portals stay skipped even under --force (only explicit --organizer overrides).
     const defaultTargets = await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now });
     assert.deepEqual(
       defaultTargets.map(t => t.organizer.id),
@@ -653,6 +665,15 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
 
     const forcedTargets = await selectDripOrganizerTargets({ organizersCatalog: organizers, cacheStore, now, force: true });
     assert.ok(forcedTargets.some(t => t.organizer.id === 'org_dead_list'));
+    assert.ok(!forcedTargets.some(t => t.organizer.id === 'org_fixture_portal'));
+
+    const explicitOrgTargets = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      cacheStore,
+      now,
+      organizerId: 'org_fixture_portal'
+    });
+    assert.deepEqual(explicitOrgTargets.map(t => t.organizer.id), ['org_fixture_portal']);
 
     const explicitTargets = await selectDripOrganizerTargets({
       organizersCatalog: organizers,

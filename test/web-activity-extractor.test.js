@@ -138,6 +138,16 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
         confidence: 'high'
       },
       {
+        title: 'Mixed 6-A-Side Volleyball',
+        category: 'sports',
+        weekday: 'Monday',
+        start_time: '18:00',
+        venue_name: 'Canning Vale Indoor Beach Volleyball',
+        ticket_url: 'https://indoorbeach.spawtz.com/External/Fixtures',
+        is_noise: false,
+        confidence: 'high'
+      },
+      {
         title: 'New Year Eve Fireworks',
         category: 'community',
         start_date: '2026-12-31',
@@ -155,7 +165,7 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
       now
     });
 
-    assert.equal(normalized.length, 4);
+    assert.equal(normalized.length, 5);
 
     const expectedFirstId = buildDeterministicSourceId(venuePageUrl, 'Perth Scorchers vs Melbourne Stars', '2026-12-20T16:15');
     assert.equal(normalized[0].source, 'venue_website');
@@ -181,6 +191,14 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     assert.equal(normalized[2].source_url, venuePageUrl);
     assert.equal(normalized[2].raw_source_url, venuePageUrl);
     assert.equal(normalized[3].source_url, venuePageUrl);
+    assert.equal(normalized[4].source_url, venuePageUrl);
+
+    const excludedPageResult = filterAndNormalizeGeminiActivities(rawItems, {
+      scrapedUrl: 'https://indoorbeach.spawtz.com/External/Fixtures',
+      source: 'organizer_website',
+      now
+    });
+    assert.deepEqual(excludedPageResult, []);
 
     const forwardedCalls = [];
     const mockGeminiClient = {

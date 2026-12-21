@@ -192,6 +192,12 @@ test('Seam 3: runOrganizerEnricher filters eligible Organizers, isolates HTTP er
       contact: { email: null, phone: null, facebook: null }
     },
     {
+      id: 'org_fixture_portal',
+      name: 'Spawtz Fixtures Portal',
+      website: 'https://indoorbeach.spawtz.com/External/Fixtures',
+      contact: { email: null, phone: null, facebook: null }
+    },
+    {
       id: 'org_no_website',
       name: 'No Website Club',
       website: null,

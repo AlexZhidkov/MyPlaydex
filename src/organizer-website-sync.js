@@ -40,6 +40,10 @@ export {
 };
 import { createFileCacheStore } from './file-cache.js';
 import {
+  isExcludedFixturePortalHost,
+  isExcludedFixtureUrl
+} from './excluded-sources.js';
+import {
   createFirecrawlClientFromEnv,
   isFirecrawlHealthOk,
   isHardDeadDomainError,
@@ -137,7 +141,6 @@ const HIGH_SIGNAL_KEYWORDS = [
   '/schedule',
   '/classes',
   '/sessions',
-  '/fixtures',
   '/training',
   '/programs',
   '/programmes',
@@ -274,6 +277,9 @@ function normalizeHost(hostname = '') {
 }
 
 function scoreCandidateUrl(parsedUrl) {
+  if (isExcludedFixtureUrl(parsedUrl.href)) {
+    return null;
+  }
   if (parsedUrl.pathname.toLowerCase().endsWith('.pdf')) {
     return scorePdfCandidateUrl(parsedUrl);
   }
@@ -342,7 +348,10 @@ export function filterCandidateUrls(
   }
 
   if (scoredByUrl.size === 0) {
-    return fallbackToBase ? [normalizedBase] : [];
+    if (!fallbackToBase || isExcludedFixtureUrl(normalizedBase)) {
+      return [];
+    }
+    return [normalizedBase];
   }
 
   return Array.from(scoredByUrl.entries())
@@ -669,6 +678,7 @@ export async function selectDripOrganizerTargets({
 
     const websiteUrl = normalizeWebsiteUrl(org.website);
     if (!websiteUrl) continue;
+    if (!organizerId && isExcludedFixturePortalHost(websiteUrl)) continue;
     if (!force && !organizerId && isSkippedOrganizerDomain(websiteUrl, skipDomains)) continue;
 
     const host = normalizeDomainHost(websiteUrl);
@@ -728,6 +738,7 @@ export async function selectDripOrganizerTargets({
     for (const seed of Array.isArray(pdfTimetableSeeds) ? pdfTimetableSeeds : []) {
       const seedUrl = normalizeWebsiteUrl(seed?.url);
       if (!seedUrl || seenUrls.has(seedUrl)) continue;
+      if (isExcludedFixtureUrl(seedUrl)) continue;
       if (!force && isSkippedOrganizerDomain(seedUrl, skipDomains)) continue;
 
       const backoff = await readDripTargetBackoffState({
@@ -772,6 +783,7 @@ export async function selectDripOrganizerTargets({
       const websiteUrl = normalizeWebsiteUrl(harvested?.websiteUrl);
       const host = normalizeDomainHost(websiteUrl);
       if (!websiteUrl || !host) continue;
+      if (isExcludedFixturePortalHost(websiteUrl)) continue;
       if (!force && isSkippedOrganizerDomain(websiteUrl, skipDomains)) continue;
       if (knownOrganizerHosts.has(host) || seenHosts.has(host)) continue;
 
