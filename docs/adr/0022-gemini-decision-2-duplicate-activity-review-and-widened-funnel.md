@@ -16,8 +16,8 @@ Supersedes [ADR 0017](0017-llm-duplicate-activity-review.md)'s `gemini-3.1-flash
   - Adds **Widened Fallback/2 km** candidates: pairs where either side uses a fallback `Venue` pin or non-fallback coordinates are `<= 2 km` apart, with `jaccard >= 0.45` or `allSmallerContained`. In the 7,864-Activity catalog, this surfaced 1,261 pairs with ~27.5% real missed duplicates (~250–340 projected merges).
 - **Decisions API Evaluation & Asymmetric Thresholds (`src/duplicate-activity-reviewer.js`)**:
   - Sends single-pair `POST /v1beta/decisions` requests (bounded concurrency) containing pre-computed deterministic comparison signals (date/weekday match, time delta, canonical `Venue`/distance/fallback flags, `Organizer` match, title Jaccard) plus summarized fields, evaluating a single `noul` (yes/no) question: `is_duplicate`.
-  - **Auto-merge (`duplicate`)**: `P(is_duplicate) >= 0.80`.
+  - **Auto-merge (`duplicate`)**: `P(is_duplicate) >= 0.75`.
   - **Auto-distinct (`distinct`)**: `P(is_duplicate) <= 0.20` (writes symmetric `not_duplicate_of`).
-  - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.80` (applied to both classic and widened pairs).
+  - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.75` (applied to both classic and widened pairs).
 - **Structured Rationale Replacing Free-Text `reason`**:
   - Because `gemini-decision-2` generates 0 output tokens, `duplicate_review.reason` stores a deterministic signal summary (e.g., `76% duplicate · same Venue · 0m apart · different Organizer`) alongside `confidence` (`high`/`medium`/`low` or numeric probability) for `/admin` and CLI logs.

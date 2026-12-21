@@ -140,7 +140,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
       created_at: '2026-10-07T00:00:00.000Z'
     });
 
-    // Uncertain pair (0.20 < P(duplicate) < 0.80) stays flagged for /admin
+    // Uncertain pair (0.20 < P(duplicate) < 0.75) stays flagged for /admin
     const lowA = makeActivity({
       id: 'eb_low_a',
       source: 'eventbrite',
@@ -175,7 +175,7 @@ describe('Activity deduplication + Decision 2 borderline review (deduplicateCata
       if (input.includes('Wednesday Morning Yoga')) {
         return { pDuplicate: 0.05 };
       }
-      // Uncertain P(duplicate) (0.20 < P(dup) < 0.80) -> escalated to /admin
+      // Uncertain P(duplicate) (0.20 < P(dup) < 0.75) -> escalated to /admin
       return { pDuplicate: 0.55 };
     });
 
@@ -519,7 +519,7 @@ describe('Ingestion deduplication + Decision 2 review (deduplicateAndReviewInges
     assert.equal(res.activitiesToUpsert[0].id, 'eb_older_incoming');
   });
 
-  it('keeps uncertain pairs (0.20 < P(dup) < 0.80) flagged with deterministic duplicate_review rationale', async () => {
+  it('keeps uncertain pairs (0.20 < P(dup) < 0.75) flagged with deterministic duplicate_review rationale', async () => {
     const existing = makeActivity({
       id: 'eb_uncertain_1',
       source: 'eventbrite',
@@ -750,7 +750,7 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.equal(updatedThird.review_reason, 'possible_duplicate');
   });
 
-  it('auto-merges solely at P(dup) >= 0.80 while escalating below threshold', async () => {
+  it('auto-merges solely at P(dup) >= 0.75 while escalating below threshold', async () => {
     const mergeA = makeActivity({
       id: 'org_merge_a',
       source: 'organizer_website',
@@ -815,12 +815,12 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
 
     const decisionClient = makeFakeDecisionClient(input => {
       if (input.includes('General Fencing Session')) {
-        return { pDuplicate: 0.82 };
-      }
-      if (input.includes('Thursday Evening Yoga')) {
         return { pDuplicate: 0.79 };
       }
-      return { pDuplicate: 0.80 };
+      if (input.includes('Thursday Evening Yoga')) {
+        return { pDuplicate: 0.74 };
+      }
+      return { pDuplicate: 0.75 };
     });
 
     const reviewed = await deduplicateCatalog({
@@ -878,7 +878,8 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.equal('source_url' in summary, false);
     assert.deepEqual(summary.venue, {
       name: 'Loftus Recreation Centre',
-      suburb: 'Leederville'
+      suburb: 'Leederville',
+      address: '99 Loftus St, Leederville'
     });
     assert.deepEqual(summary.organizer, {
       name: 'Perth Badminton'
@@ -902,7 +903,8 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
 
     assert.doesNotMatch(input, /Fallback Venue Pin/);
     assert.doesNotMatch(input, /act_url_a|act_url_b/);
-    assert.doesNotMatch(input, /venue_loftus|99 Loftus St/);
+    assert.doesNotMatch(input, /venue_loftus/);
+    assert.match(input, /99 Loftus St, Leederville/);
     assert.doesNotMatch(input, /org_perth_badminton/);
     assert.doesNotMatch(input, /\$15 per session/);
     assert.doesNotMatch(input, /"category"|"subcategory"|"cost"|"source"/);
@@ -910,6 +912,72 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
     assert.doesNotMatch(input, /Shared Normalized URL/);
     assert.doesNotMatch(input, /1841998640304789/);
     assert.doesNotMatch(input, /1748759550151585/);
+  });
+
+  it('includes Venue Name/Address Overlap signal for fallback-pin shorthand venue names', () => {
+    const tavern = makeActivity({
+      id: 'org_cobblers_a',
+      title: 'INXS by KICK - Mandurah',
+      venue: {
+        id: 'venue_cobblers_tavern',
+        name: 'Cobblers Tavern',
+        suburb: 'Falcon',
+        address: '101 Old Coast Rd, Falcon WA 6210'
+      }
+    });
+    const shorthand = makeActivity({
+      id: 'org_cobblers_b',
+      title: 'INXS by KICK - Mandurah',
+      venue: {
+        id: null,
+        name: 'Cobblers Falcon',
+        is_fallback: true
+      }
+    });
+
+    const overlapInput = buildDuplicateDecisionInput(
+      { activity: tavern, candidate: shorthand },
+      {
+        scheduleDateMatches: true,
+        timeDiffMinutes: 0,
+        sameCanonicalVenue: false,
+        distanceMeters: null,
+        fallbackA: false,
+        fallbackB: true,
+        sameOrg: false,
+        sharedUrl: false,
+        jaccard: 1,
+        allSmallerContained: true
+      }
+    );
+    assert.match(overlapInput, /Venue Distance: unknown \(fallback pin — one or both venues unresolved\)/);
+    assert.match(overlapInput, /Venue Name\/Address Overlap: yes/);
+
+    const distinctVenue = makeActivity({
+      id: 'org_other_b',
+      title: 'INXS by KICK - Mandurah',
+      venue: {
+        id: null,
+        name: 'Oceanic Bar Mandurah',
+        is_fallback: true
+      }
+    });
+    const noOverlapInput = buildDuplicateDecisionInput(
+      { activity: tavern, candidate: distinctVenue },
+      {
+        scheduleDateMatches: true,
+        timeDiffMinutes: 0,
+        sameCanonicalVenue: false,
+        distanceMeters: null,
+        fallbackA: false,
+        fallbackB: true,
+        sameOrg: false,
+        sharedUrl: false,
+        jaccard: 1,
+        allSmallerContained: true
+      }
+    );
+    assert.match(noOverlapInput, /Venue Name\/Address Overlap: no/);
   });
 
   it('derives schedule.weekday from day_of_week or start_date and preserves legacy weekday fallback', () => {

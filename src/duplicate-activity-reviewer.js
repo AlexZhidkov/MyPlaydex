@@ -7,11 +7,12 @@
  */
 
 import { DAY_NAMES, computeScheduleDayOfWeek, mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
+import { tokenizeNormalized } from './entity-matcher.js';
 import { DECISION_CIRCUIT_OPEN_CODE } from './gemini-decision-client.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
 export const DEFAULT_DUPLICATE_REVIEW_CONCURRENCY = 6;
-export const DEFAULT_DUPLICATE_MERGE_THRESHOLD = 0.80;
+export const DEFAULT_DUPLICATE_MERGE_THRESHOLD = 0.75;
 export const DEFAULT_DUPLICATE_DISTINCT_THRESHOLD = 0.20;
 
 export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
@@ -19,7 +20,7 @@ export const DUPLICATE_DECISION_QUESTIONS = Object.freeze({
     type: 'noul',
     instructions: [
       'Determine whether Activity A and Activity B represent the SAME real-world Activity session based ONLY on the provided fields and comparison signals.',
-      'Answer YES (duplicate) for: cross-source Listings of the same Activity (Eventbrite, Humanitix, Meetup, Facebook, council, Venue, Organizer website); same Activity listed under different Organizer records with identical/matching Venue and time; minor title, punctuation, or end-time wording variance at the same Venue; or a dated occurrence of the same weekly recurring Activity at the same Venue and time.',
+      'Answer YES (duplicate) for: cross-source Listings of the same Activity (Eventbrite, Humanitix, Meetup, Facebook, council, Venue, Organizer website); same Activity listed under different Organizer records with identical/matching Venue and time; shorthand Venue names pairing a brand name with a suburb matching the other Venue\'s name/suburb/address (e.g. "Cobblers Falcon" vs "Cobblers Tavern" located in Falcon) when title and time match; minor title, punctuation, or end-time wording variance at the same Venue; or a dated occurrence of the same weekly recurring Activity at the same Venue and time.',
       'Answer NO (distinct) for: different Venues, branches, campuses, or suburbs even with the same title/Organizer; different skill levels (Beginner vs Intermediate/Advanced); different age groups (Kids/Juniors vs Adults/Seniors); different gender divisions (Men vs Women vs Mixed); concurrent multi-room, multi-court, or separate-class sessions at the same Venue; or distinct dates of a series.'
     ].join(' '),
     criteria: {
@@ -85,7 +86,8 @@ export function summarizeActivityForDuplicateReview(activity = {}) {
     venue: activity.venue
       ? {
           name: activity.venue.name,
-          suburb: activity.venue.suburb
+          suburb: activity.venue.suburb,
+          address: activity.venue.address
         }
       : undefined,
     organizer: activity.organizer
@@ -101,15 +103,33 @@ export function buildDuplicatePairId(activityId, candidateId) {
   return `${activityId}::${candidateId}`;
 }
 
+function hasVenueNameLocationOverlap(venueA = {}, venueB = {}) {
+  const isCovered = (source, target) => {
+    const srcNameTokens = tokenizeNormalized(source?.name || '');
+    if (srcNameTokens.length === 0) return false;
+    const tgtNameTokens = new Set(tokenizeNormalized(target?.name || ''));
+    if (!srcNameTokens.some(token => tgtNameTokens.has(token))) return false;
+    const tgtFullText = [target?.name, target?.suburb, target?.address].filter(Boolean).join(' ');
+    const tgtFullTokens = new Set(tokenizeNormalized(tgtFullText));
+    return srcNameTokens.every(token => tgtFullTokens.has(token));
+  };
+  return isCovered(venueA, venueB) || isCovered(venueB, venueA);
+}
+
 export function buildDuplicateDecisionInput(pair, signals) {
   const sumA = summarizeActivityForDuplicateReview(pair.activity);
   const sumB = summarizeActivityForDuplicateReview(pair.candidate);
+
+  const venueOverlap = !signals.sameCanonicalVenue && hasVenueNameLocationOverlap(pair.activity?.venue, pair.candidate?.venue);
 
   const signalLines = [
     `Date/Weekday Match: ${signals.scheduleDateMatches ? 'yes' : 'no'}`,
     `Start Time Diff: ${signals.timeDiffMinutes !== null ? `${signals.timeDiffMinutes} minutes` : 'unknown (one or both missing start_time)'}`,
     `Same Canonical Venue: ${signals.sameCanonicalVenue ? 'yes' : 'no'}`,
-    `Venue Distance: ${signals.distanceMeters !== null ? `${signals.distanceMeters}m` : 'unknown (fallback pin)'}`,
+    `Venue Distance: ${signals.distanceMeters !== null ? `${signals.distanceMeters}m` : 'unknown (fallback pin — one or both venues unresolved)'}`,
+    ...(!signals.sameCanonicalVenue && signals.distanceMeters === null
+      ? [`Venue Name/Address Overlap: ${venueOverlap ? 'yes (one venue name tokens are covered by the other venue name/suburb/address)' : 'no'}`]
+      : []),
     `Same Canonical Organizer: ${signals.sameOrg ? 'yes' : 'no'}`,
     `Title Token Jaccard: ${signals.jaccard}${signals.allSmallerContained ? ' (smaller title contained in larger)' : ''}`
   ];
