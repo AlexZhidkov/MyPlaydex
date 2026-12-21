@@ -1116,6 +1116,7 @@ export async function runOrganizerWebsiteSync({
   let extractedCount = 0;
   const validActivities = [];
   const cleanUrlSourceKeys = new Map();
+  const pendingDomainCheckpoints = [];
   const webExtractor = createWebActivityExtractor({
     geminiClient,
     cacheStore,
@@ -1292,18 +1293,21 @@ export async function runOrganizerWebsiteSync({
           `[Organizer Website Sync] Skipping 30-day zero-yield checkpoint for ${target.websiteUrl} due to ${domainHadLlmFailure ? 'LLM extraction failure' : 'LLM circuit breaker'}.`
         );
       } else if (!dryRun && cacheStore) {
-        await cacheStore.write(checkpointKeyForWebsite(target.websiteUrl), {
-          organizerId: target.organizer.id,
-          organizerName: target.organizer.name,
-          isHarvestedDomain: Boolean(target.isHarvestedDomain),
-          websiteUrl: target.websiteUrl,
-          lastCrawledAt: now.toISOString(),
-          lastYieldCount: domainYield,
-          llmEnabled: llmEnabled && !domainHadLlmFailure && !domainSkippedLlmDueToCircuitBreaker,
-          lastFailedAt: null,
-          consecutiveFailures: 0,
-          lastError: null,
-          mappedUrls: candidateUrls
+        pendingDomainCheckpoints.push({
+          key: checkpointKeyForWebsite(target.websiteUrl),
+          value: {
+            organizerId: target.organizer.id,
+            organizerName: target.organizer.name,
+            isHarvestedDomain: Boolean(target.isHarvestedDomain),
+            websiteUrl: target.websiteUrl,
+            lastCrawledAt: now.toISOString(),
+            lastYieldCount: domainYield,
+            llmEnabled: llmEnabled && !domainHadLlmFailure && !domainSkippedLlmDueToCircuitBreaker,
+            lastFailedAt: null,
+            consecutiveFailures: 0,
+            lastError: null,
+            mappedUrls: candidateUrls
+          }
         });
       }
     }
@@ -1329,6 +1333,12 @@ export async function runOrganizerWebsiteSync({
     activities: validActivities,
     staleWeeklyCleanUrlSourceKeys: cleanUrlSourceKeys
   });
+  if (!dryRun && cacheStore && pendingDomainCheckpoints.length > 0) {
+    for (const cp of pendingDomainCheckpoints) {
+      await cacheStore.write(cp.key, cp.value);
+    }
+    await cacheStore.flush?.();
+  }
   const createdVenues = venueResolver.getCreatedVenues();
   const upsertedCount = commitResult.upserted;
   const upsertedVenuesCount = commitResult.upsertedVenues;

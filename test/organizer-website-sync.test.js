@@ -2879,4 +2879,101 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(summary.llmCalls, 0);
     assert.equal(geminiFetchCalls, 0);
   });
+
+  it('defers productive domain checkpoints until after committer.commit succeeds', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-org-commit-cp-'));
+    const cachePath = path.join(tmpDir, 'cache.json');
+    const now = new Date('2026-11-25T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_commit_guard', name: 'Commit Guard Club', website: 'https://commitguard.org.au' }
+    ];
+    const venues = [
+      { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+    ];
+    const firecrawlClient = {
+      async map(url) {
+        return { url, links: ['https://commitguard.org.au/events'], fromCache: false };
+      },
+      async scrape(url) {
+        return {
+          url,
+          html: `<script type="application/ld+json">${JSON.stringify({
+            '@type': 'Event',
+            name: 'Guard Club Run',
+            startDate: '2026-12-05T08:00:00',
+            location: {
+              '@type': 'Place',
+              name: 'Kings Park',
+              geo: { latitude: -31.9615, longitude: 115.8435 }
+            }
+          })}</script>`,
+          links: []
+        };
+      },
+      async flushCache() {}
+    };
+
+    try {
+      // 1. Failing batchUpsertActivities must NOT persist productive domain checkpoint
+      let flushCalls = 0;
+      const baseFailCache = createFileCacheStore(cachePath, { flushEvery: 10 });
+      const failCache = {
+        ...baseFailCache,
+        async flush() {
+          flushCalls += 1;
+          return baseFailCache.flush();
+        }
+      };
+      const failAdapter = createMemoryAdapter({ organizers, venues });
+      failAdapter.batchUpsertActivities = async () => {
+        throw new Error('simulated commit failure');
+      };
+
+      await assert.rejects(
+        () => runOrganizerWebsiteSync({
+          adapter: failAdapter,
+          firecrawlClient,
+          cacheStore: failCache,
+          dnsLookup: okDnsLookup,
+          options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
+          logger: { log() {}, warn() {}, error() {} }
+        }),
+        /simulated commit failure/
+      );
+
+      assert.equal(await failCache.read('drip_checkpoint|https://commitguard.org.au/'), null);
+      const reloadedAfterFail = createFileCacheStore(cachePath);
+      assert.equal(await reloadedAfterFail.read('drip_checkpoint|https://commitguard.org.au/'), null);
+
+      // 2. Succeeding commit writes and flushes the productive domain checkpoint
+      let successFlushCalls = 0;
+      const baseOkCache = createFileCacheStore(cachePath, { flushEvery: 10 });
+      const okCache = {
+        ...baseOkCache,
+        async flush() {
+          successFlushCalls += 1;
+          return baseOkCache.flush();
+        }
+      };
+      const okAdapter = createMemoryAdapter({ organizers, venues });
+      const summary = await runOrganizerWebsiteSync({
+        adapter: okAdapter,
+        firecrawlClient,
+        cacheStore: okCache,
+        dnsLookup: okDnsLookup,
+        options: { dryRun: false, maxDomains: 5, maxUrlsPerDomain: 3, now },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+
+      assert.equal(summary.upsertedCount, 1);
+      assert.ok(successFlushCalls >= 2, 'Expected flush after writing pending domain checkpoints');
+      const reloadedAfterOk = createFileCacheStore(cachePath);
+      const cp = await reloadedAfterOk.read('drip_checkpoint|https://commitguard.org.au/');
+      assert.ok(cp);
+      assert.equal(cp.lastYieldCount, 1);
+      assert.equal(cp.lastCrawledAt, now.toISOString());
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

@@ -540,6 +540,20 @@ export function createFirecrawlClient({
     },
 
     async flushCache() {
+      if (typeof cacheStore?.prune === 'function') {
+        const maxAgeMs = Math.max(cacheTtlMs, 14 * 24 * 60 * 60 * 1000);
+        const nowMs = nowFn();
+        await cacheStore.prune(({ entry }) => {
+          if (!entry || typeof entry !== 'object' || !entry.fetchedAt) {
+            return false;
+          }
+          const fetchedAtMs = Date.parse(entry.fetchedAt);
+          if (!Number.isFinite(fetchedAtMs)) {
+            return false;
+          }
+          return (nowMs - fetchedAtMs) > maxAgeMs;
+        });
+      }
       await cacheStore?.flush?.();
     }
   };

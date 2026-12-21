@@ -284,6 +284,7 @@ export function computeRetryDelayMs({ response, attempt, policy, nowMs }) {
  *
  * @param {object} params
  * @param {() => Promise<Response>} params.requestFn
+ * @param {(response: Response) => Promise<any>} [params.readBody]
  * @param {number} [params.maxRetries=2]
  * @param {number} [params.retryBaseDelayMs=2000]
  * @param {number} [params.maxRetryDelayMs=150000]
@@ -292,10 +293,11 @@ export function computeRetryDelayMs({ response, attempt, policy, nowMs }) {
  * @param {() => number} [params.randomFn=Math.random]
  * @param {Date | string | number | (() => Date)} [params.now]
  * @param {AbortSignal} [params.signal]
- * @returns {Promise<Response>}
+ * @returns {Promise<Response | { response: Response, body: any }>}
  */
 export async function fetchWithRetry({
   requestFn,
+  readBody,
   maxRetries = DEFAULT_MAX_RETRIES,
   retryBaseDelayMs = DEFAULT_RETRY_BASE_DELAY_MS,
   maxRetryDelayMs = DEFAULT_MAX_RETRY_DELAY_MS,
@@ -316,9 +318,17 @@ export async function fetchWithRetry({
     let response = null;
     try {
       response = await requestFn();
-      if (response.ok || !RETRYABLE_HTTP_STATUS_CODES.has(response.status) || attempt >= maxRetries) {
+      if (response.ok) {
+        if (typeof readBody === 'function') {
+          const body = await readBody(response);
+          return { response, body };
+        }
         return response;
       }
+      if (!RETRYABLE_HTTP_STATUS_CODES.has(response.status) || attempt >= maxRetries) {
+        return typeof readBody === 'function' ? { response, body: undefined } : response;
+      }
+      response.body?.cancel?.().catch(() => {});
     } catch (err) {
       if (signal?.aborted || attempt >= maxRetries) {
         throw err;

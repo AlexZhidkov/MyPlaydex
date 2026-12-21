@@ -1,8 +1,8 @@
 [Unit]
-Description=Run MyPlaydex Default Crawler Harness daily at 01:00 AWST
+Description=Run MyPlaydex Default Crawler Harness daily at 03:50 AWST
 
 [Timer]
-OnCalendar=*-*-* 01:00:00 Australia/Perth
+OnCalendar=*-*-* 03:50:00 Australia/Perth
 RandomizedDelaySec=10min
 Persistent=true
 

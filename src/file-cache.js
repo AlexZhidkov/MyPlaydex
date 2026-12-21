@@ -10,20 +10,36 @@ import { promisify } from 'node:util';
 import { gunzip, gzip } from 'node:zlib';
 
 const LARGE_CACHE_BODY_THRESHOLD = 65536;
+const SIDECAR_FIELDS = [
+  { field: 'body', fileField: 'bodyFile', ext: '.body.gz' },
+  { field: 'markdown', fileField: 'markdownFile', ext: '.markdown.gz' },
+  { field: 'html', fileField: 'htmlFile', ext: '.html.gz' }
+];
 const gzipAsync = promisify(gzip);
 const gunzipAsync = promisify(gunzip);
 
-function hashCacheKey(key) {
-  return `${createHash('sha256').update(String(key)).digest('hex')}.body.gz`;
+function hashCacheKey(key, ext = '.body.gz') {
+  return `${createHash('sha256').update(String(key)).digest('hex')}${ext}`;
 }
 
-function isLargeBodyEntry(val) {
-  return Boolean(
-    val &&
-    typeof val === 'object' &&
-    typeof val.body === 'string' &&
-    Buffer.byteLength(val.body, 'utf8') > LARGE_CACHE_BODY_THRESHOLD
-  );
+function isLargeString(value) {
+  return typeof value === 'string' && Buffer.byteLength(value, 'utf8') > LARGE_CACHE_BODY_THRESHOLD;
+}
+
+function hasLargeSidecarField(val) {
+  if (!val || typeof val !== 'object') return false;
+  return SIDECAR_FIELDS.some(({ field }) => isLargeString(val[field]));
+}
+
+function getEntrySidecarFiles(entry) {
+  const files = new Set();
+  if (!entry || typeof entry !== 'object') return files;
+  for (const { fileField } of SIDECAR_FIELDS) {
+    if (entry[fileField]) {
+      files.add(entry[fileField]);
+    }
+  }
+  return files;
 }
 
 async function writeSidecarBody(sidecarDir, bodyFile, body) {
@@ -51,8 +67,8 @@ async function removeSidecarFile(sidecarDir, bodyFile) {
 
 /**
  * Compacts a JSON file-backed cache store by removing entries matching `shouldRemove`
- * (plus orphaned sidecar files) and compressing any remaining uncompressed `.body`
- * sidecar files to `.body.gz`.
+ * (plus orphaned sidecar files) and compressing any remaining uncompressed sidecar files
+ * (`.body`, `.markdown`, `.html`) to `.gz`.
  *
  * @param {string} cachePath
  * @param {(ctx: { key: string, entry: object, body: string|null }) => boolean | Promise<boolean>} [shouldRemove]
@@ -83,6 +99,9 @@ export async function compactFileCache(cachePath, shouldRemove) {
         body = await readSidecarBody(sidecarDir, entry.bodyFile);
       } catch {
         delete index[key];
+        for (const file of getEntrySidecarFiles(entry)) {
+          await removeSidecarFile(sidecarDir, file);
+        }
         removed += 1;
         continue;
       }
@@ -90,21 +109,32 @@ export async function compactFileCache(cachePath, shouldRemove) {
 
     if (shouldRemove && await shouldRemove({ key, entry, body })) {
       delete index[key];
-      await removeSidecarFile(sidecarDir, entry?.bodyFile);
+      for (const file of getEntrySidecarFiles(entry)) {
+        await removeSidecarFile(sidecarDir, file);
+      }
       removed += 1;
       continue;
     }
 
-    if (entry?.bodyFile && !entry.bodyFile.endsWith('.gz') && typeof body === 'string') {
-      const gzFile = `${entry.bodyFile}.gz`;
-      await writeSidecarBody(sidecarDir, gzFile, body);
-      await removeSidecarFile(sidecarDir, entry.bodyFile);
-      entry.bodyFile = gzFile;
-      compressedSidecars += 1;
-    }
-
-    if (entry?.bodyFile) {
-      referencedSidecars.add(entry.bodyFile);
+    for (const { fileField } of SIDECAR_FIELDS) {
+      const sidecarFile = entry?.[fileField];
+      if (!sidecarFile) continue;
+      if (!sidecarFile.endsWith('.gz')) {
+        try {
+          const content = fileField === 'bodyFile' && typeof body === 'string'
+            ? body
+            : await readSidecarBody(sidecarDir, sidecarFile);
+          const gzFile = `${sidecarFile}.gz`;
+          await writeSidecarBody(sidecarDir, gzFile, content);
+          await removeSidecarFile(sidecarDir, sidecarFile);
+          entry[fileField] = gzFile;
+          compressedSidecars += 1;
+        } catch {
+          delete entry[fileField];
+          continue;
+        }
+      }
+      referencedSidecars.add(entry[fileField]);
     }
   }
 
@@ -120,18 +150,18 @@ export async function compactFileCache(cachePath, shouldRemove) {
     if (err.code !== 'ENOENT') throw err;
   }
 
-  await fs.writeFile(cachePath, JSON.stringify(index, null, 2), 'utf8');
+  await fs.writeFile(cachePath, JSON.stringify(index), 'utf8');
   return { total, removed, compressedSidecars, removedOrphanedSidecars, remaining: Object.keys(index).length };
 }
 
 /**
  * Creates a JSON file-backed checkpoint cache store keyed by suburb name or URL.
- * Large string `body` payloads (> 64 KB) are stored as gzip-compressed `.body.gz`
- * sidecar files under `${cachePath}.d/` so the main JSON index stays compact.
+ * Large string `body`, `markdown`, and `html` payloads (> 64 KB) are stored as
+ * gzip-compressed `.gz` sidecar files under `${cachePath}.d/` so the main JSON index stays compact.
  *
  * @param {string} [cachePath='.scratch/places-sync-cache.json']
  * @param {{ autoFlush?: boolean, flushEvery?: number }} [options={}]
- * @returns {{ read: (key: string) => Promise<object|null>, write: (key: string, val: object) => Promise<void>, delete: (key: string) => Promise<void>, flush: () => Promise<void> }}
+ * @returns {{ readMeta: (key: string) => Promise<object|null>, read: (key: string) => Promise<object|null>, write: (key: string, val: object) => Promise<void>, delete: (key: string) => Promise<void>, prune: (predicate: (ctx: { key: string, entry: object }) => boolean) => Promise<{ removed: number }>, flush: () => Promise<void> }}
  */
 export function createFileCacheStore(
   cachePath = path.resolve(process.cwd(), '.scratch/places-sync-cache.json'),
@@ -143,17 +173,23 @@ export function createFileCacheStore(
   const sidecarDir = `${cachePath}.d`;
   const effectiveFlushEvery = Number.isFinite(flushEvery) && flushEvery >= 1 ? Math.floor(flushEvery) : 1;
 
-  async function externalizeLargeBody(key, entry) {
-    const bodyFile = hashCacheKey(key);
-    await writeSidecarBody(sidecarDir, bodyFile, entry.body);
-    const { body: _omitted, ...rest } = entry;
-    return { ...rest, bodyFile };
+  async function externalizeLargeFields(key, entry) {
+    const next = { ...entry };
+    for (const { field, fileField, ext } of SIDECAR_FIELDS) {
+      if (isLargeString(next[field])) {
+        const fileName = hashCacheKey(key, ext);
+        await writeSidecarBody(sidecarDir, fileName, next[field]);
+        delete next[field];
+        next[fileField] = fileName;
+      }
+    }
+    return next;
   }
 
   async function flushIndex() {
     if (!dirty || !memoryCache) return;
     await fs.mkdir(path.dirname(cachePath), { recursive: true });
-    await fs.writeFile(cachePath, JSON.stringify(memoryCache, null, 2), 'utf8');
+    await fs.writeFile(cachePath, JSON.stringify(memoryCache), 'utf8');
     dirty = false;
     pendingWrites = 0;
   }
@@ -177,8 +213,8 @@ export function createFileCacheStore(
 
     let migrated = false;
     for (const [key, entry] of Object.entries(memoryCache)) {
-      if (isLargeBodyEntry(entry)) {
-        memoryCache[key] = await externalizeLargeBody(key, entry);
+      if (hasLargeSidecarField(entry)) {
+        memoryCache[key] = await externalizeLargeFields(key, entry);
         migrated = true;
       }
     }
@@ -201,31 +237,37 @@ export function createFileCacheStore(
       const data = await loadAll();
       const entry = data[key];
       if (!entry) return null;
-      if (entry && typeof entry === 'object' && entry.bodyFile && entry.body === undefined) {
-        try {
-          const body = await readSidecarBody(sidecarDir, entry.bodyFile);
-          return { ...entry, body };
-        } catch {
-          return null;
+      if (typeof entry !== 'object') return entry;
+
+      let hydrated = null;
+      for (const { field, fileField } of SIDECAR_FIELDS) {
+        if (entry[fileField] && entry[field] === undefined) {
+          try {
+            const content = await readSidecarBody(sidecarDir, entry[fileField]);
+            if (!hydrated) hydrated = { ...entry };
+            hydrated[field] = content;
+          } catch {
+            return null;
+          }
         }
       }
-      return entry;
+      return hydrated || entry;
     },
     async write(key, val) {
       const data = await loadAll();
-      const prevBodyFile = data[key]?.bodyFile;
-      let nextBodyFile = null;
+      const prevSidecars = getEntrySidecarFiles(data[key]);
 
-      if (isLargeBodyEntry(val)) {
-        const externalized = await externalizeLargeBody(key, val);
-        nextBodyFile = externalized.bodyFile;
-        data[key] = externalized;
+      if (hasLargeSidecarField(val)) {
+        data[key] = await externalizeLargeFields(key, val);
       } else {
         data[key] = val;
       }
 
-      if (prevBodyFile && prevBodyFile !== nextBodyFile) {
-        await removeSidecarFile(sidecarDir, prevBodyFile);
+      const nextSidecars = getEntrySidecarFiles(data[key]);
+      for (const prevFile of prevSidecars) {
+        if (!nextSidecars.has(prevFile)) {
+          await removeSidecarFile(sidecarDir, prevFile);
+        }
       }
 
       await markDirtyAndMaybeFlush();
@@ -233,12 +275,40 @@ export function createFileCacheStore(
     async delete(key) {
       const data = await loadAll();
       if (!(key in data)) return;
-      const prevBodyFile = data[key]?.bodyFile;
+      const prevSidecars = getEntrySidecarFiles(data[key]);
       delete data[key];
-      if (prevBodyFile) {
-        await removeSidecarFile(sidecarDir, prevBodyFile);
+      for (const file of prevSidecars) {
+        await removeSidecarFile(sidecarDir, file);
       }
       await markDirtyAndMaybeFlush();
+    },
+    async prune(predicate) {
+      if (typeof predicate !== 'function' || !memoryCache) {
+        return { removed: 0 };
+      }
+
+      const keysToRemove = [];
+      for (const [key, entry] of Object.entries(memoryCache)) {
+        if (predicate({ key, entry })) {
+          keysToRemove.push(key);
+        }
+      }
+
+      let removed = 0;
+      for (const key of keysToRemove) {
+        const prevSidecars = getEntrySidecarFiles(memoryCache[key]);
+        delete memoryCache[key];
+        for (const file of prevSidecars) {
+          await removeSidecarFile(sidecarDir, file);
+        }
+        removed += 1;
+      }
+
+      if (removed > 0) {
+        dirty = true;
+      }
+
+      return { removed };
     },
     async flush() {
       await flushIndex();

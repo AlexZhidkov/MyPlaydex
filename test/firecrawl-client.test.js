@@ -313,3 +313,106 @@ test('createFirecrawlClient rejects non-200 or non-HTML raw HTTP fallback respon
   assert.equal(isFirecrawlHealthOk({ ok: false }), false);
   assert.equal(isFirecrawlHealthOk({ status: 'healthy' }), true);
 });
+
+test('createFileCacheStore externalizes large markdown and html payloads to .gz sidecars and writes compact JSON', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-fc-sidecars-'));
+  const cachePath = path.join(tmpDir, 'firecrawl-cache.json');
+  const sidecarDir = `${cachePath}.d`;
+
+  try {
+    const store = createFileCacheStore(cachePath);
+    const largeBody = 'B'.repeat(70 * 1024);
+    const largeMarkdown = `# Big Page\n${'M'.repeat(70 * 1024)}`;
+    const largeHtml = `<html><body>${'H'.repeat(70 * 1024)}</body></html>`;
+
+    await store.write('scrape|html,markdown|full|https://big.example.com/', {
+      url: 'https://big.example.com/',
+      fetchedAt: '2026-11-25T10:00:00.000Z',
+      body: largeBody,
+      markdown: largeMarkdown,
+      html: largeHtml
+    });
+
+    const rawIndex = await fs.readFile(cachePath, 'utf8');
+    assert.ok(!rawIndex.includes('\n'), 'Expected compact JSON without newlines');
+    const parsedIndex = JSON.parse(rawIndex);
+    const meta = parsedIndex['scrape|html,markdown|full|https://big.example.com/'];
+    assert.equal(meta.body, undefined);
+    assert.equal(meta.markdown, undefined);
+    assert.equal(meta.html, undefined);
+    assert.match(meta.bodyFile, /\.body\.gz$/);
+    assert.match(meta.markdownFile, /\.markdown\.gz$/);
+    assert.match(meta.htmlFile, /\.html\.gz$/);
+
+    const filesBeforeOverwrite = await fs.readdir(sidecarDir);
+    assert.equal(filesBeforeOverwrite.length, 3);
+
+    // Reload from disk and verify transparent rehydration
+    const reloaded = createFileCacheStore(cachePath);
+    const hydrated = await reloaded.read('scrape|html,markdown|full|https://big.example.com/');
+    assert.equal(hydrated.body, largeBody);
+    assert.equal(hydrated.markdown, largeMarkdown);
+    assert.equal(hydrated.html, largeHtml);
+
+    // Overwriting with small inline fields cleans up old sidecars
+    await reloaded.write('scrape|html,markdown|full|https://big.example.com/', {
+      url: 'https://big.example.com/',
+      fetchedAt: '2026-11-26T10:00:00.000Z',
+      body: 'small',
+      markdown: 'small md'
+    });
+    const filesAfterOverwrite = await fs.readdir(sidecarDir);
+    assert.equal(filesAfterOverwrite.length, 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createFirecrawlClient flushCache prunes entries older than max(cacheTtlMs, 14d) while preserving fresh and checkpoint entries', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-fc-prune-'));
+  const cachePath = path.join(tmpDir, 'firecrawl-cache.json');
+  const sidecarDir = `${cachePath}.d`;
+  const dayMs = 24 * 60 * 60 * 1000;
+  const nowMs = Date.parse('2026-11-25T10:00:00.000Z');
+
+  try {
+    const cacheStore = createFileCacheStore(cachePath, { flushEvery: 10 });
+    const largeExpiredMd = 'E'.repeat(70 * 1024);
+
+    await cacheStore.write('scrape|expired', {
+      url: 'https://expired.example.com/',
+      fetchedAt: new Date(nowMs - 15 * dayMs).toISOString(),
+      markdown: largeExpiredMd
+    });
+    await cacheStore.write('scrape|fresh', {
+      url: 'https://fresh.example.com/',
+      fetchedAt: new Date(nowMs - 10 * dayMs).toISOString(),
+      markdown: 'fresh content'
+    });
+    await cacheStore.write('drip_checkpoint|https://venue.example.com/', {
+      lastCrawledAt: new Date(nowMs - 30 * dayMs).toISOString(),
+      lastYieldCount: 2
+    });
+
+    const client = createFirecrawlClient({
+      baseUrl: 'http://127.0.0.1:3002',
+      cacheStore,
+      cacheTtlMs: 7 * dayMs,
+      nowFn: () => nowMs
+    });
+
+    await client.flushCache();
+
+    const reloaded = createFileCacheStore(cachePath);
+    assert.equal(await reloaded.read('scrape|expired'), null);
+    assert.ok(await reloaded.read('scrape|fresh'));
+    const cp = await reloaded.read('drip_checkpoint|https://venue.example.com/');
+    assert.ok(cp);
+    assert.equal(cp.lastYieldCount, 2);
+
+    const remainingSidecars = await fs.readdir(sidecarDir);
+    assert.equal(remainingSidecars.length, 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

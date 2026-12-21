@@ -38,6 +38,7 @@ export { normalizeTimeRangeText };
 
 export const DEFAULT_DETAIL_DELAY_MS = 250;
 export const DEFAULT_DETAIL_MAX_RETRIES = 1;
+export const DEFAULT_OPENCITIES_TIMEOUT_MS = 30000;
 
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (compatible; MyPlaydexCrawler/1.0; +https://myplaydex.com/bot)';
 
@@ -691,7 +692,7 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
   }
 
   const fetchFn = options.fetchFn || globalThis.fetch;
-  const timeoutMs = options.timeoutMs || config.timeoutMs || 15000;
+  const timeoutMs = options.timeoutMs || config.timeoutMs || DEFAULT_OPENCITIES_TIMEOUT_MS;
   const maxPages = options.maxPages ?? config.maxPages ?? DEFAULT_MAX_PAGES;
   const maxItems = options.maxItems ?? config.maxItems ?? DEFAULT_MAX_ACTIVITIES;
   const pageDelayMs = options.pageDelayMs ?? config.pageDelayMs ?? DEFAULT_PAGE_DELAY_MS;
@@ -746,7 +747,7 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
             ? { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' }
             : headers;
           const requestSnapshot = nextRequest;
-          const response = await fetchWithRetry({
+          const { response, body: html } = await fetchWithRetry({
             requestFn: () => {
               const signal = createTimeoutSignal(options.signal, timeoutMs);
               return fetchFn(requestSnapshot.url, {
@@ -756,6 +757,7 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
                 ...(signal ? { signal } : {})
               });
             },
+            readBody: (res) => res.text(),
             maxRetries,
             retryBaseDelayMs,
             maxRetryDelayMs,
@@ -770,7 +772,6 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
             throw new Error(`${config.label || config.source} responded with HTTP ${response.status}: ${response.statusText}`);
           }
 
-          const html = await response.text();
           const parsed = parseOpenCitiesListingPage(html, {
             ...config,
             currentUrl: nextRequest.url,
@@ -802,7 +803,7 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
                 await delayFn(detailDelayMs);
               }
               try {
-                const detailRes = await fetchWithRetry({
+                const { response: detailRes, body: detailHtml } = await fetchWithRetry({
                   requestFn: () => {
                     const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
                     return fetchFn(card.url, {
@@ -811,6 +812,7 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
                       ...(detailSignal ? { signal: detailSignal } : {})
                     });
                   },
+                  readBody: (res) => res.text(),
                   maxRetries: detailMaxRetries,
                   retryBaseDelayMs,
                   maxRetryDelayMs,
@@ -821,7 +823,6 @@ export function createOpenCitiesHtmlCrawler(config, options = {}) {
                   signal: options.signal
                 });
                 if (detailRes.ok) {
-                  const detailHtml = await detailRes.text();
                   const detail = parseOpenCitiesDetailPage(detailHtml, {
                     ...config,
                     currentUrl: card.url

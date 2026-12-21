@@ -366,7 +366,7 @@ export function createKenticoAwPageTypeListingCrawler(config, options = {}) {
             IncludeFirst: page === 1 ? (config.includeFirst ?? true) : false
           };
 
-          const response = await fetchWithRetry({
+          const { response, body: json } = await fetchWithRetry({
             requestFn: () => {
               const signal = createTimeoutSignal(options.signal, timeoutMs);
               return fetchFn(config.endpoint, {
@@ -381,6 +381,7 @@ export function createKenticoAwPageTypeListingCrawler(config, options = {}) {
                 ...(signal ? { signal } : {})
               });
             },
+            readBody: (res) => res.json(),
             maxRetries,
             retryBaseDelayMs,
             maxRetryDelayMs,
@@ -395,7 +396,6 @@ export function createKenticoAwPageTypeListingCrawler(config, options = {}) {
             throw new Error(`${config.label || config.source} responded with HTTP ${response.status}: ${response.statusText || ''}`.trim());
           }
 
-          const json = await response.json();
           const html = typeof json?.htmlResult === 'string' ? json.htmlResult : (typeof json?.html === 'string' ? json.html : '');
           const cards = extractArticleCards(html, config.baseUrl);
           const mappedItems = [];

@@ -2,16 +2,17 @@
 Description=MyPlaydex Firecrawl Organizer Website & PDF Timetable Drip Sync
 After=network-online.target firecrawl-local.service
 Wants=network-online.target firecrawl-local.service
-StartLimitIntervalSec=30min
+StartLimitIntervalSec=60min
 StartLimitBurst=2
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
-ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/organizer-website-sync.js --apply --max-domains=15
+Environment=GEMINI_TIMEOUT_MS=90000
+ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/organizer-website-sync.js --apply --max-domains=10
 ExecStopPost=-/usr/bin/systemctl --user start --no-block firecrawl-local-restart.service
 Nice=15
-TimeoutStartSec=20min
+TimeoutStartSec=30min
 Restart=on-failure
 RestartSec=5min
 StandardOutput=journal

@@ -7,6 +7,7 @@ import {
   isWithinHorizon,
   filterCouncilItem,
   mapCouncilCategory,
+  fetchWithRetry,
   paginateCouncilPages,
   DEFAULT_MAX_PAGES,
   DEFAULT_MAX_ACTIVITIES,
@@ -179,4 +180,123 @@ test('paginateCouncilPages applies symmetric pageDelayJitterMs and clamps to >= 
     })
   });
   assert.deepEqual(clampedDelays, [0]);
+});
+
+test('fetchWithRetry retries readBody timeout errors and succeeds on a later attempt', async () => {
+  let attempts = 0;
+  let readBodyCalls = 0;
+  const delays = [];
+
+  const result = await fetchWithRetry({
+    maxRetries: 2,
+    retryBaseDelayMs: 100,
+    retryJitterMs: 0,
+    delayFn: async (ms) => { delays.push(ms); },
+    requestFn: async () => {
+      attempts += 1;
+      return {
+        ok: true,
+        status: 200,
+        text: async () => {
+          if (attempts === 1) {
+            const err = new DOMException('The operation timed out', 'TimeoutError');
+            throw err;
+          }
+          return '<html>ok</html>';
+        }
+      };
+    },
+    readBody: async (res) => {
+      readBodyCalls += 1;
+      return res.text();
+    }
+  });
+
+  assert.equal(attempts, 2);
+  assert.equal(readBodyCalls, 2);
+  assert.deepEqual(delays, [100]);
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body, '<html>ok</html>');
+});
+
+test('fetchWithRetry returns { response, body: undefined } for non-retryable 403 without calling readBody', async () => {
+  let attempts = 0;
+  let readBodyCalled = false;
+
+  const result = await fetchWithRetry({
+    maxRetries: 2,
+    delayFn: async () => {},
+    requestFn: async () => {
+      attempts += 1;
+      return { ok: false, status: 403, statusText: 'Forbidden' };
+    },
+    readBody: async () => {
+      readBodyCalled = true;
+      return 'should not read';
+    }
+  });
+
+  assert.equal(attempts, 1);
+  assert.equal(readBodyCalled, false);
+  assert.equal(result.response.status, 403);
+  assert.equal(result.body, undefined);
+});
+
+test('fetchWithRetry skips readBody on retryable 503/429, cancels body stream, and respects Retry-After', async () => {
+  let attempts = 0;
+  let readBodyCalls = 0;
+  let cancelCalls = 0;
+  const delays = [];
+
+  const result = await fetchWithRetry({
+    maxRetries: 2,
+    retryBaseDelayMs: 50,
+    retryJitterMs: 0,
+    delayFn: async (ms) => { delays.push(ms); },
+    requestFn: async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        return {
+          ok: false,
+          status: 503,
+          statusText: 'Service Unavailable',
+          headers: new Headers({ 'Retry-After': '3' }),
+          body: {
+            cancel: async () => {
+              cancelCalls += 1;
+            }
+          }
+        };
+      }
+      if (attempts === 2) {
+        return {
+          ok: false,
+          status: 429,
+          statusText: 'Too Many Requests',
+          headers: new Headers({ 'Retry-After': '5' }),
+          body: {
+            cancel: async () => {
+              cancelCalls += 1;
+            }
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => 'recovered'
+      };
+    },
+    readBody: async (res) => {
+      readBodyCalls += 1;
+      return res.text();
+    }
+  });
+
+  assert.equal(attempts, 3);
+  assert.equal(cancelCalls, 2);
+  assert.equal(readBodyCalls, 1);
+  assert.deepEqual(delays, [3000, 5000]);
+  assert.equal(result.response.status, 200);
+  assert.equal(result.body, 'recovered');
 });

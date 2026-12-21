@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_DETAIL_DELAY_MS,
+  DEFAULT_OPENCITIES_TIMEOUT_MS,
   normalizeTimeRangeText,
   parseOpenCitiesListingPage,
   parseOpenCitiesDetailPage,
@@ -837,6 +838,71 @@ test('OpenCities HTML adapter exposes concurrencyGroup=opencities and retries tr
   assert.equal(degradeDetailCalls, 2); // 1 initial + 1 detailMaxRetries
   assert.equal(degradedItems.length, 1);
   assert.equal(degradedItems[0].title, 'Retry Test Event');
+});
+
+test('OpenCities HTML adapter exports 30000ms default timeout and retries body-read TimeoutError on listing and detail fetches', async () => {
+  assert.equal(DEFAULT_OPENCITIES_TIMEOUT_MS, 30000);
+
+  let listingCalls = 0;
+  let detailCalls = 0;
+
+  const listingHtml = `<html><body>
+    <article data-event-id="oc-body-retry-1">
+      <h2 class="list-item-title"><a href="/events/body-retry-event">Body Retry Event</a></h2>
+      <div class="event-dates">20 Dec 2026</div>
+    </article>
+  </body></html>`;
+  const detailHtml = `<html><body>
+    <div class="event-content"><h1>Body Retry Event</h1></div>
+    <p><i class="fa-location-dot"></i> Beatty Park Leisure Centre, North Perth</p>
+  </body></html>`;
+
+  const crawler = createOpenCitiesHtmlCrawler(
+    {
+      source: 'test_opencities_body_retry',
+      label: 'Test OpenCities Body Retry',
+      endpoint: 'https://example.wa.gov.au/events/',
+      baseUrl: 'https://example.wa.gov.au'
+    },
+    {
+      now: TEST_NOW,
+      pageDelayMs: 0,
+      detailDelayMs: 0,
+      retryBaseDelayMs: 1,
+      retryJitterMs: 0,
+      delayFn: async () => {},
+      fetchFn: async (url) => {
+        if (url === 'https://example.wa.gov.au/events/') {
+          listingCalls += 1;
+          return {
+            ok: true,
+            async text() {
+              if (listingCalls === 1) {
+                throw new DOMException('The operation timed out', 'TimeoutError');
+              }
+              return listingHtml;
+            }
+          };
+        }
+        detailCalls += 1;
+        return {
+          ok: true,
+          async text() {
+            if (detailCalls === 1) {
+              throw new DOMException('The operation timed out', 'TimeoutError');
+            }
+            return detailHtml;
+          }
+        };
+      }
+    }
+  );
+
+  const items = await crawler.fetchListings();
+  assert.equal(listingCalls, 2);
+  assert.equal(detailCalls, 2);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].venue_name, 'Beatty Park Leisure Centre, North Perth');
 });
 
 

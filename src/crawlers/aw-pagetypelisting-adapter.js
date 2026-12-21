@@ -731,7 +731,7 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
             IncludeFirst: page === 1 ? (config.includeFirst ?? true) : false
           };
 
-          const response = await fetchWithRetry({
+          const { response, body: json } = await fetchWithRetry({
             requestFn: () => {
               const signal = createTimeoutSignal(options.signal, timeoutMs);
               return fetchFn(config.endpoint, {
@@ -746,6 +746,7 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
                 ...(signal ? { signal } : {})
               });
             },
+            readBody: (res) => res.json(),
             maxRetries,
             retryBaseDelayMs,
             maxRetryDelayMs,
@@ -765,7 +766,6 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
             );
           }
 
-          const json = await response.json();
           const parsedItems = mergeResponseItems(json, config);
           const unseenItems = [];
 
@@ -789,7 +789,7 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
                 await delayFn(detailDelayMs);
               }
               try {
-                const detailRes = await fetchWithRetry({
+                const { response: detailRes, body: detailHtml } = await fetchWithRetry({
                   requestFn: () => {
                     const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
                     return fetchFn(item.url, {
@@ -802,6 +802,7 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
                       ...(detailSignal ? { signal: detailSignal } : {})
                     });
                   },
+                  readBody: (res) => (typeof res.text === 'function' ? res.text() : ''),
                   maxRetries: detailMaxRetries,
                   retryBaseDelayMs,
                   maxRetryDelayMs,
@@ -812,7 +813,6 @@ export function createAwPageTypeListingCrawler(config, options = {}) {
                   signal: options.signal
                 });
                 if (detailRes.ok && typeof detailRes.text === 'function') {
-                  const detailHtml = await detailRes.text();
                   const detail = parseAwDetailPage(detailHtml);
                   item = mergeDetailIntoItem(item, detail, config);
                 }

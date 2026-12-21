@@ -402,7 +402,7 @@ export function createKenticoKendoCrawler(config, options = {}) {
             take: pageSize
           });
 
-          const response = await fetchWithRetry({
+          const { response, body: json } = await fetchWithRetry({
             requestFn: () => {
               const signal = options.signal || (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined);
               return fetchFn(config.endpoint, {
@@ -412,6 +412,7 @@ export function createKenticoKendoCrawler(config, options = {}) {
                 ...(signal ? { signal } : {})
               });
             },
+            readBody: (res) => res.json(),
             maxRetries,
             retryBaseDelayMs,
             maxRetryDelayMs,
@@ -426,7 +427,6 @@ export function createKenticoKendoCrawler(config, options = {}) {
             throw new Error(`${config.label || config.source} API responded with HTTP ${response.status}: ${response.statusText}`);
           }
 
-          const json = await response.json();
           const records = json.Data || json.data || [];
           const total = typeof json.Total === 'number' ? json.Total : (typeof json.total === 'number' ? json.total : null);
           const hasMore = records.length > 0 && (total !== null ? (page * pageSize < total) : (records.length >= pageSize));

@@ -754,7 +754,7 @@ export function createCockburnCrawler(options = {}) {
         delayFn,
         fetchPage: async (page) => {
           const pageUrl = buildCockburnPageUrl(config.endpoint, page);
-          const response = await fetchWithRetry({
+          const { response, body: html } = await fetchWithRetry({
             requestFn: () => {
               const signal = createTimeoutSignal(options.signal, timeoutMs);
               return fetchFn(pageUrl, {
@@ -763,6 +763,7 @@ export function createCockburnCrawler(options = {}) {
                 ...(signal ? { signal } : {})
               });
             },
+            readBody: (res) => res.text(),
             maxRetries,
             retryBaseDelayMs,
             maxRetryDelayMs,
@@ -781,7 +782,6 @@ export function createCockburnCrawler(options = {}) {
             );
           }
 
-          const html = await response.text();
           const parsed = parseCockburnListingPage(html, {
             ...config,
             currentUrl: pageUrl,
@@ -820,7 +820,7 @@ export function createCockburnCrawler(options = {}) {
                 await delayFn(detailDelayMs);
               }
               try {
-                const detailRes = await fetchWithRetry({
+                const { response: detailRes, body: detailHtml } = await fetchWithRetry({
                   requestFn: () => {
                     const detailSignal = createTimeoutSignal(options.signal, timeoutMs);
                     return fetchFn(card.url, {
@@ -829,6 +829,7 @@ export function createCockburnCrawler(options = {}) {
                       ...(detailSignal ? { signal: detailSignal } : {})
                     });
                   },
+                  readBody: (res) => res.text(),
                   maxRetries: detailMaxRetries,
                   retryBaseDelayMs,
                   maxRetryDelayMs,
@@ -839,7 +840,6 @@ export function createCockburnCrawler(options = {}) {
                   signal: options.signal
                 });
                 if (detailRes.ok) {
-                  const detailHtml = await detailRes.text();
                   const detail = parseCockburnDetailPage(detailHtml, {
                     ...config,
                     currentUrl: card.url

@@ -257,7 +257,7 @@ export function createOptimizelySsrCrawler(config, options = {}) {
         randomFn,
         fetchPage: async (page) => {
           const pageUrl = buildPageUrl(config.endpoint, page);
-          const response = await fetchWithRetry({
+          const { response, body: html } = await fetchWithRetry({
             requestFn: () => {
               const signal = options.signal || (typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(timeoutMs) : undefined);
               return fetchFn(pageUrl, {
@@ -266,6 +266,7 @@ export function createOptimizelySsrCrawler(config, options = {}) {
                 ...(signal ? { signal } : {})
               });
             },
+            readBody: (res) => res.text(),
             maxRetries,
             retryBaseDelayMs,
             maxRetryDelayMs,
@@ -284,7 +285,6 @@ export function createOptimizelySsrCrawler(config, options = {}) {
             );
           }
 
-          const html = await response.text();
           const appState = extractOptimizelyAppState(html, scriptId);
           const resultsContainer = appState.results || {};
           const records = Array.isArray(resultsContainer.results) ? resultsContainer.results : [];
