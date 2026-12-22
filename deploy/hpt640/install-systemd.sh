@@ -14,6 +14,20 @@ if ((${#unit_files[@]} == 0)); then
   exit 1
 fi
 
+# Disable and remove stale symlinks managed by this directory whose source units were deleted.
+removed_units=()
+for dest in "$SYSTEMD_USER_DIR"/*.service "$SYSTEMD_USER_DIR"/*.timer; do
+  if [[ -L "$dest" ]]; then
+    target="$(readlink "$dest" || true)"
+    if [[ "$target" == "$SYSTEMD_SRC_DIR"/* && ! -e "$target" ]]; then
+      unit="$(basename "$dest")"
+      systemctl --user disable --now "$unit" || true
+      rm -f "$dest" "$SYSTEMD_USER_DIR"/*.wants/"$unit"
+      removed_units+=("$unit")
+    fi
+  fi
+done
+
 enable_units=()
 timer_units=()
 installed_links=()
@@ -38,6 +52,9 @@ if ((${#timer_units[@]} > 0)); then
   systemctl --user restart "${timer_units[@]}"
 fi
 
+if ((${#removed_units[@]} > 0)); then
+  echo "Removed stale units from $SYSTEMD_USER_DIR: ${removed_units[*]}"
+fi
 echo "Installed symlinks in $SYSTEMD_USER_DIR:"
 ls -l "${installed_links[@]}"
 if ((${#enable_units[@]} > 0)); then

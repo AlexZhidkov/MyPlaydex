@@ -6,8 +6,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
-ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/eventbrite-sync.js --max-fetches=12 --delay-ms=5000
+ExecStart=%h/Source/MyPlaydex/deploy/hpt640/run-serialized.sh --wait-timeout 2400 --run-timeout 600 -- /usr/bin/node %h/Source/MyPlaydex/src/eventbrite-sync.js --max-fetches=12 --delay-ms=5000
 Nice=10
-TimeoutStartSec=10min
+TimeoutStartSec=55min
 StandardOutput=journal
 StandardError=journal

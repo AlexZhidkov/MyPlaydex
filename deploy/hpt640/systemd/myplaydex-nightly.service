@@ -1,0 +1,12 @@
+[Unit]
+Description=MyPlaydex Nightly Sequential Pipeline (Local Councils, DLGSC, Venues, Crawler Harness, Dedupe)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Source/MyPlaydex
+ExecStart=%h/Source/MyPlaydex/deploy/hpt640/run-nightly.sh
+TimeoutStartSec=300min
+StandardOutput=journal
+StandardError=journal

@@ -4,7 +4,7 @@ Description=Run MyPlaydex Facebook Sync every 1 hour (Safe Maximum drip)
 [Timer]
 OnCalendar=*-*-* *:05:00 Australia/Perth
 RandomizedDelaySec=5min
-Persistent=true
+Persistent=false
 
 [Install]
 WantedBy=timers.target

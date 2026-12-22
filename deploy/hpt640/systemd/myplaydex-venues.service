@@ -2,17 +2,12 @@
 Description=MyPlaydex Major Venue Calendar Sync (Firecrawl + Gemini Flash)
 After=network-online.target firecrawl-local.service
 Wants=network-online.target firecrawl-local.service
-StartLimitIntervalSec=30min
-StartLimitBurst=2
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
-ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/venue-website-sync.js --apply
-ExecStopPost=-/usr/bin/systemctl --user start --no-block firecrawl-local-restart.service
+ExecStart=%h/Source/MyPlaydex/deploy/hpt640/run-serialized.sh --wait-timeout 2400 --run-timeout 1500 --post-run %h/Source/MyPlaydex/deploy/hpt640/restart-firecrawl-if-busy.sh --post-run-timeout 120 -- /usr/bin/node %h/Source/MyPlaydex/src/venue-website-sync.js --apply
 Nice=15
-TimeoutStartSec=25min
-Restart=on-failure
-RestartSec=5min
+TimeoutStartSec=70min
 StandardOutput=journal
 StandardError=journal

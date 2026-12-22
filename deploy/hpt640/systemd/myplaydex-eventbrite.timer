@@ -4,7 +4,7 @@ Description=Run MyPlaydex Eventbrite Sync every 2 hours (Safe Maximum drip)
 [Timer]
 OnCalendar=*-*-* 00/2:45:00 Australia/Perth
 RandomizedDelaySec=5min
-Persistent=true
+Persistent=false
 
 [Install]
 WantedBy=timers.target

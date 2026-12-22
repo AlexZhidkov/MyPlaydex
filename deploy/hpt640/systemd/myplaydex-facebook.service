@@ -6,8 +6,8 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
-ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/facebook-sync.js --max-fetches=25 --delay-ms=8000
+ExecStart=%h/Source/MyPlaydex/deploy/hpt640/run-serialized.sh --wait-timeout 2400 --run-timeout 900 -- /usr/bin/node %h/Source/MyPlaydex/src/facebook-sync.js --max-fetches=25 --delay-ms=8000
 Nice=10
-TimeoutStartSec=15min
+TimeoutStartSec=60min
 StandardOutput=journal
 StandardError=journal

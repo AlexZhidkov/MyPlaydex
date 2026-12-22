@@ -1,9 +1,9 @@
 [Unit]
-Description=Run MyPlaydex Local Councils Crawler daily at 01:30 AWST
+Description=Run MyPlaydex Nightly Sequential Pipeline daily at 01:30 AWST
 
 [Timer]
 OnCalendar=*-*-* 01:30:00 Australia/Perth
-RandomizedDelaySec=15min
+RandomizedDelaySec=5min
 Persistent=true
 
 [Install]

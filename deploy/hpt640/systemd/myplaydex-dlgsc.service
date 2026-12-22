@@ -2,16 +2,12 @@
 Description=MyPlaydex DLGSC Sports Club Directory Sync
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=30min
-StartLimitBurst=2
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
-ExecStart=/usr/bin/node %h/Source/MyPlaydex/src/crawler-runner.js --crawler=dlgsc
+ExecStart=%h/Source/MyPlaydex/deploy/hpt640/run-serialized.sh --wait-timeout 2400 --run-timeout 900 -- /usr/bin/node %h/Source/MyPlaydex/src/crawler-runner.js --crawler=dlgsc
 Nice=10
-TimeoutStartSec=15min
-Restart=on-failure
-RestartSec=5min
+TimeoutStartSec=60min
 StandardOutput=journal
 StandardError=journal
