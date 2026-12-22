@@ -8,7 +8,6 @@ StartLimitBurst=2
 [Service]
 Type=oneshot
 WorkingDirectory=%h/Source/MyPlaydex
-Environment=GEMINI_TIMEOUT_MS=90000
 ExecStart=%h/Source/MyPlaydex/deploy/hpt640/run-serialized.sh --wait-timeout 2400 --run-timeout 1800 --post-run %h/Source/MyPlaydex/deploy/hpt640/restart-firecrawl-if-busy.sh --post-run-timeout 120 -- /usr/bin/node %h/Source/MyPlaydex/src/organizer-website-sync.js --apply --max-domains=10
 Nice=15
 TimeoutStartSec=75min

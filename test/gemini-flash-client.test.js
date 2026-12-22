@@ -278,8 +278,8 @@ describe('Gemini Flash Client', () => {
   it('Seam 6: extends default timeout for flex tier and honors GEMINI_TIMEOUT_MS and explicit timeoutMs overrides', async () => {
     const flexClient = createGeminiFlashClientFromEnv({ GEMINI_API_KEY: 'test-key' });
     assert.equal(flexClient.serviceTier, 'flex');
-    assert.equal(flexClient.timeoutMs, DEFAULT_GEMINI_FLEX_TIMEOUT_MS);
-    assert.ok(flexClient.timeoutMs >= 600000);
+    assert.equal(flexClient.timeoutMs, 90000);
+    assert.equal(DEFAULT_GEMINI_FLEX_TIMEOUT_MS, 90000);
 
     const standardClient = createGeminiFlashClientFromEnv({
       GEMINI_API_KEY: 'test-key',
