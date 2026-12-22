@@ -13,10 +13,12 @@ describe('Shared Excluded Sources (sports fixture portals & match-draw paths)', 
   it('matches dedicated fixture portal domains and subdomains while allowing hybrid club hosts', () => {
     assert.ok(EXCLUDED_FIXTURE_PORTAL_DOMAINS.includes('spawtz.com'));
     assert.ok(EXCLUDED_FIXTURE_PORTAL_DOMAINS.includes('playhq.com'));
+    assert.ok(EXCLUDED_FIXTURE_PORTAL_DOMAINS.includes('sportingpulse.net'));
     assert.ok(!EXCLUDED_FIXTURE_PORTAL_DOMAINS.includes('revolutionise.com.au'));
 
     assert.equal(isExcludedFixturePortalHost('https://indoorbeach.spawtz.com/External/Fixtures'), true);
     assert.equal(isExcludedFixturePortalHost('https://www.playhq.com/basketball-wa'), true);
+    assert.equal(isExcludedFixturePortalHost('http://www.southmandurahjfc.sportingpulse.net/'), true);
     assert.equal(isExcludedFixturePortalHost('indoorbeach.spawtz.com'), true);
     assert.equal(isExcludedFixturePortalHost('sub.gameday.com.au'), true);
 

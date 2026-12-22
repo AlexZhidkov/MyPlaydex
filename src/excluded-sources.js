@@ -17,6 +17,7 @@ export const EXCLUDED_FIXTURE_PORTAL_DOMAINS = Object.freeze([
   'mygameday.app',
   'sportstg.com',
   'sportingpulse.com',
+  'sportingpulse.net',
   'squadi.com',
   'dribl.com',
   'mycricket.cricket.com.au',

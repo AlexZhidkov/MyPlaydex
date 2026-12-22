@@ -8,7 +8,8 @@ import {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
-  createDnsPreflightSession
+  createDnsPreflightSession,
+  isSinkholeOrUnroutableIp
 } from '../src/dns-preflight.js';
 
 describe('DNS Pre-Flight Session', () => {
@@ -422,5 +423,54 @@ describe('DNS Pre-Flight Session', () => {
     await s3.finalize();
     assert.equal(await schedReader.isInCooldown('custom.example', t0Ms + 8 * hourMs), true);
     assert.equal(await schedReader.isInCooldown('custom.example', t0Ms + 9 * hourMs), false);
+  });
+
+  it('classifies sinkhole and unroutable resolved IPs as not_found (ERR_SINKHOLE_IP) without tripping outage guard', async () => {
+    assert.equal(isSinkholeOrUnroutableIp('8.8.8.8'), true);
+    assert.equal(isSinkholeOrUnroutableIp('127.0.0.1'), true);
+    assert.equal(isSinkholeOrUnroutableIp('0.0.0.0'), true);
+    assert.equal(isSinkholeOrUnroutableIp('::1'), true);
+    assert.equal(isSinkholeOrUnroutableIp('169.254.169.254'), true);
+    assert.equal(isSinkholeOrUnroutableIp('93.184.216.34'), false);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-dns-sinkhole-'));
+    const cacheStore = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+    const deadWritten = [];
+
+    const ipMap = new Map([
+      ['sinkhole-google.example', '8.8.8.8'],
+      ['sinkhole-loopback.example', '127.0.0.1'],
+      ['sinkhole-zero.example', '0.0.0.0'],
+      ['healthy.example', '93.184.216.34']
+    ]);
+
+    const session = createDnsPreflightSession({
+      cacheStore,
+      consecutiveFailureThreshold: 2,
+      writeDeadCheckpoint: async ({ target, errorMessage }) => {
+        deadWritten.push({ url: target.websiteUrl, errorMessage });
+      },
+      lookupFn: async (hostname) => {
+        if (hostname === 'google.com') return { address: '142.250.70.46', family: 4 };
+        return { address: ipMap.get(hostname) || '93.184.216.34', family: 4 };
+      },
+      logger: { log() {}, warn() {} }
+    });
+
+    const r1 = await session.checkTarget({ websiteUrl: 'http://sinkhole-google.example/' });
+    const r2 = await session.checkTarget({ websiteUrl: 'http://sinkhole-loopback.example/' });
+    const r3 = await session.checkTarget({ websiteUrl: 'http://sinkhole-zero.example/' });
+    const r4 = await session.checkTarget({ websiteUrl: 'https://healthy.example/' });
+    await session.finalize();
+
+    assert.equal(r1.status, 'not_found');
+    assert.equal(r1.code, 'ERR_SINKHOLE_IP');
+    assert.equal(r2.status, 'not_found');
+    assert.equal(r3.status, 'not_found');
+    assert.equal(r4.status, 'ok');
+    assert.equal(session.getStats().dnsOutageAborted, false);
+    assert.equal(session.getStats().dnsDeadDomains, 3);
+    assert.equal(deadWritten.length, 3);
+    assert.match(deadWritten[0].errorMessage, /ERR_SINKHOLE_IP/);
   });
 });

@@ -60,18 +60,22 @@ import {
  * the Firecrawl Organizer Website drip sync (normalized lowercase hostnames without `www.`).
  */
 export const DEFAULT_SKIPPED_ORGANIZER_DOMAINS = Object.freeze([
+  // Defunct multi-tenant club/ISP hosting platforms (0 alive in organizer catalog)
+  'myclub.org.au', // All club subdomains NXDOMAIN (45+ defunct clubs)
+  'iinet.net.au', // Defunct iiNet member pages (203.0.178.91 TCP timeout / ERR_SOCKS_CONNECTION_FAILED)
+  'webs.com', // Permanently shut down by Vistaprint (redirects to webs-shutdown)
+  'websyte.com.au', // Defunct hosting (76.12.71.174 TCP timeout / ERR_SOCKS_CONNECTION_FAILED)
+  'sportzvault.com', // NXDOMAIN defunct legacy Cricket Australia platform
+  // Confirmed dead individual organizer domains
   'unigames.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
   'avacademy.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
-  'amateurarcherycentre.myclub.org.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
   'apacherebels.com', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
   'applecrossswimmingclub.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
   'aquajetsswimmingclubwa.com.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
   'ajnc.org.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
   'thearcherycentre.com.au', // ERR_CERT_COMMON_NAME_INVALID
   'abrc.asn.au', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
-  'armadaleraiders.com', // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
-  'members.iinet.net.au', // Defunct iiNet member pages / ERR_SOCKS_CONNECTION_FAILED
-  'armadaletennis.myclub.org.au' // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
+  'armadaleraiders.com' // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
 ]);
 
 function normalizeSkipHost(hostname = '') {
@@ -131,6 +135,11 @@ export const DEFAULT_PRODUCTIVE_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_ZERO_YIELD_BACKOFF_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_FAILURE_BACKOFF_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEFAULT_DEAD_DOMAIN_BACKOFF_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_DEAD_DOMAIN_BACKOFF_SCHEDULE_MS = Object.freeze([
+  DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
+  90 * 24 * 60 * 60 * 1000,
+  180 * 24 * 60 * 60 * 1000
+]);
 
 const HIGH_SIGNAL_KEYWORDS = [
   '/events',
@@ -512,9 +521,21 @@ async function readDripTargetBackoffState({
     }
 
     if (Number.isFinite(lastFailedAtMs) && consecutiveFailures > 0) {
-      const failCooldownMs = (consecutiveFailures >= 2 || isHardDeadDomainError(lastError))
-        ? deadDomainBackoffMs
-        : failureBackoffMs;
+      const isHardDead = isHardDeadDomainError(lastError);
+      let failCooldownMs = failureBackoffMs;
+      if (isHardDead) {
+        if (deadDomainBackoffMs === DEFAULT_DEAD_DOMAIN_BACKOFF_MS) {
+          const scheduleIdx = Math.min(
+            Math.max(0, consecutiveFailures - 1),
+            DEFAULT_DEAD_DOMAIN_BACKOFF_SCHEDULE_MS.length - 1
+          );
+          failCooldownMs = DEFAULT_DEAD_DOMAIN_BACKOFF_SCHEDULE_MS[scheduleIdx];
+        } else {
+          failCooldownMs = deadDomainBackoffMs;
+        }
+      } else if (consecutiveFailures >= 2) {
+        failCooldownMs = deadDomainBackoffMs;
+      }
       if ((nowMs - lastFailedAtMs) < failCooldownMs) {
         return { skip: true, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
       }

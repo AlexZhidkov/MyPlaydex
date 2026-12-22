@@ -21,6 +21,31 @@ export const DEFAULT_TRANSIENT_DNS_COOLDOWN_SCHEDULE_MS = Object.freeze([
 
 const NOT_FOUND_DNS_CODES = new Set(['ENOTFOUND', 'EAI_NONAME']);
 const TRANSIENT_DNS_KEY_PREFIX = 'dns_transient|';
+const SINKHOLE_PUBLIC_DNS_IPS = new Set([
+  '8.8.8.8',
+  '8.8.4.4',
+  '1.1.1.1',
+  '1.0.0.1'
+]);
+
+/**
+ * Returns true if a resolved IP address is a loopback, unspecified, link-local,
+ * or public-DNS sinkhole address (e.g. defunct domains pointed at `8.8.8.8` or
+ * `127.0.0.1`) that `firecrawl-local` will always reject with
+ * `ERR_SOCKS_CONNECTION_FAILED`.
+ *
+ * @param {unknown} address
+ * @returns {boolean}
+ */
+export function isSinkholeOrUnroutableIp(address) {
+  if (typeof address !== 'string') return false;
+  const ip = address.trim().toLowerCase();
+  if (!ip) return false;
+  if (SINKHOLE_PUBLIC_DNS_IPS.has(ip)) return true;
+  if (ip === '::' || ip === '::1' || ip.startsWith('fe80:')) return true;
+  if (ip.startsWith('0.') || ip.startsWith('127.') || ip.startsWith('169.254.')) return true;
+  return false;
+}
 
 function extractDnsHostname(urlOrHost) {
   if (typeof urlOrHost !== 'string') return null;
@@ -363,8 +388,20 @@ export function createDnsPreflightSession({
     }
 
     try {
-      await effectiveLookupFn(hostname);
+      const resolved = await effectiveLookupFn(hostname);
       consecutiveFailures = 0;
+      const resolvedAddress = typeof resolved === 'string'
+        ? resolved
+        : (typeof resolved?.address === 'string' ? resolved.address : '');
+      if (isSinkholeOrUnroutableIp(resolvedAddress)) {
+        const result = {
+          status: 'not_found',
+          code: 'ERR_SINKHOLE_IP',
+          message: `DNS resolved ${hostname} to sinkhole/unroutable IP ${resolvedAddress}`
+        };
+        hostResults.set(hostname, result);
+        return { ...result, shouldFlush: true };
+      }
       const result = { status: 'ok' };
       hostResults.set(hostname, result);
       return { ...result, shouldFlush: true };

@@ -639,6 +639,11 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.ok(DEFAULT_SKIPPED_ORGANIZER_DOMAINS.includes('applecrossswimmingclub.com.au'));
     assert.equal(isSkippedOrganizerDomain('https://www.applecrossswimmingclub.com.au/'), true);
     assert.equal(isSkippedOrganizerDomain('https://sub.apacherebels.com/events'), true);
+    assert.equal(isSkippedOrganizerDomain('http://successstrikers.myclub.org.au/'), true);
+    assert.equal(isSkippedOrganizerDomain('http://www.step2it.iinet.net.au/'), true);
+    assert.equal(isSkippedOrganizerDomain('http://oldclub.webs.com/'), true);
+    assert.equal(isSkippedOrganizerDomain('https://www.subiacopetanqueclub.websyte.com.au/'), true);
+    assert.equal(isSkippedOrganizerDomain('http://bassendeancc.sportzvault.com/'), true);
     assert.equal(isSkippedOrganizerDomain('https://validclub.org.au/'), false);
 
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-org-skip-'));
@@ -811,6 +816,41 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(await downCache.read('drip_checkpoint|https://sidecar-down.org.au/'), null);
     assert.equal(DEFAULT_FAILURE_BACKOFF_MS, 7 * 24 * 60 * 60 * 1000);
     assert.equal(DEFAULT_DEAD_DOMAIN_BACKOFF_MS, 30 * 24 * 60 * 60 * 1000);
+
+    // Repeated hard-dead domain failures escalate backoff 30d -> 90d -> 180d
+    const escalCache = createFileCacheStore(path.join(tmpDir, 'cache-escalate.json'));
+    const dayMs = 24 * 60 * 60 * 1000;
+    const escalOrg = [{ id: 'org_dead_escal', name: 'Dead Escal', website: 'https://dead-escal.org.au/' }];
+    await escalCache.write('drip_checkpoint|https://dead-escal.org.au/', {
+      organizerId: 'org_dead_escal',
+      websiteUrl: 'https://dead-escal.org.au/',
+      lastFailedAt: new Date(nowMs).toISOString(),
+      consecutiveFailures: 2,
+      lastError: 'DNS pre-flight ENOTFOUND: getaddrinfo ENOTFOUND dead-escal.org.au'
+    });
+    assert.equal(
+      (await selectDripOrganizerTargets({ organizersCatalog: escalOrg, cacheStore: escalCache, now: new Date(nowMs + 89 * dayMs) })).length,
+      0
+    );
+    assert.equal(
+      (await selectDripOrganizerTargets({ organizersCatalog: escalOrg, cacheStore: escalCache, now: new Date(nowMs + 90 * dayMs) })).length,
+      1
+    );
+    await escalCache.write('drip_checkpoint|https://dead-escal.org.au/', {
+      organizerId: 'org_dead_escal',
+      websiteUrl: 'https://dead-escal.org.au/',
+      lastFailedAt: new Date(nowMs).toISOString(),
+      consecutiveFailures: 3,
+      lastError: 'DNS pre-flight ERR_SINKHOLE_IP: 8.8.8.8'
+    });
+    assert.equal(
+      (await selectDripOrganizerTargets({ organizersCatalog: escalOrg, cacheStore: escalCache, now: new Date(nowMs + 179 * dayMs) })).length,
+      0
+    );
+    assert.equal(
+      (await selectDripOrganizerTargets({ organizersCatalog: escalOrg, cacheStore: escalCache, now: new Date(nowMs + 180 * dayMs) })).length,
+      1
+    );
   });
 
   it('Seam 8 (Issue #74): prioritizes unattempted Tier-1 PDF seeds before unattempted Tier-1 Organizers without starving Organizers after crawl', async () => {
