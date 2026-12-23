@@ -45,6 +45,9 @@ for src in "${unit_files[@]}"; do
 done
 
 systemctl --user daemon-reload
+if ((${#removed_units[@]} > 0)); then
+  systemctl --user reset-failed "${removed_units[@]}" || true
+fi
 if ((${#enable_units[@]} > 0)); then
   systemctl --user enable --now "${enable_units[@]}"
 fi
