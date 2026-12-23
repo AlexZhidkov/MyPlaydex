@@ -550,12 +550,40 @@ export function filterAndNormalizeGeminiActivities(
   return results;
 }
 
+const FACEBOOK_DEVICE_LOGIN_REGEX = /facebook\.com\/login\/device-based\//i;
+const FACEBOOK_LOGIN_URL_REGEX = /facebook\.com\/login/i;
+const FACEBOOK_LOGIN_WALL_CUE_REGEX = /(?:forgotten\s+account\?|create\s+new\s+account|log\s+into\s+facebook)/i;
+const GENERIC_LOGIN_WALL_CUE_REGEX = /(?:you\s+must\s+log\s*in\s+to\s+continue|please\s+log\s*in\s+to\s+(?:view|continue)|log\s*in\s+to\s+continue|sign\s*in\s+to\s+continue)/i;
+
+/**
+ * Returns true if scraped Markdown represents an unauthenticated login wall
+ * (such as a Facebook login redirect or a short "log in to continue" gate)
+ * rather than substantive public page content.
+ *
+ * @param {string} [markdown='']
+ * @returns {boolean}
+ */
+export function isLoginWallMarkdown(markdown = '', strippedMarkdown = undefined) {
+  if (typeof markdown !== 'string' || !markdown.trim()) return false;
+  if (FACEBOOK_DEVICE_LOGIN_REGEX.test(markdown)) {
+    return true;
+  }
+  if (FACEBOOK_LOGIN_URL_REGEX.test(markdown) && FACEBOOK_LOGIN_WALL_CUE_REGEX.test(markdown)) {
+    return true;
+  }
+  const stripped = typeof strippedMarkdown === 'string' ? strippedMarkdown : stripMarkdownBoilerplate(markdown);
+  if (stripped.length > 0 && stripped.length < 600 && GENERIC_LOGIN_WALL_CUE_REGEX.test(stripped)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Extracts and guardrails Activity candidates from scraped Markdown using Gemini Flash,
  * skipping the LLM call when a persisted content hash matches normalized Markdown.
  *
  * @param {object} [params={}]
- * @returns {Promise<{ activities: Array<object>, cacheHit: boolean, calledGemini: boolean, contentHash: string | null }>}
+ * @returns {Promise<{ activities: Array<object>, cacheHit: boolean, calledGemini: boolean, contentHash: string | null, skippedLoginWall?: boolean }>}
  */
 export async function extractMarkdownActivitiesWithMeta({
   markdown = '',
@@ -574,6 +602,15 @@ export async function extractMarkdownActivitiesWithMeta({
   throwOnError = false
 } = {}) {
   const cleanedMarkdown = stripMarkdownBoilerplate(markdown);
+  if (isLoginWallMarkdown(markdown, cleanedMarkdown)) {
+    return {
+      activities: [],
+      cacheHit: false,
+      calledGemini: false,
+      contentHash: null,
+      skippedLoginWall: true
+    };
+  }
   if (
     !geminiClient
     || typeof geminiClient.generateStructuredJson !== 'function'
@@ -1040,7 +1077,8 @@ export function createWebActivityExtractor({
 
       llmFallbackCalls += 1;
       llmFailures += 1;
-      if (err?.circuitBreakerTripped || readBreakerState().tripped) {
+      const breakerTripped = Boolean(err?.circuitBreakerTripped || readBreakerState().tripped);
+      if (breakerTripped) {
         logger?.warn?.(
           `${logPrefix} Gemini Flash circuit breaker active (${readBreakerState().reason || err?.circuitBreakerReason || 'unknown'}); skipping further LLM calls for this run.`
         );
@@ -1053,7 +1091,9 @@ export function createWebActivityExtractor({
         cacheHit: false,
         calledGemini: true,
         llmFailed: true,
-        llmSkippedDueToCircuitBreaker: false
+        llmSkippedDueToCircuitBreaker: false,
+        llmCircuitBreakerTripped: breakerTripped,
+        llmError: err?.message || String(err)
       };
     }
   }

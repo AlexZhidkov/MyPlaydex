@@ -11,6 +11,7 @@ import {
   extractMarkdownActivities,
   extractMarkdownActivitiesWithMeta,
   filterAndNormalizeGeminiActivities,
+  isLoginWallMarkdown,
   stripMarkdownBoilerplate
 } from '../src/web-activity-extractor.js';
 
@@ -614,5 +615,52 @@ describe('Markdown Activity Extractor & Guardrails (Issue #54)', () => {
     assert.equal(requests[1].prompt.includes('Organizer:'), false);
     assert.equal(requests[1].prompt.includes('Venue:'), false);
     assert.equal(requests[1].prompt.split('\nMarkdown:\n')[1].length, 500);
+  });
+
+  it('Seam 9: skips Gemini extraction on Facebook and generic login-wall pages without skipping normal pages that include a Login nav link', async () => {
+    const fbLoginWall = [
+      '[Log in](https://www.facebook.com/login/device-based/regular/login/?login_attempt=1&next=%2Fevents%2F898334329878154)',
+      'Log in',
+      '[Forgotten account?](https://www.facebook.com/recover/initiate?ars=royal_blue_bar)',
+      '# Events'
+    ].join('\n\n');
+    const genericLoginWall = 'You must log in to continue viewing this private page.';
+    const normalClubPage = [
+      '[Login](https://club.org.au/login)',
+      '# Weekly Classes',
+      'Tuesday 19:00 - 21:00 Social Badminton at Loftus Recreation Centre'
+    ].join('\n\n');
+
+    assert.equal(isLoginWallMarkdown(fbLoginWall), true);
+    assert.equal(isLoginWallMarkdown(genericLoginWall), true);
+    assert.equal(isLoginWallMarkdown(normalClubPage), false);
+
+    let geminiCalls = 0;
+    const mockClient = {
+      async generateStructuredJson() {
+        geminiCalls += 1;
+        return { activities: [] };
+      }
+    };
+
+    const fbResult = await extractMarkdownActivitiesWithMeta({
+      markdown: fbLoginWall,
+      scrapedUrl: 'https://www.facebook.com/events/898334329878154',
+      geminiClient: mockClient,
+      now
+    });
+    assert.equal(fbResult.calledGemini, false);
+    assert.equal(fbResult.skippedLoginWall, true);
+    assert.deepEqual(fbResult.activities, []);
+    assert.equal(geminiCalls, 0);
+
+    const normalResult = await extractMarkdownActivitiesWithMeta({
+      markdown: normalClubPage,
+      scrapedUrl: 'https://club.org.au/classes',
+      geminiClient: mockClient,
+      now
+    });
+    assert.equal(normalResult.calledGemini, true);
+    assert.equal(geminiCalls, 1);
   });
 });

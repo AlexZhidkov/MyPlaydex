@@ -11,12 +11,20 @@ export const GEMINI_SERVICE_TIER_STANDARD = 'standard';
 export const DEFAULT_GEMINI_SERVICE_TIER = GEMINI_SERVICE_TIER_FLEX;
 export const GEMINI_SERVICE_TIERS = new Set([GEMINI_SERVICE_TIER_FLEX, GEMINI_SERVICE_TIER_STANDARD]);
 export const DEFAULT_GEMINI_TIMEOUT_MS = 30000;
-export const DEFAULT_GEMINI_FLEX_TIMEOUT_MS = 90000;
+export const DEFAULT_GEMINI_FLEX_TIMEOUT_MS = 60000;
 export const DEFAULT_GEMINI_MAX_RETRIES = 2;
 export const DEFAULT_GEMINI_RETRY_BASE_DELAY_MS = 500;
 export const RETRYABLE_GEMINI_HTTP_STATUSES = new Set([429, 503]);
 export const FATAL_GEMINI_AUTH_STATUSES = new Set([401, 403]);
 export const GEMINI_CIRCUIT_OPEN_CODE = 'GEMINI_CIRCUIT_OPEN';
+export const GEMINI_TIMEOUT_CODE = 'GEMINI_TIMEOUT';
+
+function createTimeoutError(requestTimeoutMs) {
+  const err = new Error(`Gemini Flash request timed out after ${requestTimeoutMs}ms`);
+  err.code = GEMINI_TIMEOUT_CODE;
+  err.isTimeout = true;
+  return err;
+}
 
 function defaultSleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -58,7 +66,7 @@ export function createGeminiFlashClient({
   model = DEFAULT_GEMINI_FLASH_MODEL,
   baseUrl = DEFAULT_GEMINI_API_BASE_URL,
   serviceTier = DEFAULT_GEMINI_SERVICE_TIER,
-  fallbackToStandard = false,
+  fallbackToStandard = true,
   fetchFn = globalThis.fetch,
   timeoutMs,
   maxRetries = DEFAULT_GEMINI_MAX_RETRIES,
@@ -92,6 +100,11 @@ export function createGeminiFlashClient({
     tripped: false,
     reason: null,
     status: null
+  };
+  const stats = {
+    timeouts: 0,
+    standardFallbacks: 0,
+    standardFallbackSuccesses: 0
   };
 
   async function sendGenerateContent({
@@ -130,7 +143,7 @@ export function createGeminiFlashClient({
     for (let attempt = 0; attempt <= maxRetryAttempts; attempt++) {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
       const timer = controller && requestTimeoutMs > 0
-        ? setTimeout(() => controller.abort(new Error(`Gemini Flash request timed out after ${requestTimeoutMs}ms`)), requestTimeoutMs)
+        ? setTimeout(() => controller.abort(createTimeoutError(requestTimeoutMs)), requestTimeoutMs)
         : null;
 
       try {
@@ -143,6 +156,15 @@ export function createGeminiFlashClient({
           body: requestBody,
           ...(controller ? { signal: controller.signal } : {})
         });
+      } catch (fetchErr) {
+        const timeoutErr = controller?.signal?.aborted && controller.signal.reason?.isTimeout
+          ? controller.signal.reason
+          : (fetchErr?.isTimeout || fetchErr?.code === GEMINI_TIMEOUT_CODE ? fetchErr : null);
+        if (timeoutErr) {
+          stats.timeouts += 1;
+          throw timeoutErr;
+        }
+        throw fetchErr;
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -209,12 +231,18 @@ export function createGeminiFlashClient({
         maxRetryAttempts: effectiveMaxRetries
       });
     } catch (err) {
-      if (err?.status === 503 && effectiveServiceTier === GEMINI_SERVICE_TIER_FLEX && effectiveFallbackToStandard) {
+      const isFlexFallbackEligible = (err?.status === 503 || err?.isTimeout === true)
+        && effectiveServiceTier === GEMINI_SERVICE_TIER_FLEX
+        && effectiveFallbackToStandard;
+      if (isFlexFallbackEligible) {
+        stats.standardFallbacks += 1;
         logger?.warn?.(
-          `[Gemini Flash] Flex tier exhausted retries on HTTP 503 for ${contextLabel}; falling back to standard tier`
+          err?.isTimeout
+            ? `[Gemini Flash] Flex tier timed out after ${effectiveTimeoutMs}ms for ${contextLabel}; falling back to standard tier`
+            : `[Gemini Flash] Flex tier exhausted retries on HTTP 503 for ${contextLabel}; falling back to standard tier`
         );
         try {
-          return await sendGenerateContent({
+          const fallbackResult = await sendGenerateContent({
             systemInstruction,
             prompt,
             responseSchema,
@@ -223,6 +251,8 @@ export function createGeminiFlashClient({
             requestTimeoutMs: explicitTimeoutMs ?? DEFAULT_GEMINI_TIMEOUT_MS,
             maxRetryAttempts: 0
           });
+          stats.standardFallbackSuccesses += 1;
+          return fallbackResult;
         } catch (fallbackErr) {
           return handleFailure(fallbackErr);
         }
@@ -256,6 +286,9 @@ export function createGeminiFlashClient({
     timeoutMs: effectiveTimeoutMs,
     fallbackToStandard: effectiveFallbackToStandard,
     generateStructuredJson,
+    getStats() {
+      return { ...stats };
+    },
     getCircuitBreakerState() {
       return { ...circuitBreakerState };
     }

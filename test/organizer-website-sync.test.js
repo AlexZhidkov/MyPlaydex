@@ -9,6 +9,7 @@ import { createGeminiFlashClient } from '../src/gemini-flash-client.js';
 import {
   DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
   DEFAULT_FAILURE_BACKOFF_MS,
+  DEFAULT_LLM_FAILURE_BACKOFF_SCHEDULE_MS,
   DEFAULT_MAP_CACHE_TTL_MS,
   DEFAULT_MAX_DOMAINS,
   DEFAULT_MAX_URLS_PER_DOMAIN,
@@ -17,8 +18,10 @@ import {
   DEFAULT_TRANSIENT_DNS_COOLDOWN_MS,
   DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   DEFAULT_ZERO_YIELD_BACKOFF_MS,
+  EXCLUDED_EXTERNAL_PLATFORM_DOMAINS,
   extractOrganizerWebsiteActivities,
   filterCandidateUrls,
+  isExcludedExternalPlatformHost,
   isSkippedOrganizerDomain,
   main,
   normalizeWebsiteUrl,
@@ -1498,7 +1501,12 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(transientSummary.llmFailures, 1);
     assert.equal(transientSummary.llmCircuitBreakerTripped, false);
     assert.equal(transientSummary.upsertedCount, 1);
-    assert.equal(await transientCache.read('drip_checkpoint|https://club1-cb.org.au/'), null);
+    const club1Cp = await transientCache.read('drip_checkpoint|https://club1-cb.org.au/');
+    assert.ok(club1Cp, 'Transient LLM failure should record LLM backoff checkpoint instead of leaving null');
+    assert.equal(club1Cp.lastCrawledAt, undefined);
+    assert.equal(club1Cp.lastLlmFailedAt, now.toISOString());
+    assert.equal(club1Cp.consecutiveLlmFailures, 1);
+    assert.match(club1Cp.lastLlmError, /503/);
     const club2Cp = await transientCache.read('drip_checkpoint|https://club2-cb.org.au/');
     assert.equal(club2Cp.lastYieldCount, 1);
     assert.equal(club2Cp.llmEnabled, true);
@@ -3036,5 +3044,262 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('Seam 32: escalates transient LLM-failure backoff (6h -> 24h -> 7d -> 30d), rotates behind untouched domains, preserves llmEnabled on partial yield, and surfaces Gemini timeout/fallback stats', async () => {
+    assert.deepEqual(DEFAULT_LLM_FAILURE_BACKOFF_SCHEDULE_MS, [
+      6 * 60 * 60 * 1000,
+      24 * 60 * 60 * 1000,
+      7 * 24 * 60 * 60 * 1000,
+      30 * 24 * 60 * 60 * 1000
+    ]);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-llm-backoff-'));
+    try {
+      const cache = createFileCacheStore(path.join(tmpDir, 'cache.json'));
+      const t0 = new Date('2026-12-23T00:00:00Z');
+      const venues = [
+        { id: 'venue_kings_park', name: 'Kings Park', coordinates: { lat: -31.9615, lng: 115.8435 } }
+      ];
+      const organizers = [
+        { id: 'org_flaky', name: 'Flaky Club', website: 'https://flakyclub.org.au/' },
+        { id: 'org_fresh', name: 'Fresh Club', website: 'https://freshclub.org.au/' }
+      ];
+      const firecrawlClient = {
+        async map(url) {
+          return { url, links: [url], fromCache: false };
+        },
+        async scrape(url) {
+          return {
+            url,
+            html: '<html><body><p>Club schedule</p></body></html>',
+            markdown: '# Club schedule\nTuesday 7pm',
+            links: []
+          };
+        },
+        async flushCache() {}
+      };
+      const failingGemini = {
+        getStats() {
+          return { timeouts: 1, standardFallbacks: 1, standardFallbackSuccesses: 0 };
+        },
+        async generateStructuredJson() {
+          const err = new Error('Gemini Flash request timed out after 60000ms');
+          err.code = 'GEMINI_TIMEOUT';
+          err.isTimeout = true;
+          throw err;
+        }
+      };
+
+      // Failure #1 -> 6h cooldown
+      const run1 = await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({ organizers: [organizers[0]], venues }),
+        firecrawlClient,
+        geminiClient: failingGemini,
+        cacheStore: cache,
+        dnsLookup: okDnsLookup,
+        options: { dryRun: false, maxDomains: 1, now: t0 },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+      assert.equal(run1.llmTimeouts, 1);
+      assert.equal(run1.llmStandardFallbacks, 1);
+      assert.equal(run1.llmStandardFallbackSuccesses, 0);
+
+      // At +3h: still in 6h cooldown -> skipped
+      const at3h = await selectDripOrganizerTargets({
+        organizersCatalog: organizers,
+        cacheStore: cache,
+        now: new Date(t0.getTime() + 3 * 60 * 60 * 1000),
+        llmEnabled: true
+      });
+      assert.deepEqual(at3h.map(t => t.websiteUrl), ['https://freshclub.org.au/']);
+
+      // At +7h: eligible again, but rotates BEHIND untouched freshclub because lastAttemptAtMs advanced
+      const at7h = await selectDripOrganizerTargets({
+        organizersCatalog: organizers,
+        cacheStore: cache,
+        now: new Date(t0.getTime() + 7 * 60 * 60 * 1000),
+        llmEnabled: true
+      });
+      assert.deepEqual(at7h.map(t => t.websiteUrl), ['https://freshclub.org.au/', 'https://flakyclub.org.au/']);
+
+      // Failure #2 at +7h -> 24h cooldown
+      const t2 = new Date(t0.getTime() + 7 * 60 * 60 * 1000);
+      await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({ organizers: [organizers[0]], venues }),
+        firecrawlClient,
+        geminiClient: failingGemini,
+        cacheStore: cache,
+        dnsLookup: okDnsLookup,
+        options: { dryRun: false, maxDomains: 1, now: t2 },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+      const cp2 = await cache.read('drip_checkpoint|https://flakyclub.org.au/');
+      assert.equal(cp2.consecutiveLlmFailures, 2);
+
+      // At t2 + 12h: still in 24h cooldown -> skipped
+      const atT2Plus12h = await selectDripOrganizerTargets({
+        organizersCatalog: [organizers[0]],
+        cacheStore: cache,
+        now: new Date(t2.getTime() + 12 * 60 * 60 * 1000),
+        llmEnabled: true
+      });
+      assert.equal(atT2Plus12h.length, 0);
+
+      // Recovery at t2 + 25h -> resets consecutiveLlmFailures to 0 and writes normal checkpoint
+      const t3 = new Date(t2.getTime() + 25 * 60 * 60 * 1000);
+      await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({ organizers: [organizers[0]], venues }),
+        firecrawlClient,
+        geminiClient: {
+          async generateStructuredJson() {
+            return { activities: [] };
+          }
+        },
+        cacheStore: cache,
+        dnsLookup: okDnsLookup,
+        options: { dryRun: false, maxDomains: 1, now: t3 },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+      const cpRecovered = await cache.read('drip_checkpoint|https://flakyclub.org.au/');
+      assert.equal(cpRecovered.consecutiveLlmFailures, 0);
+      assert.equal(cpRecovered.lastLlmFailedAt, null);
+      assert.equal(cpRecovered.lastCrawledAt, t3.toISOString());
+      assert.equal(cpRecovered.llmEnabled, true);
+
+      // Partial-yield domain (1 page yields, 1 page fails LLM) preserves llmEnabled: true and sets hadPartialLlmFailure: true
+      const partialCache = createFileCacheStore(path.join(tmpDir, 'partial-cache.json'));
+      const partialFirecrawl = {
+        async map(url) {
+          return { url, links: ['https://partialclub.org.au/timetable', 'https://partialclub.org.au/programs'], fromCache: false };
+        },
+        async scrape(url) {
+          return { url, html: '<html><body>Schedule</body></html>', markdown: `# ${url}`, links: [] };
+        },
+        async flushCache() {}
+      };
+      const partialGemini = {
+        async generateStructuredJson({ contextLabel }) {
+          if (contextLabel.endsWith('/programs')) {
+            const err = new Error('Gemini Flash request timed out after 60000ms');
+            err.isTimeout = true;
+            throw err;
+          }
+          return {
+            activities: [{
+              title: 'Wednesday Social Dance',
+              category: 'arts',
+              weekday: 'Wednesday',
+              start_time: '18:30',
+              venue_name: 'Kings Park',
+              is_noise: false,
+              confidence: 'high'
+            }]
+          };
+        }
+      };
+      await runOrganizerWebsiteSync({
+        adapter: createMemoryAdapter({
+          organizers: [{ id: 'org_partial', name: 'Partial Club', website: 'https://partialclub.org.au/' }],
+          venues
+        }),
+        firecrawlClient: partialFirecrawl,
+        geminiClient: partialGemini,
+        cacheStore: partialCache,
+        dnsLookup: okDnsLookup,
+        options: { dryRun: false, maxDomains: 1, maxUrlsPerDomain: 2, now: t0 },
+        logger: { log() {}, warn() {}, error() {} }
+      });
+      const partialCp = await partialCache.read('drip_checkpoint|https://partialclub.org.au/');
+      assert.equal(partialCp.lastYieldCount, 1);
+      assert.equal(partialCp.llmEnabled, true);
+      assert.equal(partialCp.hadPartialLlmFailure, true);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Seam 33: excludes dedicated external platforms (Facebook, Instagram, Eventbrite, Humanitix, Meetup) and scopes multi-tenant /v2/map links to tenant prefix', async () => {
+    assert.ok(EXCLUDED_EXTERNAL_PLATFORM_DOMAINS.includes('facebook.com'));
+    assert.equal(isExcludedExternalPlatformHost('https://www.facebook.com/events/898334329878154'), true);
+    assert.equal(isExcludedExternalPlatformHost('https://m.facebook.com/someclub'), true);
+    assert.equal(isExcludedExternalPlatformHost('https://www.instagram.com/someclub/'), true);
+    assert.equal(isExcludedExternalPlatformHost('https://www.eventbrite.com.au/o/someclub-123'), true);
+    assert.equal(isExcludedExternalPlatformHost('https://events.humanitix.com/host/someclub'), true);
+    assert.equal(isExcludedExternalPlatformHost('https://www.meetup.com/perth-runners/'), true);
+    assert.equal(isExcludedExternalPlatformHost('https://www.revolutionise.com.au/breakaways/'), false);
+
+    const now = new Date('2026-12-23T10:00:00+08:00');
+    const organizers = [
+      { id: 'org_fb_ev', name: 'FB Event Club', website: 'https://www.facebook.com/events/123456/' },
+      { id: 'org_ig', name: 'IG Club', website: 'https://www.instagram.com/perthdance/' },
+      { id: 'org_eb', name: 'EB Club', website: 'https://www.eventbrite.com.au/o/perth-123' },
+      { id: 'org_hx', name: 'HX Club', website: 'https://events.humanitix.com/host/perth' },
+      { id: 'org_mu', name: 'MU Club', website: 'https://www.meetup.com/perth-hikers/' },
+      { id: 'org_real', name: 'Real Club', website: 'https://realclub.org.au/' }
+    ];
+
+    const selected = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      harvestedDomains: [
+        { websiteUrl: 'https://www.facebook.com/harvestedclub/', organizerName: 'Harvested FB' }
+      ],
+      now,
+      force: true,
+      maxDomains: 10
+    });
+    assert.deepEqual(selected.map(t => t.organizer.id), ['org_real']);
+
+    // Explicit --organizer=<id> still allows targeting an excluded platform if operator explicitly requests it
+    const explicit = await selectDripOrganizerTargets({
+      organizersCatalog: organizers,
+      organizerId: 'org_fb_ev',
+      now,
+      maxDomains: 10
+    });
+    assert.deepEqual(explicit.map(t => t.organizer.id), ['org_fb_ev']);
+
+    // Multi-tenant /v2/map scoping: revolutionise.com.au/breakaways must only keep /breakaways/*
+    const revLinks = filterCandidateUrls(
+      [
+        'https://www.revolutionise.com.au/breakaways/events',
+        'https://www.revolutionise.com.au/breakaways/programs',
+        'https://www.revolutionise.com.au/canning/events',
+        'https://www.revolutionise.com.au/otherclub/timetable'
+      ],
+      'https://www.revolutionise.com.au/breakaways/',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(revLinks, [
+      'https://www.revolutionise.com.au/breakaways/events',
+      'https://www.revolutionise.com.au/breakaways/programs'
+    ]);
+
+    // Multi-tenant /v2/map scoping: sites.google.com/view/perthclub must only keep /view/perthclub/*
+    const gsitesLinks = filterCandidateUrls(
+      [
+        'https://sites.google.com/view/perthclub/classes',
+        'https://sites.google.com/view/otherclub/events'
+      ],
+      'https://sites.google.com/view/perthclub/',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(gsitesLinks, ['https://sites.google.com/view/perthclub/classes']);
+
+    // Multi-tenant host with root URL (no tenant path) falls back to baseUrl without pulling arbitrary tenant pages
+    const rootRevLinks = filterCandidateUrls(
+      ['https://www.revolutionise.com.au/canning/events'],
+      'https://www.revolutionise.com.au/',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(rootRevLinks, ['https://www.revolutionise.com.au/']);
+
+    // Subdomain-per-tenant host (already isolated by subdomain) retains its own subpages
+    const subRevLinks = filterCandidateUrls(
+      ['https://breakaways.revolutionise.com.au/events'],
+      'https://breakaways.revolutionise.com.au/',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(subRevLinks, ['https://breakaways.revolutionise.com.au/events']);
   });
 });

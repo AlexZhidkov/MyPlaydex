@@ -78,8 +78,38 @@ export const DEFAULT_SKIPPED_ORGANIZER_DOMAINS = Object.freeze([
   'armadaleraiders.com' // NXDOMAIN / ERR_SOCKS_CONNECTION_FAILED
 ]);
 
+/**
+ * External social and ticketing platforms excluded from Organizer website Firecrawl sync
+ * because they either have dedicated sync pipelines (Facebook, Eventbrite, Humanitix, Meetup)
+ * or sit behind login walls (Facebook, Instagram) and cause global `/v2/map` cross-contamination.
+ */
+export const EXCLUDED_EXTERNAL_PLATFORM_DOMAINS = Object.freeze([
+  'facebook.com',
+  'fb.com',
+  'instagram.com',
+  'eventbrite.com',
+  'eventbrite.com.au',
+  'humanitix.com',
+  'meetup.com'
+]);
+
 function normalizeSkipHost(hostname = '') {
   return String(hostname).trim().toLowerCase().replace(/^www\./, '');
+}
+
+/**
+ * Returns true if `websiteUrl` belongs to an excluded external social/ticketing platform
+ * (matching exact normalized host or any subdomain).
+ *
+ * @param {string} websiteUrl
+ * @param {Iterable<string>} [excludedDomains=EXCLUDED_EXTERNAL_PLATFORM_DOMAINS]
+ * @returns {boolean}
+ */
+export function isExcludedExternalPlatformHost(
+  websiteUrl,
+  excludedDomains = EXCLUDED_EXTERNAL_PLATFORM_DOMAINS
+) {
+  return isSkippedOrganizerDomain(websiteUrl, excludedDomains);
 }
 
 /**
@@ -139,6 +169,12 @@ export const DEFAULT_DEAD_DOMAIN_BACKOFF_SCHEDULE_MS = Object.freeze([
   DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
   90 * 24 * 60 * 60 * 1000,
   180 * 24 * 60 * 60 * 1000
+]);
+export const DEFAULT_LLM_FAILURE_BACKOFF_SCHEDULE_MS = Object.freeze([
+  6 * 60 * 60 * 1000,
+  24 * 60 * 60 * 1000,
+  7 * 24 * 60 * 60 * 1000,
+  30 * 24 * 60 * 60 * 1000
 ]);
 
 const HIGH_SIGNAL_KEYWORDS = [
@@ -313,9 +349,28 @@ function scoreCandidateUrl(parsedUrl) {
   return score;
 }
 
+function getMultiTenantPathScope(parsedBaseUrl, baseHost) {
+  const isApexMultiTenant = MULTI_TENANT_PLATFORM_HOSTS.has(baseHost);
+  const isWixSiteSubdomain = baseHost.endsWith('.wixsite.com');
+  if (!isApexMultiTenant && !isWixSiteSubdomain) {
+    return { scoped: false, prefix: null };
+  }
+  const segments = parsedBaseUrl.pathname.toLowerCase().split('/').filter(Boolean);
+  if (segments.length === 0) {
+    // Subdomain-hosted Wix root is already tenant-scoped by subdomain; apex multi-tenant root is not
+    return isWixSiteSubdomain ? { scoped: false, prefix: null } : { scoped: true, prefix: null };
+  }
+  if (baseHost === 'sites.google.com' && (segments[0] === 'view' || segments[0] === 'site')) {
+    return { scoped: true, prefix: segments.length >= 2 ? `/${segments[0]}/${segments[1]}` : null };
+  }
+  return { scoped: true, prefix: `/${segments[0]}` };
+}
+
 /**
  * Filters `/v2/map` (or extracted HTML) links to same-site high-signal activity/timetable/PDF URLs,
  * capped at `maxUrls` (default 5), falling back to `[baseUrl]` when `fallbackToBase` is true and none match.
+ * On multi-tenant hosts (e.g. `revolutionise.com.au`, `sites.google.com`, `wixsite.com`), links are
+ * additionally scoped to the organizer's tenant path prefix to prevent cross-tenant crawling.
  *
  * @param {Array<string>} [links=[]]
  * @param {string} baseUrl
@@ -330,7 +385,9 @@ export function filterCandidateUrls(
   const normalizedBase = normalizeWebsiteUrl(baseUrl);
   if (!normalizedBase) return [];
 
-  const baseHost = normalizeHost(new URL(normalizedBase).hostname);
+  const parsedBase = new URL(normalizedBase);
+  const baseHost = normalizeHost(parsedBase.hostname);
+  const tenantScope = getMultiTenantPathScope(parsedBase, baseHost);
   const cap = Number.isFinite(maxUrls) && maxUrls > 0 ? Math.floor(maxUrls) : DEFAULT_MAX_URLS_PER_DOMAIN;
   const excluded = excludeUrls instanceof Set
     ? excludeUrls
@@ -348,6 +405,15 @@ export function filterCandidateUrls(
     }
     if (normalizeHost(parsed.hostname) !== baseHost) {
       continue;
+    }
+    if (tenantScope.scoped) {
+      if (!tenantScope.prefix) {
+        continue;
+      }
+      const candidatePath = parsed.pathname.toLowerCase().replace(/\/+$/, '') || '/';
+      if (candidatePath !== tenantScope.prefix && !candidatePath.startsWith(`${tenantScope.prefix}/`)) {
+        continue;
+      }
     }
     const score = scoreCandidateUrl(parsed);
     if (score === null) continue;
@@ -462,12 +528,8 @@ function checkpointKeyForWebsite(websiteUrl) {
   return `drip_checkpoint|${websiteUrl}`;
 }
 
-async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage }) {
-  if (!cacheStore) return;
-  const key = checkpointKeyForWebsite(target.websiteUrl);
-  const prev = await cacheStore.read(key);
-  const prevFailures = Number.isFinite(prev?.consecutiveFailures) ? prev.consecutiveFailures : 0;
-  await cacheStore.write(key, {
+function buildPreservedFailureCheckpointBase(prev, target) {
+  return {
     organizerId: target.organizer.id,
     organizerName: target.organizer.name,
     isHarvestedDomain: Boolean(target.isHarvestedDomain),
@@ -475,9 +537,38 @@ async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage
     ...(prev?.lastCrawledAt ? { lastCrawledAt: prev.lastCrawledAt } : {}),
     ...(Number.isFinite(prev?.lastYieldCount) ? { lastYieldCount: prev.lastYieldCount } : {}),
     ...(typeof prev?.llmEnabled === 'boolean' ? { llmEnabled: prev.llmEnabled } : {}),
+    ...(prev?.lastFailedAt ? { lastFailedAt: prev.lastFailedAt } : {}),
+    ...(Number.isFinite(prev?.consecutiveFailures) ? { consecutiveFailures: prev.consecutiveFailures } : {}),
+    ...(prev?.lastError ? { lastError: prev.lastError } : {}),
+    ...(prev?.lastLlmFailedAt ? { lastLlmFailedAt: prev.lastLlmFailedAt } : {}),
+    ...(Number.isFinite(prev?.consecutiveLlmFailures) ? { consecutiveLlmFailures: prev.consecutiveLlmFailures } : {}),
+    ...(prev?.lastLlmError ? { lastLlmError: prev.lastLlmError } : {})
+  };
+}
+
+async function writeDeadDomainCheckpoint({ cacheStore, target, now, errorMessage }) {
+  if (!cacheStore) return;
+  const key = checkpointKeyForWebsite(target.websiteUrl);
+  const prev = await cacheStore.read(key);
+  const prevFailures = Number.isFinite(prev?.consecutiveFailures) ? prev.consecutiveFailures : 0;
+  await cacheStore.write(key, {
+    ...buildPreservedFailureCheckpointBase(prev, target),
     lastFailedAt: now.toISOString(),
     consecutiveFailures: prevFailures + 1,
     lastError: String(errorMessage || 'scrape_failed').slice(0, 240)
+  });
+}
+
+async function writeLlmFailureCheckpoint({ cacheStore, target, now, errorMessage }) {
+  if (!cacheStore) return;
+  const key = checkpointKeyForWebsite(target.websiteUrl);
+  const prev = await cacheStore.read(key);
+  const prevLlmFailures = Number.isFinite(prev?.consecutiveLlmFailures) ? prev.consecutiveLlmFailures : 0;
+  await cacheStore.write(key, {
+    ...buildPreservedFailureCheckpointBase(prev, target),
+    lastLlmFailedAt: now.toISOString(),
+    consecutiveLlmFailures: prevLlmFailures + 1,
+    lastLlmError: String(errorMessage || 'llm_extraction_failed').slice(0, 240)
   });
 }
 
@@ -492,18 +583,22 @@ async function readDripTargetBackoffState({
   productiveCooldownMs,
   zeroYieldBackoffMs,
   failureBackoffMs = DEFAULT_FAILURE_BACKOFF_MS,
-  deadDomainBackoffMs = DEFAULT_DEAD_DOMAIN_BACKOFF_MS
+  deadDomainBackoffMs = DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
+  llmFailureBackoffScheduleMs = DEFAULT_LLM_FAILURE_BACKOFF_SCHEDULE_MS
 }) {
   const checkpoint = cacheStore ? await cacheStore.read(checkpointKeyForWebsite(websiteUrl)) : null;
   const lastCrawledAtMs = checkpoint?.lastCrawledAt ? Date.parse(checkpoint.lastCrawledAt) : -Infinity;
   const lastFailedAtMs = checkpoint?.lastFailedAt ? Date.parse(checkpoint.lastFailedAt) : -Infinity;
+  const lastLlmFailedAtMs = checkpoint?.lastLlmFailedAt ? Date.parse(checkpoint.lastLlmFailedAt) : -Infinity;
   const lastYieldCount = Number.isFinite(checkpoint?.lastYieldCount) ? checkpoint.lastYieldCount : null;
   const checkpointLlmEnabled = checkpoint?.llmEnabled === true;
   const consecutiveFailures = Number.isFinite(checkpoint?.consecutiveFailures) ? checkpoint.consecutiveFailures : 0;
+  const consecutiveLlmFailures = Number.isFinite(checkpoint?.consecutiveLlmFailures) ? checkpoint.consecutiveLlmFailures : 0;
   const lastError = typeof checkpoint?.lastError === 'string' ? checkpoint.lastError : '';
   const lastAttemptAtMs = Math.max(
     Number.isFinite(lastCrawledAtMs) ? lastCrawledAtMs : -Infinity,
-    Number.isFinite(lastFailedAtMs) ? lastFailedAtMs : -Infinity
+    Number.isFinite(lastFailedAtMs) ? lastFailedAtMs : -Infinity,
+    Number.isFinite(lastLlmFailedAtMs) ? lastLlmFailedAtMs : -Infinity
   );
 
   if (!force && !refresh) {
@@ -537,6 +632,17 @@ async function readDripTargetBackoffState({
         failCooldownMs = deadDomainBackoffMs;
       }
       if ((nowMs - lastFailedAtMs) < failCooldownMs) {
+        return { skip: true, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
+      }
+    }
+
+    if (Number.isFinite(lastLlmFailedAtMs) && consecutiveLlmFailures > 0) {
+      const schedule = Array.isArray(llmFailureBackoffScheduleMs) && llmFailureBackoffScheduleMs.length > 0
+        ? llmFailureBackoffScheduleMs
+        : DEFAULT_LLM_FAILURE_BACKOFF_SCHEDULE_MS;
+      const scheduleIdx = Math.min(Math.max(0, consecutiveLlmFailures - 1), schedule.length - 1);
+      const llmFailCooldownMs = schedule[scheduleIdx];
+      if ((nowMs - lastLlmFailedAtMs) < llmFailCooldownMs) {
         return { skip: true, lastCrawledAtMs, lastFailedAtMs, lastAttemptAtMs, lastYieldCount };
       }
     }
@@ -664,6 +770,7 @@ export async function selectDripOrganizerTargets({
   zeroYieldBackoffMs = DEFAULT_ZERO_YIELD_BACKOFF_MS,
   failureBackoffMs = DEFAULT_FAILURE_BACKOFF_MS,
   deadDomainBackoffMs = DEFAULT_DEAD_DOMAIN_BACKOFF_MS,
+  llmFailureBackoffScheduleMs = DEFAULT_LLM_FAILURE_BACKOFF_SCHEDULE_MS,
   transientDnsFailureThreshold = DEFAULT_TRANSIENT_DNS_FAILURE_THRESHOLD,
   transientDnsCooldownMs = undefined,
   transientDnsCooldownScheduleMs = undefined,
@@ -700,6 +807,7 @@ export async function selectDripOrganizerTargets({
     const websiteUrl = normalizeWebsiteUrl(org.website);
     if (!websiteUrl) continue;
     if (!organizerId && isExcludedFixturePortalHost(websiteUrl)) continue;
+    if (!organizerId && isExcludedExternalPlatformHost(websiteUrl)) continue;
     if (!force && !organizerId && isSkippedOrganizerDomain(websiteUrl, skipDomains)) continue;
 
     const host = normalizeDomainHost(websiteUrl);
@@ -743,7 +851,8 @@ export async function selectDripOrganizerTargets({
       productiveCooldownMs,
       zeroYieldBackoffMs,
       failureBackoffMs,
-      deadDomainBackoffMs
+      deadDomainBackoffMs,
+      llmFailureBackoffScheduleMs
     });
     if (backoff.skip) continue;
 
@@ -760,6 +869,7 @@ export async function selectDripOrganizerTargets({
       const seedUrl = normalizeWebsiteUrl(seed?.url);
       if (!seedUrl || seenUrls.has(seedUrl)) continue;
       if (isExcludedFixtureUrl(seedUrl)) continue;
+      if (isExcludedExternalPlatformHost(seedUrl)) continue;
       if (!force && isSkippedOrganizerDomain(seedUrl, skipDomains)) continue;
 
       const backoff = await readDripTargetBackoffState({
@@ -773,7 +883,8 @@ export async function selectDripOrganizerTargets({
         productiveCooldownMs,
         zeroYieldBackoffMs,
         failureBackoffMs,
-        deadDomainBackoffMs
+        deadDomainBackoffMs,
+        llmFailureBackoffScheduleMs
       });
       if (backoff.skip) continue;
 
@@ -805,6 +916,7 @@ export async function selectDripOrganizerTargets({
       const host = normalizeDomainHost(websiteUrl);
       if (!websiteUrl || !host) continue;
       if (isExcludedFixturePortalHost(websiteUrl)) continue;
+      if (isExcludedExternalPlatformHost(websiteUrl)) continue;
       if (!force && isSkippedOrganizerDomain(websiteUrl, skipDomains)) continue;
       if (knownOrganizerHosts.has(host) || seenHosts.has(host)) continue;
 
@@ -819,7 +931,8 @@ export async function selectDripOrganizerTargets({
         productiveCooldownMs,
         zeroYieldBackoffMs,
         failureBackoffMs,
-        deadDomainBackoffMs
+        deadDomainBackoffMs,
+        llmFailureBackoffScheduleMs
       });
       if (backoff.skip) continue;
 
@@ -972,6 +1085,9 @@ function buildEmptySyncSummary({
     llmCalls: 0,
     llmSkippedUnchanged: 0,
     llmFailures: 0,
+    llmTimeouts: 0,
+    llmStandardFallbacks: 0,
+    llmStandardFallbackSuccesses: 0,
     llmCircuitBreakerTripped: false,
     llmCircuitBreakerReason: null,
     extractedCount: 0,
@@ -1219,6 +1335,7 @@ export async function runOrganizerWebsiteSync({
       let domainHadLlmFailure = false;
       let domainSkippedLlmDueToCircuitBreaker = false;
       let lastDomainError = '';
+      let lastDomainLlmError = '';
       let hadLocalSidecarError = false;
 
       for (let idx = 0; idx < candidateUrls.length; idx++) {
@@ -1269,8 +1386,11 @@ export async function runOrganizerWebsiteSync({
           const llmFailed = extractionResult.llmFailed;
           if (extractionResult.llmFailed) {
             domainHadLlmFailure = true;
+            if (extractionResult.llmError) {
+              lastDomainLlmError = extractionResult.llmError;
+            }
           }
-          if (extractionResult.llmSkippedDueToCircuitBreaker) {
+          if (extractionResult.llmSkippedDueToCircuitBreaker || extractionResult.llmCircuitBreakerTripped) {
             domainSkippedLlmDueToCircuitBreaker = true;
           }
           const rawActivities = extractionResult.activities;
@@ -1321,10 +1441,22 @@ export async function runOrganizerWebsiteSync({
             errorMessage: lastDomainError || 'scrape_failed'
           });
         }
-      } else if (domainYield === 0 && (domainHadLlmFailure || domainSkippedLlmDueToCircuitBreaker)) {
+      } else if (domainYield === 0 && domainSkippedLlmDueToCircuitBreaker) {
         logger?.warn?.(
-          `[Organizer Website Sync] Skipping 30-day zero-yield checkpoint for ${target.websiteUrl} due to ${domainHadLlmFailure ? 'LLM extraction failure' : 'LLM circuit breaker'}.`
+          `[Organizer Website Sync] Skipping 30-day zero-yield checkpoint for ${target.websiteUrl} due to LLM circuit breaker.`
         );
+      } else if (domainYield === 0 && domainHadLlmFailure) {
+        logger?.warn?.(
+          `[Organizer Website Sync] Recording transient LLM failure backoff for ${target.websiteUrl} (skipping 30-day zero-yield checkpoint).`
+        );
+        if (!dryRun && cacheStore) {
+          await writeLlmFailureCheckpoint({
+            cacheStore,
+            target,
+            now,
+            errorMessage: lastDomainLlmError || 'llm_extraction_failed'
+          });
+        }
       } else if (!dryRun && cacheStore) {
         pendingDomainCheckpoints.push({
           key: checkpointKeyForWebsite(target.websiteUrl),
@@ -1335,10 +1467,14 @@ export async function runOrganizerWebsiteSync({
             websiteUrl: target.websiteUrl,
             lastCrawledAt: now.toISOString(),
             lastYieldCount: domainYield,
-            llmEnabled: llmEnabled && !domainHadLlmFailure && !domainSkippedLlmDueToCircuitBreaker,
+            llmEnabled: Boolean(llmEnabled),
+            hadPartialLlmFailure: Boolean(domainHadLlmFailure || domainSkippedLlmDueToCircuitBreaker),
             lastFailedAt: null,
             consecutiveFailures: 0,
             lastError: null,
+            lastLlmFailedAt: null,
+            consecutiveLlmFailures: 0,
+            lastLlmError: null,
             mappedUrls: candidateUrls
           }
         });
@@ -1397,12 +1533,16 @@ export async function runOrganizerWebsiteSync({
     llmCircuitBreakerTripped,
     llmCircuitBreakerReason
   } = webExtractor.getStats();
+  const geminiStats = geminiClient?.getStats?.() || {};
+  const llmTimeouts = geminiStats.timeouts ?? 0;
+  const llmStandardFallbacks = geminiStats.standardFallbacks ?? 0;
+  const llmStandardFallbackSuccesses = geminiStats.standardFallbackSuccesses ?? 0;
   const placesLookupStats = placesVenueLookup?.getStats?.() || null;
   const staleLogSummary = dryRun
     ? `WouldDelete: ${deleteIds.length}, WouldPrune: ${prunedIds.length}`
     : `Deleted: ${deletedCount}, Pruned: ${prunedCount}`;
   logger?.log?.(
-    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, CreatedVenues: ${createdVenues.length} (upserted=${upsertedVenuesCount}), ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, llmSkippedUnchanged=${llmSkippedUnchanged}, failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
+    `[Organizer Website Sync] Domains: ${processedDomains}/${targets.length}, Mapped: ${mappedUrls}, Scraped: ${scrapedUrls}, Extracted: ${extractedCount}, Valid: ${validActivities.length}, Upserted: ${upsertedCount}, CreatedVenues: ${createdVenues.length} (upserted=${upsertedVenuesCount}), ${staleLogSummary}, llmEnabled=${llmEnabled}, llmCalls=${llmFallbackCalls}, llmSkippedUnchanged=${llmSkippedUnchanged}, llmTimeouts=${llmTimeouts}, llmStandardFallbacks=${llmStandardFallbacks} (ok=${llmStandardFallbackSuccesses}), failedDomains=${failedDomains}, dnsDeadDomains=${dnsDeadDomains}, dnsTransientFailures=${dnsTransientFailures}, dnsTransientCooldowns=${dnsTransientCooldowns} (dryRun=${dryRun})`
   );
 
   return {
@@ -1427,6 +1567,9 @@ export async function runOrganizerWebsiteSync({
     llmCalls: llmFallbackCalls,
     llmSkippedUnchanged,
     llmFailures,
+    llmTimeouts,
+    llmStandardFallbacks,
+    llmStandardFallbackSuccesses,
     llmCircuitBreakerTripped,
     llmCircuitBreakerReason,
     extractedCount,

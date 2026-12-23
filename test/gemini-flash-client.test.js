@@ -5,6 +5,7 @@ import {
   DEFAULT_GEMINI_FLEX_TIMEOUT_MS,
   DEFAULT_GEMINI_TIMEOUT_MS,
   GEMINI_CIRCUIT_OPEN_CODE,
+  GEMINI_TIMEOUT_CODE,
   createGeminiFlashClient,
   createGeminiFlashClientFromEnv
 } from '../src/gemini-flash-client.js';
@@ -149,11 +150,12 @@ describe('Gemini Flash Client', () => {
     assert.deepEqual(recovered, { items: ['yoga'] });
     assert.equal(retrySuccessClient.getCircuitBreakerState().tripped, false);
 
-    // Exhausting 503 throws without tripping the circuit breaker
+    // Exhausting 503 with fallback disabled throws without tripping the circuit breaker
     const sleeps503 = [];
     let fetches503 = 0;
     const client503 = createGeminiFlashClient({
       apiKey: 'test-key',
+      fallbackToStandard: false,
       sleepFn: async (ms) => sleeps503.push(ms),
       fetchFn: async () => {
         fetches503 += 1;
@@ -278,8 +280,8 @@ describe('Gemini Flash Client', () => {
   it('Seam 6: extends default timeout for flex tier and honors GEMINI_TIMEOUT_MS and explicit timeoutMs overrides', async () => {
     const flexClient = createGeminiFlashClientFromEnv({ GEMINI_API_KEY: 'test-key' });
     assert.equal(flexClient.serviceTier, 'flex');
-    assert.equal(flexClient.timeoutMs, 90000);
-    assert.equal(DEFAULT_GEMINI_FLEX_TIMEOUT_MS, 90000);
+    assert.equal(flexClient.timeoutMs, 60000);
+    assert.equal(DEFAULT_GEMINI_FLEX_TIMEOUT_MS, 60000);
 
     const standardClient = createGeminiFlashClientFromEnv({
       GEMINI_API_KEY: 'test-key',
@@ -297,6 +299,7 @@ describe('Gemini Flash Client', () => {
       { GEMINI_API_KEY: 'test-key', GEMINI_TIMEOUT_MS: '120000' },
       {
         timeoutMs: 15,
+        fallbackToStandard: false,
         fetchFn: (_url, init) => new Promise((_resolve, reject) => {
           init.signal.addEventListener('abort', () => {
             reject(init.signal.reason || new Error('aborted'));
@@ -307,7 +310,7 @@ describe('Gemini Flash Client', () => {
     assert.equal(explicitClient.timeoutMs, 15);
     await assert.rejects(
       () => explicitClient.generateStructuredJson({ prompt: 'Slow', responseSchema: SAMPLE_SCHEMA }),
-      /timed out after 15ms/i
+      (err) => /timed out after 15ms/i.test(err?.message) && err?.code === GEMINI_TIMEOUT_CODE && err?.isTimeout === true
     );
   });
 
@@ -365,6 +368,59 @@ describe('Gemini Flash Client', () => {
     assert.deepEqual(quotaRequests, ['flex', 'flex', 'flex']);
 
     const defaultClient = createGeminiFlashClientFromEnv({ GEMINI_API_KEY: 'test-key' });
-    assert.equal(defaultClient.fallbackToStandard, false);
+    assert.equal(defaultClient.fallbackToStandard, true);
+
+    const optOutClient = createGeminiFlashClientFromEnv({
+      GEMINI_API_KEY: 'test-key',
+      GEMINI_FLEX_FALLBACK_TO_STANDARD: 'false'
+    });
+    assert.equal(optOutClient.fallbackToStandard, false);
+  });
+
+  it('Seam 8: falls back from flex to standard on timeout by default and tracks timeout/fallback stats', async () => {
+    const tiers = [];
+    const warnings = [];
+    const client = createGeminiFlashClient({
+      apiKey: 'test-key',
+      timeoutMs: 15,
+      logger: { warn: (msg) => warnings.push(msg), error() {} },
+      fetchFn: (_url, init) => {
+        const body = JSON.parse(init.body);
+        tiers.push(body.serviceTier);
+        if (body.serviceTier === 'flex') {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              reject(init.signal.reason || new Error('aborted'));
+            });
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ items: ['recovered-from-timeout'] }) }] } }]
+            };
+          }
+        });
+      }
+    });
+
+    assert.equal(client.fallbackToStandard, true);
+    const result = await client.generateStructuredJson({
+      prompt: 'Stalled on flex',
+      responseSchema: SAMPLE_SCHEMA,
+      contextLabel: 'https://example.org/programs'
+    });
+
+    assert.deepEqual(tiers, ['flex', 'standard']);
+    assert.deepEqual(result, { items: ['recovered-from-timeout'] });
+    assert.ok(warnings.some(w => /timed out/i.test(w) && /falling back to standard/i.test(w)));
+    assert.deepEqual(client.getStats(), {
+      timeouts: 1,
+      standardFallbacks: 1,
+      standardFallbackSuccesses: 1
+    });
+    assert.equal(client.getCircuitBreakerState().tripped, false);
   });
 });
