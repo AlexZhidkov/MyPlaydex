@@ -8,13 +8,21 @@
 import { encodeGeohash } from './geohash.js';
 import { isGenericDirectoryFallbackUrl, resolveOrganizerFacebookUrl } from './url-utils.js';
 import {
+  DAY_NAME_TO_INT,
+  MONTH_NAME_TO_NUM,
+  findWeekday,
+  hasRecurrenceWord,
+  resolveOneOffSchedule,
+  resolveYearlessDate
+} from './schedule-recurrence.js';
+import {
   CANONICAL_CATEGORIES,
   computeActivityExpireAt,
   mergeNotDuplicateIds,
   normalizeCuratedFields
 } from '../public/shared/listing-domain.js';
 
-export { CANONICAL_CATEGORIES, computeActivityExpireAt };
+export { CANONICAL_CATEGORIES, DAY_NAME_TO_INT, computeActivityExpireAt };
 
 function buildOrganizerContact(contactInput = {}, raw = {}, website = null) {
   const rawFacebook = contactInput?.facebook || raw.facebook || raw.organizer?.facebook || null;
@@ -287,57 +295,6 @@ export function determineIsFree(costDescription = '', explicitIsFree = undefined
   return false;
 }
 
-export const DAY_NAME_TO_INT = {
-  sunday: 0,
-  sundays: 0,
-  sun: 0,
-  monday: 1,
-  mondays: 1,
-  mon: 1,
-  tuesday: 2,
-  tuesdays: 2,
-  tue: 2,
-  wednesday: 3,
-  wednesdays: 3,
-  wed: 3,
-  thursday: 4,
-  thursdays: 4,
-  thu: 4,
-  friday: 5,
-  fridays: 5,
-  fri: 5,
-  saturday: 6,
-  saturdays: 6,
-  sat: 6
-};
-
-const MONTH_NAME_TO_NUM = {
-  jan: 1,
-  january: 1,
-  feb: 2,
-  february: 2,
-  mar: 3,
-  march: 3,
-  apr: 4,
-  april: 4,
-  may: 5,
-  jun: 6,
-  june: 6,
-  jul: 7,
-  july: 7,
-  aug: 8,
-  august: 8,
-  sep: 9,
-  sept: 9,
-  september: 9,
-  oct: 10,
-  october: 10,
-  nov: 11,
-  november: 11,
-  dec: 12,
-  december: 12
-};
-
 const AWST_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Australia/Perth',
   year: 'numeric',
@@ -374,6 +331,7 @@ export function formatAwstDateTime(date) {
  * @param {object} [options]
  * @param {number | null} [options.fallbackYear]
  * @param {number | null} [options.fallbackMonth]
+ * @param {Date | string} [options.referenceDate] - When the text was read; dates text that names no year
  * @returns {string[]} Array of YYYY-MM-DD strings
  */
 export function extractDatesFromText(text, options = {}) {
@@ -402,7 +360,7 @@ export function extractDatesFromText(text, options = {}) {
 
   // 3. Human-readable day + month name + year (e.g. "8 November 2026", "08 Nov - 20 Dec 2026", "20 - 27 December 2026")
   const expandedText = trimmed.replace(
-    /\b(\d{1,2})\s*(?:[-–—]|to)\s*(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(20\d{2}))?\b/gi,
+    /\b(\d{1,2})(?:st|nd|rd|th)?\s*(?:[-–—]|to)\s*(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(20\d{2}))?\b/gi,
     (_, d1, d2, month, year) => year ? `${d1} ${month} ${year} - ${d2} ${month} ${year}` : `${d1} ${month} - ${d2} ${month}`
   );
   const explicitYearMatch = trimmed.match(/\b(20\d{2})\b/);
@@ -410,24 +368,32 @@ export function extractDatesFromText(text, options = {}) {
   const fallbackMonth = options.fallbackMonth ?? null;
 
   const parsed = [];
-  const namedRegex = /\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(20\d{2}))?\b/gi;
+  const namedRegex = /\b(\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[,\s]+(20\d{2}))?\b/gi;
   for (const m of expandedText.matchAll(namedRegex)) {
     const day = Number(m[1]);
     const month = MONTH_NAME_TO_NUM[m[2].toLowerCase()];
-    const explicitYear = m[3] ? Number(m[3]) : null;
+    const knownYear = m[3] ? Number(m[3]) : null;
     if (month && day >= 1 && day <= 31) {
-      parsed.push({ day, month, explicitYear, year: explicitYear });
+      parsed.push({ day, month, knownYear, year: knownYear });
     }
   }
   if (parsed.length === 0) return [];
-  if (!fallbackYear && parsed.every(d => !d.explicitYear)) return [];
+  if (!fallbackYear && parsed.every(d => !d.knownYear)) {
+    // Date the end of the range from when the text was read; the start then counts back from it.
+    const last = parsed[parsed.length - 1];
+    const weekdays = trimmed.match(/\b(?:sun|mon|tues|wednes|thurs|fri|satur)day\b/gi);
+    const weekday = weekdays ? DAY_NAME_TO_INT[weekdays[weekdays.length - 1].toLowerCase()] : null;
+    const lastDate = options.referenceDate ? resolveYearlessDate({ ...last, weekday }, options.referenceDate) : null;
+    if (!lastDate) return [];
+    last.knownYear = Number(lastDate.slice(0, 4));
+  }
 
   const first = parsed[0];
-  if (first.explicitYear) {
-    first.year = first.explicitYear;
-  } else if (parsed.length >= 2 && parsed[parsed.length - 1].explicitYear) {
+  if (first.knownYear) {
+    first.year = first.knownYear;
+  } else if (parsed.length >= 2 && parsed[parsed.length - 1].knownYear) {
     const last = parsed[parsed.length - 1];
-    first.year = last.month < first.month ? last.explicitYear - 1 : last.explicitYear;
+    first.year = last.month < first.month ? last.knownYear - 1 : last.knownYear;
   } else if (
     parsed.length >= 2 &&
     fallbackMonth &&
@@ -440,8 +406,8 @@ export function extractDatesFromText(text, options = {}) {
   }
 
   for (let i = 1; i < parsed.length; i++) {
-    if (parsed[i].explicitYear) {
-      parsed[i].year = parsed[i].explicitYear;
+    if (parsed[i].knownYear) {
+      parsed[i].year = parsed[i].knownYear;
     } else if (parsed[i - 1].year) {
       parsed[i].year = parsed[i].month < parsed[i - 1].month ? parsed[i - 1].year + 1 : parsed[i - 1].year;
     }
@@ -485,7 +451,7 @@ export function extractTimesFromText(text) {
  * Parses raw date/time information into structured schedule fields in AWST.
  *
  * @param {object} raw
- * @param {string} [nowIso]
+ * @param {string} [nowIso] - When the source was read; dates text that names no year
  * @returns {object} Canonical schedule object
  */
 export function parseSchedule(raw, nowIso) {
@@ -510,14 +476,14 @@ export function parseSchedule(raw, nowIso) {
   // Check if startTime or startDate contains human-readable weekly recurrence or weekday names
   const scheduleTextCandidates = [startTime, startDate, endTime, endDate].filter((v) => typeof v === 'string');
   for (const text of scheduleTextCandidates) {
-    if (/\b(every|weekly|sundays|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays)\b/i.test(text)) {
+    if (hasRecurrenceWord(text)) {
       recurrence = 'weekly';
     }
-    const dayMatch = text.match(/\b(sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\b/i);
-    if (dayMatch && inferredDayOfWeek === null) {
-      inferredDayOfWeek = DAY_NAME_TO_INT[dayMatch[1].toLowerCase()];
-    }
+    inferredDayOfWeek ??= findWeekday(text);
   }
+
+  // A year-less date inside weekly wording may be an exception or a term boundary, so only date one-offs.
+  const dateOptions = recurrence === 'none' && nowIso ? { referenceDate: nowIso } : {};
 
   // Process start time if it contains an ISO timestamp (e.g. "2026-11-20T17:00:00+08:00")
   if (startTime && typeof startTime === 'string' && /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/.test(startTime.trim())) {
@@ -531,7 +497,7 @@ export function parseSchedule(raw, nowIso) {
     }
   } else if (startTime && typeof startTime === 'string' && !/^\d{2}:\d{2}$/.test(startTime.trim())) {
     // Extract human-readable dates and times (e.g. from EventDisplayDate)
-    const extractedDates = extractDatesFromText(startTime);
+    const extractedDates = extractDatesFromText(startTime, dateOptions);
     const extractedTimes = extractTimesFromText(startTime);
     if (!startDate && extractedDates.length >= 1) {
       startDate = extractedDates[0];
@@ -547,7 +513,7 @@ export function parseSchedule(raw, nowIso) {
 
   // Normalize startDate if it is a human-readable date string rather than YYYY-MM-DD
   if (startDate && typeof startDate === 'string' && !/^\d{4}-\d{2}-\d{2}$/.test(startDate.trim())) {
-    const extractedDates = extractDatesFromText(startDate);
+    const extractedDates = extractDatesFromText(startDate, dateOptions);
     startDate = extractedDates[0] || null;
     if (!endDate && extractedDates.length >= 2) {
       endDate = extractedDates[1];
@@ -565,7 +531,7 @@ export function parseSchedule(raw, nowIso) {
       endTime = awst.time;
     }
   } else if (endTime && typeof endTime === 'string' && !/^\d{2}:\d{2}$/.test(endTime.trim())) {
-    const extractedDates = extractDatesFromText(endTime);
+    const extractedDates = extractDatesFromText(endTime, dateOptions);
     const extractedTimes = extractTimesFromText(endTime);
     if (!endDate && extractedDates.length >= 1 && recurrence === 'none') {
       endDate = extractedDates[extractedDates.length - 1];
@@ -575,7 +541,7 @@ export function parseSchedule(raw, nowIso) {
 
   // Normalize endDate if it is a human-readable date string rather than YYYY-MM-DD
   if (endDate && typeof endDate === 'string' && !/^\d{4}-\d{2}-\d{2}$/.test(endDate.trim())) {
-    const extractedDates = extractDatesFromText(endDate);
+    const extractedDates = extractDatesFromText(endDate, dateOptions);
     endDate = extractedDates[extractedDates.length - 1] || null;
   }
 
@@ -1351,7 +1317,13 @@ export function sanitizeActivity(raw = {}, options = {}) {
   const demographics = extractDemographics(raw);
 
   const nowIso = new Date().toISOString();
-  const schedule = parseSchedule(raw, nowIso);
+  const readAt = options.now ? new Date(options.now).toISOString() : nowIso;
+  const schedule = resolveOneOffSchedule({
+    schedule: parseSchedule(raw, readAt),
+    title,
+    description,
+    referenceDate: readAt
+  });
   const expireAt = computeActivityExpireAt(schedule);
 
   const createdAt = raw.created_at || nowIso;

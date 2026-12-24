@@ -5,6 +5,7 @@
  */
 
 import { determineIsFree } from '../sanitizer.js';
+import { findWeekday, isWeeklyScheduleText } from '../schedule-recurrence.js';
 import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
@@ -37,15 +38,6 @@ const DEFAULT_USER_AGENT = 'Mozilla/5.0 (compatible; MyPlaydexCrawler/1.0; +http
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_DETAIL_DELAY_MS = 300;
 const DEFAULT_TIMEOUT_MS = 20000;
-const DAY_NAME_TO_INT = {
-  sunday: 0, sundays: 0,
-  monday: 1, mondays: 1,
-  tuesday: 2, tuesdays: 2,
-  wednesday: 3, wednesdays: 3,
-  thursday: 4, thursdays: 4,
-  friday: 5, fridays: 5,
-  saturday: 6, saturdays: 6
-};
 
 function createTimeoutSignal(parentSignal, timeoutMs) {
   if (typeof AbortSignal === 'undefined' || typeof AbortSignal.timeout !== 'function') {
@@ -541,9 +533,8 @@ function resolveHydratedSchedule(item, detail) {
   const timeText = detail.timeText || item.timeText || '';
   const parsedTimes = extractTimePair(timeText);
 
-  const isWeekly = /\b(every|weekly|sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\b/i.test(dateFreq);
-  const dayMatch = dateFreq.match(/\b(sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\b/i);
-  const dayOfWeek = dayMatch ? DAY_NAME_TO_INT[dayMatch[1].toLowerCase()] : null;
+  const isWeekly = isWeeklyScheduleText(dateFreq);
+  const dayOfWeek = findWeekday(dateFreq);
 
   const nextDate = item.nextDate || '';
   const calStart = detail.calendarStart;

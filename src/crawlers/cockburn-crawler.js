@@ -5,6 +5,7 @@
  */
 
 import { determineIsFree, slugify } from '../sanitizer.js';
+import { findWeekday, isWeeklyScheduleText } from '../schedule-recurrence.js';
 import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
@@ -70,7 +71,6 @@ const DEPARTMENT_TAG_MAP = {
 
 const MONTH_PREFIX_REGEX = /^(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2}),?\s+(\d{4})$/i;
 const SAME_MONTH_RANGE_REGEX = /\b(\d{1,2})\s*[-–—]\s*(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{4})\b/gi;
-const RECURRING_WEEKDAY_REGEX = /\b(every|weekly|fortnightly|sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\b/i;
 
 export const COCKBURN_CONFIG = {
   source: 'cockburn',
@@ -589,18 +589,13 @@ export function buildCockburnSchedule(card = {}) {
   }
 
   const infoText = String(card.infoText || '').trim();
-  if (infoText && RECURRING_WEEKDAY_REGEX.test(infoText)) {
-    return {
-      startTime: [infoText, normalizedClock].filter(Boolean).join(', ') || null,
-      endDate: null,
-      recurrence: 'weekly'
-    };
-  }
+  const isWeekly = isWeeklyScheduleText(infoText) || /\bfortnightly\b/i.test(infoText);
+  const describesSchedule = isWeekly || findWeekday(infoText) !== null;
 
   return {
-    startTime: normalizedClock || null,
+    startTime: [describesSchedule ? infoText : '', normalizedClock].filter(Boolean).join(', ') || null,
     endDate: null,
-    recurrence: 'none'
+    recurrence: isWeekly ? 'weekly' : 'none'
   };
 }
 

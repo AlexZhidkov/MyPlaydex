@@ -5,6 +5,7 @@
  * returning rendered `<article>` cards plus `recordCountValue` and `hasnextpage` markers.
  */
 
+import { findWeekday, isWeeklyScheduleText } from '../schedule-recurrence.js';
 import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
@@ -228,35 +229,18 @@ function extractArticleCards(html = '', baseUrl = '') {
   return cards;
 }
 
-const DAY_NAME_TO_INT = {
-  sunday: 0, sundays: 0,
-  monday: 1, mondays: 1,
-  tuesday: 2, tuesdays: 2,
-  wednesday: 3, wednesdays: 3,
-  thursday: 4, thursdays: 4,
-  friday: 5, fridays: 5,
-  saturday: 6, saturdays: 6
-};
-
-const MONTH_NAME_REGEX = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
-
 function normalizeKenticoSchedule(dateText = '') {
   const scheduleText = normalizeTimeRangeText(dateText || '').trim();
   if (!scheduleText) {
     return { scheduleText: '', recurrence: 'none', dayOfWeek: null };
   }
 
-  const dayMatch = scheduleText.match(/\b(sundays?|mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?)\b/i);
-  const dayOfWeek = dayMatch ? DAY_NAME_TO_INT[dayMatch[1].toLowerCase()] : null;
-
-  const hasExplicitRecurrenceWord = /\b(every|weekly|sundays|mondays|tuesdays|wednesdays|thursdays|fridays|saturdays)\b/i.test(scheduleText);
-  const hasCalendarDate = MONTH_NAME_REGEX.test(scheduleText) || /\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b/.test(scheduleText);
-  const isWeekly = hasExplicitRecurrenceWord || (dayOfWeek !== null && !hasCalendarDate);
+  const isWeekly = isWeeklyScheduleText(scheduleText);
 
   return {
     scheduleText,
     recurrence: isWeekly ? 'weekly' : 'none',
-    dayOfWeek: isWeekly ? dayOfWeek : null
+    dayOfWeek: isWeekly ? findWeekday(scheduleText) : null
   };
 }
 
@@ -412,7 +396,8 @@ export function createKenticoAwPageTypeListingCrawler(config, options = {}) {
               title: raw.title,
               category: card.rawTags.join(', '),
               venueName: raw.venue_name || '',
-              start_time: raw.start_time || ''
+              start_time: raw.start_time || '',
+              recurrence: raw.recurrence
             }, filterOptions)) {
               continue;
             }

@@ -8,6 +8,7 @@
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import {
   clearPossibleDuplicateFlag,
+  computeActivityExpireAt,
   isFallbackVenueOrCentroid
 } from '../public/shared/listing-domain.js';
 import { computeTokenSimilarity, tokenizeNormalized } from './entity-matcher.js';
@@ -18,6 +19,7 @@ import {
   reviewIngestionBorderlineDuplicates
 } from './duplicate-activity-reviewer.js';
 import { mergeActivityDocuments, slugify } from './sanitizer.js';
+import { resolveOneOffSchedule, toOneOff } from './schedule-recurrence.js';
 
 const SOURCE_PRIORITY = {
   eventbrite: 6,
@@ -984,6 +986,30 @@ function getCostCompletenessScore(doc) {
   return 0;
 }
 
+/**
+ * Weekly absorbs a dated occurrence (ADR 0010), so a one-off mislabelled as weekly would erase
+ * the other side's real date. Both sides describe the same Activity, so the text of either one
+ * can expose the mislabelling. A date the other side already states outranks one read from text.
+ *
+ * @returns {[object | undefined, object | undefined]} Existing and incoming schedules, corrected
+ */
+function withoutMislabelledWeekly(existingDoc, incomingDoc) {
+  const title = `${existingDoc.title || ''}\n${incomingDoc.title || ''}`;
+  const description = `${existingDoc.description || ''}\n${incomingDoc.description || ''}`;
+  const readAtMs = toTimestampMillis(incomingDoc.updated_at);
+  const referenceDate = Number.isFinite(readAtMs) ? readAtMs : Date.now();
+
+  const correct = (schedule, otherSchedule) => {
+    const resolved = resolveOneOffSchedule({ schedule, title, description, referenceDate });
+    const otherIsDated = otherSchedule?.recurrence !== 'weekly' && Boolean(otherSchedule?.start_date);
+    return resolved !== schedule && otherIsDated ? toOneOff(schedule) : resolved;
+  };
+  return [
+    correct(existingDoc.schedule, incomingDoc.schedule),
+    correct(incomingDoc.schedule, existingDoc.schedule)
+  ];
+}
+
 function mergeSchedule(prevSchedule = {}, nextSchedule = {}, { prevPriority = 0, nextPriority = 0, isSingleSameSource = false } = {}) {
   const isWeekly = prevSchedule.recurrence === 'weekly' || nextSchedule.recurrence === 'weekly';
 
@@ -1073,7 +1099,10 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
     ? costScoreB >= costScoreA
     : (costScoreB > costScoreA || (costScoreB === costScoreA && nextPriority > prevPriority));
 
-  const mergedSchedule = mergeSchedule(existingDoc.schedule, incomingDoc.schedule, priorityCtx);
+  const mergedSchedule = mergeSchedule(
+    ...withoutMislabelledWeekly(existingDoc, incomingDoc),
+    priorityCtx
+  );
 
   const chosenVenue = useIncomingVenue ? incomingDoc.venue : existingDoc.venue;
   const chosenOrganizer = useIncomingOrg ? incomingDoc.organizer : existingDoc.organizer;
@@ -1159,7 +1188,9 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
     venue: chosenVenue,
     organizer: chosenOrganizer,
     schedule: mergedSchedule,
-    expire_at: mergedSchedule.recurrence === 'weekly' ? null : (incomingDoc.expire_at ?? existingDoc.expire_at ?? null),
+    expire_at: mergedSchedule.recurrence === 'weekly'
+      ? null
+      : (incomingDoc.expire_at ?? existingDoc.expire_at ?? computeActivityExpireAt(mergedSchedule)),
     cost: chosenCost,
     demographics: chosenDemographics,
     needs_review: needsReview,
@@ -1221,7 +1252,7 @@ function findBestCandidateMatch(incoming, catalog, index = null) {
   return { bestMergeIndex, bestMergeMatch, bestBorderlineIndex, bestBorderlineMatch };
 }
 
-function toCreatedAtMillis(value) {
+function toTimestampMillis(value) {
   if (value === undefined || value === null) return Infinity;
   if (typeof value?.toMillis === 'function') {
     const ms = value.toMillis();
@@ -1395,8 +1426,8 @@ function mergeClusterPair(survivor, doc) {
  * @returns {object} Deduplication plan with clusters, borderlinePairs, updates, deletes, and stats
  */
 function compareActivitySurvivorOrder(a, b) {
-  const aMs = toCreatedAtMillis(a?.created_at);
-  const bMs = toCreatedAtMillis(b?.created_at);
+  const aMs = toTimestampMillis(a?.created_at);
+  const bMs = toTimestampMillis(b?.created_at);
   if (aMs !== bMs) return aMs < bMs ? -1 : 1;
 
   const curationDiff = Number(b?.needs_review === false) - Number(a?.needs_review === false);

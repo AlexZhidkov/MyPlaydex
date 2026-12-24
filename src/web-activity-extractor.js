@@ -16,6 +16,7 @@ import {
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 import { isExcludedFixtureUrl } from './excluded-sources.js';
 import { CANONICAL_CATEGORIES, normalizeSport, parseSchedule } from './sanitizer.js';
+import { resolveOneOffSchedule } from './schedule-recurrence.js';
 
 export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
 export const DEFAULT_WEBSITE_SOURCE = 'organizer_website';
@@ -64,6 +65,8 @@ export const ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION = [
   '',
   'Rules:',
   '- Only extract real, scheduled in-person activities with either an explicit calendar date (start_date as YYYY-MM-DD) OR a recurring weekly weekday (weekday as Sunday..Saturday with start_date null).',
+  '- A weekday beside a calendar date describes that one date, not a recurrence (e.g. "Friday 5th March 2027" or "Thursday 31 December"): set start_date and leave weekday as null. When the year is missing, use the next occurrence of that date on or after Today.',
+  '- Only set weekday when the source presents a repeating session. Never use it for a one-off (e.g. a concert, party, New Year\'s Eve or "final" session) whose date is missing; leave both weekday and start_date as null.',
   '- For undated recurring weekly timetable classes, set weekday (e.g. "Tuesday") and leave start_date and end_date as null.',
   '- For multi-row weekly timetables (tables or grouped-by-day class schedules), emit one separate activity entry per class session row with its specific weekday, start_time, end_time, and facility-level venue_name.',
   '- Set venue_name to the building or facility name only (e.g. "ATI Martial Arts Joondalup" rather than "ATI Martial Arts Joondalup - Floor 1" or "Room B1, Kalamunda Christian School"); omit room, floor, mat, studio, or court suffixes from venue_name and put them in description if helpful. Never put a class title into venue_name.',
@@ -438,6 +441,27 @@ function isLowConfidence(confidence) {
 }
 
 /**
+ * Settles whether an extracted item is dated or weekly. The model sometimes reports a dated
+ * one-off as a bare weekday, so an undated weekday is checked against the item's own text.
+ */
+function resolveExtractedDates({ item, title, description, weekdayInt, now }) {
+  const startDate = normalizeDateOnly(item.start_date);
+  if (startDate) {
+    return { startDate, endDate: normalizeDateOnly(item.end_date), isWeekly: false };
+  }
+  if (weekdayInt === null) {
+    return { startDate: null, endDate: null, isWeekly: false };
+  }
+  const resolved = resolveOneOffSchedule({
+    schedule: { recurrence: 'weekly', start_date: null, end_date: null, day_of_week: weekdayInt },
+    title,
+    description,
+    referenceDate: now
+  });
+  return { startDate: resolved.start_date, endDate: resolved.end_date, isWeekly: resolved.recurrence === 'weekly' };
+}
+
+/**
  * Applies ADR 0013 hard-drop guardrails and weekly/dated schedule normalization
  * to raw structured items returned by Gemini Flash.
  *
@@ -464,14 +488,14 @@ export function filterAndNormalizeGeminiActivities(
     const title = typeof item.title === 'string' ? item.title.trim() : '';
     if (!title) continue;
 
-    const startDate = normalizeDateOnly(item.start_date);
-    const endDate = normalizeDateOnly(item.end_date);
+    const description = typeof item.description === 'string' ? item.description.trim() : '';
     const startTime = normalizeTime24(item.start_time);
     const endTime = normalizeTime24(item.end_time);
     const weekdayInt = normalizeWeekdayInt(item.weekday ?? item.day_of_week);
+    const { startDate, endDate, isWeekly } = resolveExtractedDates({ item, title, description, weekdayInt, now: nowMs });
 
-    // Must have either an explicit calendar date OR a recurring weekday
-    if (!startDate && weekdayInt === null) continue;
+    // Must have either an explicit calendar date OR a genuinely recurring weekday
+    if (!startDate && !isWeekly) continue;
 
     let schedule;
     let scheduleKey;
@@ -509,7 +533,6 @@ export function filterAndNormalizeGeminiActivities(
       scheduleKey = `weekly-${weekdayInt}-${startTime || 'tbd'}`;
     }
 
-    const description = typeof item.description === 'string' ? item.description.trim() : '';
     const venueName = typeof item.venue_name === 'string' ? item.venue_name.trim() : '';
     const venueAddress = typeof item.address === 'string' ? item.address.trim() : '';
     const costDescription = typeof item.cost_description === 'string' ? item.cost_description.trim() : '';
