@@ -40,6 +40,7 @@ export {
 };
 import { createFileCacheStore } from './file-cache.js';
 import {
+  hasMatchingPathSegment,
   isExcludedFixturePortalHost,
   isExcludedFixtureUrl
 } from './excluded-sources.js';
@@ -196,6 +197,21 @@ const HIGH_SIGNAL_KEYWORDS = [
   '/activities'
 ];
 
+const EXCLUDED_NON_ACTIVITY_PATH_SEGMENTS = new Set([
+  'product',
+  'products',
+  'shop',
+  'cart',
+  'checkout',
+  'product-category',
+  'product-tag',
+  'my-account',
+  'tag',
+  'category',
+  'author',
+  'feed'
+]);
+
 const EXTERNAL_PLATFORM_SOURCES = new Set(['eventbrite', 'meetup', 'facebook']);
 const EXTERNAL_PLATFORM_URL_REGEX = /\b(?:eventbrite\.|meetup\.|facebook\.com|fb\.com)\b/i;
 
@@ -322,7 +338,10 @@ function normalizeHost(hostname = '') {
 }
 
 function scoreCandidateUrl(parsedUrl) {
-  if (isExcludedFixtureUrl(parsedUrl.href)) {
+  if (
+    isExcludedFixtureUrl(parsedUrl.href) ||
+    hasMatchingPathSegment(parsedUrl.pathname, EXCLUDED_NON_ACTIVITY_PATH_SEGMENTS)
+  ) {
     return null;
   }
   if (parsedUrl.pathname.toLowerCase().endsWith('.pdf')) {

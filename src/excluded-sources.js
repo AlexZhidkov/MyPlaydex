@@ -111,17 +111,17 @@ function extractPathname(urlOrPath) {
 }
 
 /**
- * Returns true if a URL or path contains an excluded fixture/ladder/draw path
- * segment, or points to a `.pdf` whose filename matches excluded fixture keywords.
+ * Extracts normalized (URI-decoded, trimmed, lowercase) non-empty path segments
+ * from a URL or pathname string.
  *
  * @param {unknown} urlOrPath
- * @returns {boolean}
+ * @returns {Array<string>}
  */
-export function isExcludedFixturePath(urlOrPath) {
+export function extractNormalizedPathSegments(urlOrPath) {
   const pathname = extractPathname(urlOrPath);
-  if (!pathname) return false;
+  if (!pathname) return [];
 
-  const segments = pathname
+  return pathname
     .split('/')
     .map(segment => {
       try {
@@ -131,6 +131,30 @@ export function isExcludedFixturePath(urlOrPath) {
       }
     })
     .filter(Boolean);
+}
+
+/**
+ * Returns true if any normalized path segment in `urlOrPath` is in `segmentSet`.
+ *
+ * @param {unknown} urlOrPath
+ * @param {Set<string>} segmentSet
+ * @returns {boolean}
+ */
+export function hasMatchingPathSegment(urlOrPath, segmentSet) {
+  if (!(segmentSet instanceof Set) || segmentSet.size === 0) return false;
+  return extractNormalizedPathSegments(urlOrPath).some(segment => segmentSet.has(segment));
+}
+
+/**
+ * Returns true if a URL or path contains an excluded fixture/ladder/draw path
+ * segment, or points to a `.pdf` whose filename matches excluded fixture keywords.
+ *
+ * @param {unknown} urlOrPath
+ * @returns {boolean}
+ */
+export function isExcludedFixturePath(urlOrPath) {
+  const segments = extractNormalizedPathSegments(urlOrPath);
+  if (segments.length === 0) return false;
 
   for (const segment of segments) {
     if (EXCLUDED_FIXTURE_PATH_SEGMENT_SET.has(segment)) {

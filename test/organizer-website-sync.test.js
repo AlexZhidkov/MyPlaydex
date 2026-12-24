@@ -3302,4 +3302,51 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     );
     assert.deepEqual(subRevLinks, ['https://breakaways.revolutionise.com.au/events']);
   });
+
+  it('filterCandidateUrls rejects shop and taxonomy path segments even when they contain high-signal keywords', () => {
+    const uwalac = filterCandidateUrls(
+      [
+        'https://uwalac.com/product/training-shirt',
+        'https://uwalac.com/products/social-hoodie',
+        'https://uwalac.com/shop/training-gear',
+        'https://uwalac.com/cart/events',
+        'https://uwalac.com/checkout/classes',
+        'https://uwalac.com/product-category/training-wear',
+        'https://uwalac.com/product-tag/programs',
+        'https://uwalac.com/my-account/events',
+        'https://uwalac.com/training-times',
+        'https://uwalac.com/workshops'
+      ],
+      'https://uwalac.com/',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(uwalac, [
+      'https://uwalac.com/training-times',
+      'https://uwalac.com/workshops'
+    ]);
+
+    const karate = filterCandidateUrls(
+      [
+        'https://karateforlife.net/tag/training-at-home',
+        'https://karateforlife.net/category/training-tips',
+        'https://karateforlife.net/author/training-admin',
+        'https://karateforlife.net/events/feed'
+      ],
+      'https://karateforlife.net/',
+      { maxUrls: 5 }
+    );
+    assert.deepEqual(karate, ['https://karateforlife.net/']);
+
+    // Case-insensitive and percent-encoded segments are also rejected
+    const encoded = filterCandidateUrls(
+      [
+        'https://perthclub.org.au/Product/training-shirt',
+        'https://perthclub.org.au/%74%61%67/training-at-home',
+        'https://perthclub.org.au/Shop/classes'
+      ],
+      'https://perthclub.org.au/',
+      { maxUrls: 5, fallbackToBase: false }
+    );
+    assert.deepEqual(encoded, []);
+  });
 });
