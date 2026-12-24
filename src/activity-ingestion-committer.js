@@ -19,7 +19,7 @@ import {
 } from './activity-classifier.js';
 import { extractCanonicalEntities } from './sanitizer.js';
 
-function createEmptyLlmStats() {
+export function createEmptyLlmStats() {
   return {
     candidates: 0,
     evaluated: 0,

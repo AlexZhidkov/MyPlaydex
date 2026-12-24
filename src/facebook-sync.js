@@ -30,7 +30,7 @@ import {
   resolveOrganizerFacebookUrl
 } from './url-utils.js';
 import { createVenueResolver } from './venue-resolver.js';
-import { createActivityIngestionCommitter } from './activity-ingestion-committer.js';
+import { createActivityIngestionCommitter, createEmptyLlmStats } from './activity-ingestion-committer.js';
 
 export { extractFacebookEvents };
 
@@ -466,6 +466,9 @@ async function fetchTargetPayload({ url, fetchFn, cacheStore, refresh, facebookC
   }
 
   const nonEntity = isCometNonEntityRoute(body);
+  if (runState && !nonEntity) {
+    runState.successfulFetches += 1;
+  }
   if (cacheStore) {
     try {
       await cacheStore.write(
@@ -680,6 +683,84 @@ async function ingestExtractedEvent(ev, { venueResolver, organizersCatalog, pare
   return { status: 'valid', activity };
 }
 
+function createLazyActivityCommitter({
+  adapter,
+  existingActivities,
+  venueResolver,
+  geminiClient,
+  decisionClient,
+  noLlm,
+  dryRun,
+  autoFlushSize,
+  shouldPersist,
+  logger
+}) {
+  let committer = null;
+  const bufferedActivities = [];
+
+  const ensureCommitter = async () => {
+    if (committer) return committer;
+    const initialActivities = Array.isArray(existingActivities)
+      ? existingActivities
+      : (adapter?.scanActivities ? await adapter.scanActivities() : []);
+    committer = createActivityIngestionCommitter({
+      activitiesCatalog: initialActivities,
+      adapter,
+      venueResolver,
+      geminiClient,
+      decisionClient,
+      noLlm,
+      dryRun,
+      autoFlushSize,
+      logger
+    });
+    if (bufferedActivities.length > 0) {
+      const pending = bufferedActivities.splice(0, bufferedActivities.length);
+      for (const activity of pending) {
+        await committer.stage(activity);
+      }
+    }
+    return committer;
+  };
+
+  return {
+    async stage(activity) {
+      if (shouldPersist()) {
+        const active = await ensureCommitter();
+        return active.stage(activity);
+      }
+      bufferedActivities.push(activity);
+      return { activity };
+    },
+    async flush() {
+      if (!shouldPersist()) {
+        return { upserted: 0, upsertedVenues: 0, deleted: 0, pruned: 0 };
+      }
+      const hasPendingWork = Boolean(
+        committer ||
+        bufferedActivities.length > 0 ||
+        (venueResolver?.getCreatedVenues?.().length || 0) > 0
+      );
+      if (!hasPendingWork) {
+        return { upserted: 0, upsertedVenues: 0, deleted: 0, pruned: 0 };
+      }
+      const active = await ensureCommitter();
+      return active.flush();
+    },
+    getCommittedActivities() {
+      return committer ? committer.getCommittedActivities() : bufferedActivities;
+    },
+    getStats() {
+      return committer
+        ? committer.getStats()
+        : {
+            upsertedCount: 0,
+            llmDuplicateReview: createEmptyLlmStats()
+          };
+    }
+  };
+}
+
 /**
  * Executes the local Facebook Public Events sync pipeline.
  *
@@ -702,12 +783,9 @@ export async function runFacebookSync({
   const nowIso = now.toISOString();
   const facebookCookie = options.facebookCookie || env.FACEBOOK_COOKIE || '';
 
-  const [venuesCatalog, organizersCatalog, initialActivities] = await Promise.all([
+  const [venuesCatalog, organizersCatalog] = await Promise.all([
     adapter?.scanVenues ? adapter.scanVenues() : [],
-    adapter?.scanOrganizers ? adapter.scanOrganizers() : [],
-    Array.isArray(options.existingActivities)
-      ? options.existingActivities
-      : (adapter?.scanActivities ? adapter.scanActivities() : [])
+    adapter?.scanOrganizers ? adapter.scanOrganizers() : []
   ]);
 
   const explicitOrganizer = options.organizer
@@ -805,6 +883,7 @@ export async function runFacebookSync({
   const failedFetchesByUrl = new Map();
   const runState = {
     liveFetches: 0,
+    successfulFetches: 0,
     cacheHits: 0,
     eventsTabFallbacks: 0,
     rateLimitedResponses: 0,
@@ -823,15 +902,19 @@ export async function runFacebookSync({
     placesVenueLookup: options.placesVenueLookup || null
   });
 
-  const committer = createActivityIngestionCommitter({
-    activitiesCatalog: initialActivities,
+  const forcePersist = refresh || Boolean(options.input);
+  const shouldPersist = () => forcePersist || runState.successfulFetches > 0;
+
+  const committer = createLazyActivityCommitter({
     adapter,
+    existingActivities: options.existingActivities,
     venueResolver,
     geminiClient: geminiClient || options.geminiClient || null,
     decisionClient: options.decisionClient || null,
     noLlm: Boolean(options.noLlm),
     dryRun,
     autoFlushSize: upsertBatchSize,
+    shouldPersist,
     logger
   });
 
@@ -1052,10 +1135,11 @@ export async function runFacebookSync({
     await committer.flush();
   }
 
+  const skippedUpsert = !shouldPersist();
   const activities = committer.getCommittedActivities();
   const { upsertedCount: upserted, llmDuplicateReview } = committer.getStats();
 
-  logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, eventsTabFallbacks=${runState.eventsTabFallbacks}, cooldownSkipped=${cooldownSkipped}, clearedTargets=${clearedTargets}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
+  logger.log?.(`[Facebook Sync] Targets: ${targetsCount}, Failed: ${failedTargets}, Extracted: ${extractedCount}, Valid: ${activities.length}, Upserted: ${upserted}${skippedUpsert ? ', SkippedUpsert=true' : ''}, liveFetches=${runState.liveFetches}, cacheHits=${runState.cacheHits}, eventsTabFallbacks=${runState.eventsTabFallbacks}, cooldownSkipped=${cooldownSkipped}, clearedTargets=${clearedTargets}, rateLimited=${runState.rateLimitedResponses}, online=${filteredOnline}, outOfArea=${filteredOutOfArea}, expired=${filteredExpired}, nonSport=${filteredNonSport}, circuitBreaker=${runState.circuitBreakerTripped} (dryRun=${dryRun}${runState.stoppedReason ? `, stoppedReason=${runState.stoppedReason}` : ''})`);
 
   return {
     targets: targetsCount,
@@ -1068,8 +1152,10 @@ export async function runFacebookSync({
     filteredNonSport,
     valid: activities.length,
     upserted,
+    skippedUpsert,
     clearedTargets,
     liveFetches: runState.liveFetches,
+    successfulFetches: runState.successfulFetches,
     cacheHits: runState.cacheHits,
     eventsTabFallbacks: runState.eventsTabFallbacks,
     rateLimitedResponses: runState.rateLimitedResponses,

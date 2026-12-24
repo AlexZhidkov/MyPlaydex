@@ -3516,4 +3516,233 @@ describe('Facebook Public Events Sync CLI (Issue #20)', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  const makeCachedPerthEventHtml = (id, title) => `
+    <html><head>
+      <meta property="og:title" content="${title}" />
+      <meta property="og:url" content="https://www.facebook.com/events/${id}/" />
+      <meta property="event:start_time" content="2027-02-15T10:00:00Z" />
+      <meta property="place:location:latitude" content="-31.9505" />
+      <meta property="place:location:longitude" content="115.8605" />
+    </head></html>
+  `;
+
+  const createMapCacheStore = (entries) => {
+    const map = new Map(entries);
+    return {
+      read: async (k) => map.get(k) || null,
+      readMeta: async (k) => map.get(k) || null,
+      write: async (k, v) => { map.set(k, v); },
+      flush: async () => {}
+    };
+  };
+
+  it('skips Firestore activity scans and upserts (including mid-loop autoFlush) on cache-only runs when no live fetch succeeded', async () => {
+    const now = new Date('2026-12-24T08:00:00.000Z');
+    const freshFetchedAt = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+
+    const cacheStore = createMapCacheStore([
+      ['https://www.facebook.com/orgalpha/events', { url: 'https://www.facebook.com/orgalpha/events', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('910001', 'Alpha Perth Run') }],
+      ['https://www.facebook.com/events/910001/', { url: 'https://www.facebook.com/events/910001/', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('910001', 'Alpha Perth Run') }],
+      ['https://www.facebook.com/orgbeta/events', { url: 'https://www.facebook.com/orgbeta/events', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('910002', 'Beta Perth Run') }],
+      ['https://www.facebook.com/events/910002/', { url: 'https://www.facebook.com/events/910002/', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('910002', 'Beta Perth Run') }],
+      ['https://www.facebook.com/orggamma/events', { url: 'https://www.facebook.com/orggamma/events', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('910003', 'Gamma Perth Run') }],
+      ['https://www.facebook.com/events/910003/', { url: 'https://www.facebook.com/events/910003/', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('910003', 'Gamma Perth Run') }]
+    ]);
+
+    const organizers = [
+      { id: 'org_alpha', name: 'Alpha Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/orgalpha' } },
+      { id: 'org_beta', name: 'Beta Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/orgbeta' } },
+      { id: 'org_gamma', name: 'Gamma Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/orggamma' } }
+    ];
+
+    let scanActivitiesCalls = 0;
+    let upsertActivitiesCalls = 0;
+    let upsertVenuesCalls = 0;
+    let upsertOrganizersCalls = 0;
+    let upsertRegionsCalls = 0;
+
+    const adapter = {
+      async scanVenues() { return []; },
+      async scanOrganizers() { return organizers; },
+      async scanActivities() { scanActivitiesCalls += 1; return []; },
+      async batchUpsertActivities(batch) { upsertActivitiesCalls += 1; return { upserted: batch.length }; },
+      async batchUpsertVenues(batch) { upsertVenuesCalls += 1; return { upserted: batch.length }; },
+      async batchUpsertOrganizers(batch) { upsertOrganizersCalls += 1; return { upserted: batch.length }; },
+      async batchUpsertRegions(batch) { upsertRegionsCalls += 1; return { upserted: batch.length }; }
+    };
+
+    const logs = [];
+    const fetchCalls = [];
+    const res = await runFacebookSync({
+      adapter,
+      cacheStore,
+      fetchFn: async (url) => { fetchCalls.push(url); throw new Error('Unexpected live fetch on cache-only run'); },
+      options: { dryRun: false, refresh: false, upsertBatchSize: 2, now },
+      logger: { log: (msg) => logs.push(msg), warn: () => {} }
+    });
+
+    assert.deepEqual(fetchCalls, []);
+    assert.equal(res.failedTargets, 0);
+    assert.equal(res.liveFetches, 0);
+    assert.equal(res.successfulFetches, 0);
+    assert.equal(res.cacheHits, 6);
+    assert.equal(res.valid, 3);
+    assert.equal(res.activities.length, 3);
+    assert.equal(res.upserted, 0);
+    assert.equal(res.skippedUpsert, true);
+    assert.equal(scanActivitiesCalls, 0, 'Should skip /activities scan on cache-only run');
+    assert.equal(upsertActivitiesCalls, 0, 'Should skip all activity writes including mid-loop autoFlush');
+    assert.equal(upsertVenuesCalls, 0);
+    assert.equal(upsertOrganizersCalls, 0);
+    assert.equal(upsertRegionsCalls, 0);
+    assert.match(logs[logs.length - 1], /SkippedUpsert=true/);
+  });
+
+  it('skips Firestore upserts when all live fetches fail, hit rate limits, or return Comet non-entity routes, and persists on live success, --refresh, or --input', async () => {
+    const now = new Date('2026-12-24T08:00:00.000Z');
+    const freshFetchedAt = new Date(now.getTime() - 2 * 60 * 60 * 1000).toISOString();
+    const staleFetchedAt = new Date(now.getTime() - 72 * 60 * 60 * 1000).toISOString();
+
+    const createTrackingAdapter = (organizers) => {
+      const counts = { scanActivities: 0, upsertBatches: [] };
+      return {
+        counts,
+        async scanVenues() { return []; },
+        async scanOrganizers() { return organizers; },
+        async scanActivities() { counts.scanActivities += 1; return []; },
+        async batchUpsertActivities(batch) {
+          counts.upsertBatches.push(batch.map(a => a.id));
+          return { upserted: batch.length };
+        },
+        async batchUpsertVenues(batch) { return { upserted: batch.length }; },
+        async batchUpsertOrganizers(batch) { return { upserted: batch.length }; },
+        async batchUpsertRegions(batch) { return { upserted: batch.length }; }
+      };
+    };
+
+    const organizers = [
+      { id: 'org_cached', name: 'Cached Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/cachedclub' } },
+      { id: 'org_stale', name: 'Stale Club', subcategory: 'running', contact: { facebook: 'https://www.facebook.com/staleclub' } }
+    ];
+
+    const baseSeedEntries = () => [
+      ['https://www.facebook.com/cachedclub/events', { url: 'https://www.facebook.com/cachedclub/events', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('920001', 'Cached Perth Run') }],
+      ['https://www.facebook.com/events/920001/', { url: 'https://www.facebook.com/events/920001/', fetchedAt: freshFetchedAt, body: makeCachedPerthEventHtml('920001', 'Cached Perth Run') }],
+      ['https://www.facebook.com/staleclub/events', { url: 'https://www.facebook.com/staleclub/events', fetchedAt: staleFetchedAt, body: makeCachedPerthEventHtml('920002', 'Stale Perth Run') }]
+    ];
+
+    // 1a. Live fetches all fail (HTTP 500) -> skippedUpsert: true
+    const failAdapter = createTrackingAdapter(organizers);
+    const failRes = await runFacebookSync({
+      adapter: failAdapter,
+      cacheStore: createMapCacheStore(baseSeedEntries()),
+      fetchFn: async () => ({ ok: false, status: 500, text: async () => 'Server Error' }),
+      options: { dryRun: false, refresh: false, now },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(failRes.liveFetches >= 1);
+    assert.equal(failRes.successfulFetches, 0);
+    assert.equal(failRes.valid, 1);
+    assert.equal(failRes.upserted, 0);
+    assert.equal(failRes.skippedUpsert, true);
+    assert.equal(failAdapter.counts.scanActivities, 0);
+    assert.deepEqual(failAdapter.counts.upsertBatches, []);
+
+    // 1b. Live fetches all hit HTTP 429 rate limits -> skippedUpsert: true
+    const rateLimitAdapter = createTrackingAdapter(organizers);
+    const rateLimitRes = await runFacebookSync({
+      adapter: rateLimitAdapter,
+      cacheStore: createMapCacheStore(baseSeedEntries()),
+      fetchFn: async () => ({ ok: false, status: 429, text: async () => 'Too Many Requests' }),
+      options: { dryRun: false, refresh: false, now },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(rateLimitRes.liveFetches >= 1);
+    assert.equal(rateLimitRes.successfulFetches, 0);
+    assert.equal(rateLimitRes.upserted, 0);
+    assert.equal(rateLimitRes.skippedUpsert, true);
+    assert.equal(rateLimitAdapter.counts.scanActivities, 0);
+    assert.deepEqual(rateLimitAdapter.counts.upsertBatches, []);
+
+    // 1c. Live fetches all return Comet non-entity routes -> skippedUpsert: true
+    const nonEntityAdapter = createTrackingAdapter(organizers);
+    const nonEntityRes = await runFacebookSync({
+      adapter: nonEntityAdapter,
+      cacheStore: createMapCacheStore(baseSeedEntries()),
+      fetchFn: async () => ({ ok: true, status: 200, text: async () => '<html><script>{"canonicalRouteName":"comet.fbweb.CometErrorRoute"}</script></html>' }),
+      options: { dryRun: false, refresh: false, now },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(nonEntityRes.liveFetches >= 1);
+    assert.equal(nonEntityRes.successfulFetches, 0);
+    assert.equal(nonEntityRes.upserted, 0);
+    assert.equal(nonEntityRes.skippedUpsert, true);
+    assert.equal(nonEntityAdapter.counts.scanActivities, 0);
+    assert.deepEqual(nonEntityAdapter.counts.upsertBatches, []);
+
+    // 2. Live fetch succeeds after a cached event was buffered -> drains buffered + new activities and persists
+    const hybridCacheStore = createMapCacheStore(baseSeedEntries());
+    const hybridAdapter = createTrackingAdapter(organizers);
+    const hybridRes = await runFacebookSync({
+      adapter: hybridAdapter,
+      cacheStore: hybridCacheStore,
+      fetchFn: async () => ({ ok: true, status: 200, text: async () => makeCachedPerthEventHtml('920003', 'Fresh Live Perth Run') }),
+      options: { dryRun: false, refresh: false, now },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(hybridRes.successfulFetches >= 1);
+    assert.equal(hybridRes.skippedUpsert, false);
+    assert.equal(hybridRes.upserted, 2);
+    assert.equal(hybridAdapter.counts.scanActivities, 1);
+    assert.deepEqual(hybridAdapter.counts.upsertBatches.flat().sort(), ['facebook_920001', 'facebook_920003']);
+
+    // 3. --refresh bypasses warm cache and persists
+    const refreshAdapter = createTrackingAdapter([organizers[0]]);
+    const refreshRes = await runFacebookSync({
+      adapter: refreshAdapter,
+      cacheStore: hybridCacheStore,
+      fetchFn: async () => ({ ok: true, status: 200, text: async () => makeCachedPerthEventHtml('920001', 'Refreshed Perth Run') }),
+      options: { dryRun: false, refresh: true, now },
+      logger: { log: () => {}, warn: () => {} }
+    });
+    assert.ok(refreshRes.liveFetches >= 1);
+    assert.equal(refreshRes.cacheHits, 0);
+    assert.equal(refreshRes.skippedUpsert, false);
+    assert.equal(refreshRes.upserted, 1);
+    assert.equal(refreshAdapter.counts.scanActivities, 1);
+
+    // 4. --input local file has liveFetches === 0 but must still persist
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-fb-input-persist-'));
+    try {
+      const icsPath = path.join(tmpDir, 'local.ics');
+      await fs.writeFile(icsPath, [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'BEGIN:VEVENT',
+        'UID:e920099@facebook.com',
+        'SUMMARY:Local ICS Perth Soccer',
+        'LOCATION:Arena Joondalup, Joondalup WA 6027',
+        'DTSTART:20270220T100000Z',
+        'DTEND:20270220T113000Z',
+        'URL:https://www.facebook.com/events/920099/',
+        'END:VEVENT',
+        'END:VCALENDAR'
+      ].join('\r\n'), 'utf8');
+
+      const inputAdapter = createTrackingAdapter([]);
+      const inputRes = await runFacebookSync({
+        adapter: inputAdapter,
+        options: { input: icsPath, dryRun: false, refresh: false, now },
+        logger: { log: () => {}, warn: () => {} }
+      });
+      assert.equal(inputRes.liveFetches, 0);
+      assert.equal(inputRes.skippedUpsert, false);
+      assert.equal(inputRes.upserted, 1);
+      assert.equal(inputAdapter.counts.scanActivities, 1);
+      assert.deepEqual(inputAdapter.counts.upsertBatches, [['facebook_920099']]);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
