@@ -15,3 +15,5 @@ firestore-debug.log
 .scratch/organizer-enrich-cache.json
 .scratch/organizer-enrich-cache.json.d/
 .scratch/logs/
+
+marketing/
