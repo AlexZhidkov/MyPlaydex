@@ -13,6 +13,7 @@ import {
   parseActivityCost,
   resolvePerthCoordinates
 } from './crawlers/eventbrite-parser.js';
+import { isBusinessHoursTitle } from './business-hours.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 import { isExcludedFixtureUrl } from './excluded-sources.js';
 import { CANONICAL_CATEGORIES, normalizeSport, parseSchedule } from './sanitizer.js';
@@ -76,6 +77,7 @@ export const ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION = [
   '- When the page includes a direct ticketing or booking checkout URL for an Activity (e.g. Ticketek, Ticketmaster, Moshtix, Eventbrite, Humanitix, Oztix, TryBooking), set ticket_url to that exact URL; otherwise set ticket_url to null.',
   '- When an index listing links to a show detail page without a direct ticketing URL, set detail_url to that show detail URL; otherwise set detail_url to null.',
   '- Mark is_noise: true (or omit) for AGMs, committee notices, job ads, volunteer recruitment, generic "contact us for private lessons" enquiries, or news articles without a scheduled session.',
+  '- Mark is_noise: true (or omit) for entries that only say when an office, shop, bar or facility is open, such as office hours, opening hours or trading hours. Still extract real Activities whose description mentions opening hours, and gatherings such as a season opening or an open day.',
   '- Mark is_noise: true (or omit) for league match fixtures, division draws, ladders, standings, results, and team-vs-team round schedules (e.g. "Monday Mixed 6-A-Side Summer 2027 Div A", "Round 4: Team A vs Team B"), while still extracting high-level recurring social or competition sessions (e.g. "Mixed 6-A-Side Volleyball" on Mondays at 18:00).',
   '- Set confidence to "high", "medium", or "low" based on how clearly the schedule and venue are stated.'
 ].join('\n');
@@ -308,7 +310,7 @@ const NOISE_PATTERNS = [
 
 function isNonActivityNoise(item) {
   if (!item || typeof item !== 'object') return true;
-  if (item.is_noise === true) return true;
+  if (item.is_noise === true || isBusinessHoursTitle(item.title)) return true;
   const combined = `${item.title || ''} ${item.description || ''} ${item.noise_reason || ''}`;
   return NOISE_PATTERNS.some(pattern => pattern.test(combined));
 }
@@ -850,7 +852,7 @@ export function extractJsonLdWebsiteActivities(html = '', {
     if (!item || typeof item !== 'object') continue;
 
     const title = typeof item.name === 'string' ? item.name.trim() : '';
-    if (!title) continue;
+    if (!title || isBusinessHoursTitle(title)) continue;
     if (/Event(?:Cancelled|Postponed)/i.test(String(item.eventStatus || ''))) continue;
     if (isOnlineOnlyJsonLd(item)) continue;
 

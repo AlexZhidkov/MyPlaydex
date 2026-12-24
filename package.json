@@ -15,6 +15,7 @@
     "repair:one-offs": "node src/repair-one-offs-cli.js",
     "repair:organizer-credits": "node src/repair-organizer-credits-cli.js",
     "cleanup:excluded-sources": "node src/cleanup-excluded-sources-cli.js",
+    "cleanup:business-hours": "node src/cleanup-business-hours-cli.js",
     "sync:places": "node src/places-sync.js",
     "sync:facebook": "node src/facebook-sync.js",
     "sync:eventbrite": "node src/eventbrite-sync.js",

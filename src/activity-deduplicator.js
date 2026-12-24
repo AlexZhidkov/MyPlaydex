@@ -31,6 +31,9 @@ const SOURCE_PRIORITY = {
   facebook: 1
 };
 
+/** Sources whose Activities were extracted from a crawled Organizer or Venue website. */
+export const WEBSITE_SOURCES = new Set(['organizer_website', 'venue_website']);
+
 const INVALID_ORGANIZER_REVIEW_REASONS = new Set(['unmatched_organizer', 'uncertain_organizer_match']);
 
 export { clearPossibleDuplicateFlag, isFallbackVenueOrCentroid };

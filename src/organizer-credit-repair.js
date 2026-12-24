@@ -5,15 +5,12 @@
  */
 
 import { isFieldCurated } from '../public/shared/listing-domain.js';
-import { extractSourceReferences } from './activity-deduplicator.js';
+import { WEBSITE_SOURCES, extractSourceReferences } from './activity-deduplicator.js';
 import { findCouncilByName, findCouncilBySource } from './councils.js';
 import { compareOrganizerNames } from './entity-matcher.js';
 import { isMajorVenueUrl, isOwnOrganizerWebsite, isSiteNamedAfter } from './organizer-website-policy.js';
 import { slugify } from './slug.js';
 import { isUrlOnHost, parseNormalizedUrl } from './url-utils.js';
-
-/** Sources whose Organizer is whoever's website was crawled, not one the page names. */
-const WEBSITE_SOURCES = new Set(['organizer_website', 'venue_website']);
 
 const ORGANIZER_REVIEW_REASONS = new Set(['uncertain_organizer_match', 'unmatched_organizer']);
 
@@ -64,7 +61,8 @@ function isOnOwnWebsite(url, { website }) {
 }
 
 /**
- * Whether the credit came from crawling a website. Facebook is the lowest-priority source, so a
+ * Whether the credit came from crawling a website, which credits the site's Organizer rather than
+ * one the page names. Facebook is the lowest-priority source, so a
  * copy from there merged into a crawled Activity left the crawled credit in place.
  */
 function isCrawledCredit({ source }, references) {
