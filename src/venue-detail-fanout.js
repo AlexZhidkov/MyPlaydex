@@ -8,6 +8,7 @@
  * new detail scrapes per run.
  */
 
+import { DIRECT_TICKETING_HOSTS } from './ticketing-hosts.js';
 import {
   MAX_HORIZON_MS,
   buildDeterministicSourceId,
@@ -19,27 +20,6 @@ import {
 export const DEFAULT_DETAIL_CACHE_TTL_MS = 10 * 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_DETAIL_SCRAPES_PER_RUN = 25;
 export const DETAIL_CACHE_KEY_PREFIX = 'venue_detail|';
-
-export const DIRECT_TICKETING_HOSTS = Object.freeze([
-  'ticketek.com.au',
-  'ticketmaster.com.au',
-  'moshtix.com.au',
-  'oztix.com.au',
-  'eventbrite.com.au',
-  'eventbrite.com',
-  'humanitix.com',
-  'trybooking.com',
-  'axs.com',
-  'livenation.com.au',
-  'frontiertouring.com',
-  'megatix.com.au',
-  'ticketbooth.com.au',
-  'tix.yt',
-  'tickets.com',
-  'showclix.com',
-  'eventfinda.com.au',
-  'seatgeek.com'
-]);
 
 const NON_HTML_ASSET_REGEX = /\.(?:pdf|jpe?g|png|gif|webp|svg|ico|ics|csv|zip|mp[34]|mov|avi)(?:$|\?)/i;
 const SAME_SITE_TICKETING_PATH_REGEX = /\/(?:tickets?|buy-tickets?|book(?:ing|ings)?|checkout|box-office)(?:\/|$)/i;

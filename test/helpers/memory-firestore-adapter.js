@@ -247,6 +247,17 @@ export function createMemoryFirestoreAdapter({
       return { total, updated: total, failed: 0, batches: 1, errors: [], dryRun };
     },
 
+    async batchClearOrganizerWebsites(organizerIds = []) {
+      recordCall('batchClearOrganizerWebsites', organizerIds);
+      const uniqueIds = Array.from(new Set((organizerIds || []).filter(Boolean)));
+      if (!dryRun) {
+        for (const id of uniqueIds) {
+          organizersMap.set(id, { ...organizersMap.get(id), website: null });
+        }
+      }
+      return { total: uniqueIds.length, updated: uniqueIds.length, failed: 0, batches: 1, errors: [], dryRun };
+    },
+
     async batchUpsertActivities(records = []) {
       recordCall('batchUpsertActivities', records);
       return upsertIntoMap(activitiesMap, records);

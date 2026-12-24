@@ -67,6 +67,23 @@ export function parseNormalizedUrl(rawUrl) {
 }
 
 /**
+ * Checks whether a URL is on `host` or one of its subdomains, ignoring `www.`.
+ *
+ * @param {string | URL} urlOrParsed
+ * @param {string} host
+ * @returns {boolean}
+ */
+export function isUrlOnHost(urlOrParsed, host) {
+  const parsed = urlOrParsed instanceof URL ? urlOrParsed : parseNormalizedUrl(urlOrParsed);
+  if (!parsed) {
+    return false;
+  }
+  const actual = parsed.hostname.toLowerCase();
+  const expected = host.toLowerCase().replace(/^www\./, '');
+  return actual === expected || actual.endsWith(`.${expected}`);
+}
+
+/**
  * Checks whether a URL string or URL object points to a supported Facebook domain.
  *
  * @param {string | URL} urlOrParsed

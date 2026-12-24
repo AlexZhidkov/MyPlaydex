@@ -5,7 +5,7 @@
  */
 
 import { getTodayAwstDate } from '../public/shared/discovery-engine.js';
-import { computeActivityExpireAt, normalizeCuratedFields } from '../public/shared/listing-domain.js';
+import { computeActivityExpireAt, isFieldCurated } from '../public/shared/listing-domain.js';
 import {
   isSameActivity,
   mergeDuplicatePair,
@@ -39,11 +39,6 @@ function detectStoredOneOff({ schedule, title, description, created_at: createdA
   if (!first || !last) return null;
   const isSameSpan = first.span?.start === last.span?.start && first.span?.end === last.span?.end;
   return isSameSpan ? first : { ...first, span: null };
-}
-
-function isScheduleCurated(activity) {
-  return normalizeCuratedFields(activity.curated_fields)
-    .some(field => field === 'schedule' || field.startsWith('schedule.'));
 }
 
 function withExpiry(activity) {
@@ -111,7 +106,7 @@ export function planOneOffRepair({ activities = [], now = new Date() } = {}) {
   };
 
   const stageRepair = (activity, statedSpan) => {
-    if (isScheduleCurated(activity)) return { action: 'keep', span: statedSpan };
+    if (isFieldCurated(activity, 'schedule')) return { action: 'keep', span: statedSpan };
 
     const correctRecord = findCorrectRecord(activity, statedSpan, [...catalog.values()]);
     const recordSpan = correctRecord && spanOf(correctRecord.schedule);

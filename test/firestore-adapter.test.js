@@ -1661,3 +1661,28 @@ test('batchDeleteActivities deletes specified activity IDs in batches and respec
 
 
 
+
+test('Firestore Adapter (Issue #143): batchClearOrganizerWebsites nulls only the website of each Organizer', async () => {
+  const writes = [];
+  const db = {
+    collection: name => ({ doc: id => ({ path: `${name}/${id}` }) }),
+    batch: () => ({
+      set: (ref, data, options) => writes.push({ path: ref.path, fields: Object.keys(data).sort(), website: data.website, options }),
+      commit: async () => {}
+    })
+  };
+  const ids = ['org_a', 'org_b', 'org_a', null];
+
+  const preview = await createFirestoreAdapter({ db, dryRun: true }).batchClearOrganizerWebsites(ids);
+  assert.equal(preview.total, 2);
+  assert.deepEqual(writes, []);
+
+  const result = await createFirestoreAdapter({ db, dryRun: false }).batchClearOrganizerWebsites(ids);
+  assert.equal(result.updated, 2);
+  assert.deepEqual(writes, ['org_a', 'org_b'].map(id => ({
+    path: `organizers/${id}`,
+    fields: ['updated_at', 'website'],
+    website: null,
+    options: { merge: true }
+  })));
+});

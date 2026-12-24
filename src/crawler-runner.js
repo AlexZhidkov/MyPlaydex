@@ -214,8 +214,6 @@ async function executeCrawler({
           } else if (verifiedItem.review_reason === 'unmatched_organizer' && entities.organizer) {
             entities.organizer.needs_review = true;
             entities.organizer.review_reason = 'crawler_created';
-          } else if (verifiedItem.review_reason === 'uncertain_organizer_match') {
-            entities.organizer = null;
           }
           if (verifiedItem.id) {
             canonicalEntitiesByActivityId.set(verifiedItem.id, entities);

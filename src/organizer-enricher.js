@@ -12,6 +12,7 @@ import { isExcludedFixturePortalHost } from './excluded-sources.js';
 import { DEFAULT_FACEBOOK_CACHE_PATH, isCachedFacebookNonEntity } from './facebook-sync.js';
 import { createFileCacheStore } from './file-cache.js';
 import { createFirecrawlClientFromEnv } from './firecrawl-client.js';
+import { isOwnOrganizerWebsite } from './organizer-website-policy.js';
 import {
   isFacebookUrl,
   isGenericDirectoryFallbackUrl,
@@ -340,7 +341,7 @@ async function resolveEnrichmentTarget(org, { force = false, facebookCacheStore 
   }
 
   const websiteUrl = normalizeEligibleWebsiteUrl(org.website);
-  if (!websiteUrl || isExcludedFixturePortalHost(websiteUrl)) {
+  if (!websiteUrl || isExcludedFixturePortalHost(websiteUrl) || !isOwnOrganizerWebsite(websiteUrl, org.name)) {
     return null;
   }
 

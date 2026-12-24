@@ -4,7 +4,7 @@
  * for major Greater Perth ticketed and performing arts Venues.
  */
 
-import { slugify } from './sanitizer.js';
+import { slugify } from './slug.js';
 
 export const MAJOR_VENUE_SEEDS = Object.freeze([
   Object.freeze({

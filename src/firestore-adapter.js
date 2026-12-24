@@ -578,6 +578,50 @@ export function createFirestoreAdapter(options = {}) {
     return { updated, deleted, failed, batches: chunks.length, errors, dryRun };
   }
 
+  /**
+   * Merges the same fields into every given Organizer document.
+   *
+   * @param {Array<string>} organizerIds
+   * @param {object} fields
+   * @returns {Promise<{ total: number, updated: number, failed: number, batches: number, errors: Array<Error>, dryRun: boolean }>}
+   */
+  async function batchMergeOrganizerFields(organizerIds, fields) {
+    const uniqueIds = Array.from(new Set((organizerIds || []).filter(Boolean)));
+    const total = uniqueIds.length;
+    if (total === 0) {
+      return { total: 0, updated: 0, failed: 0, batches: 0, errors: [], dryRun };
+    }
+
+    const updateBatchSize = Math.min(Math.max(1, batchSize), FIRESTORE_MAX_BATCH_SIZE);
+    const chunks = chunkArray(uniqueIds, updateBatchSize);
+
+    if (dryRun || !db) {
+      return { total, updated: total, failed: 0, batches: chunks.length, errors: [], dryRun };
+    }
+
+    let updated = 0;
+    let failed = 0;
+    const errors = [];
+    const now = Timestamp.now();
+
+    for (const chunk of chunks) {
+      try {
+        const batch = db.batch();
+        for (const id of chunk) {
+          const docRef = db.collection(organizersCollectionName).doc(id);
+          batch.set(docRef, { ...fields, updated_at: now }, { merge: true });
+        }
+        await batch.commit();
+        updated += chunk.length;
+      } catch (err) {
+        failed += chunk.length;
+        errors.push(err);
+      }
+    }
+
+    return { total, updated, failed, batches: chunks.length, errors, dryRun };
+  }
+
   return {
     isDryRun() {
       return dryRun;
@@ -626,44 +670,19 @@ export function createFirestoreAdapter(options = {}) {
      * @param {Array<string>} organizerIds
      * @returns {Promise<{ total: number, updated: number, failed: number, batches: number, errors: Array<Error>, dryRun: boolean }>}
      */
-    async batchClearOrganizerFacebook(organizerIds = []) {
-      const uniqueIds = Array.from(new Set((organizerIds || []).filter(Boolean)));
-      const total = uniqueIds.length;
-      if (total === 0) {
-        return { total: 0, updated: 0, failed: 0, batches: 0, errors: [], dryRun };
-      }
+    batchClearOrganizerFacebook(organizerIds = []) {
+      return batchMergeOrganizerFields(organizerIds, { contact: { facebook: FieldValue.delete() } });
+    },
 
-      const updateBatchSize = Math.min(Math.max(1, batchSize), FIRESTORE_MAX_BATCH_SIZE);
-      const chunks = chunkArray(uniqueIds, updateBatchSize);
-
-      if (dryRun || !db) {
-        return { total, updated: total, failed: 0, batches: chunks.length, errors: [], dryRun };
-      }
-
-      let updated = 0;
-      let failed = 0;
-      const errors = [];
-      const now = Timestamp.now();
-
-      for (const chunk of chunks) {
-        try {
-          const batch = db.batch();
-          for (const id of chunk) {
-            const docRef = db.collection(organizersCollectionName).doc(id);
-            batch.set(docRef, {
-              contact: { facebook: FieldValue.delete() },
-              updated_at: now
-            }, { merge: true });
-          }
-          await batch.commit();
-          updated += chunk.length;
-        } catch (err) {
-          failed += chunk.length;
-          errors.push(err);
-        }
-      }
-
-      return { total, updated, failed, batches: chunks.length, errors, dryRun };
+    /**
+     * Clears `website` on Organizer documents, which an upsert cannot do because it keeps
+     * the stored website when the incoming one is empty.
+     *
+     * @param {Array<string>} organizerIds
+     * @returns {Promise<{ total: number, updated: number, failed: number, batches: number, errors: Array<Error>, dryRun: boolean }>}
+     */
+    batchClearOrganizerWebsites(organizerIds = []) {
+      return batchMergeOrganizerFields(organizerIds, { website: null });
     },
 
     batchUpdateVenueUrls(updates = []) {

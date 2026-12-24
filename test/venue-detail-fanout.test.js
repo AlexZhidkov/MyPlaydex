@@ -4,11 +4,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createFileCacheStore } from '../src/file-cache.js';
+import { DIRECT_TICKETING_HOSTS } from '../src/ticketing-hosts.js';
 import {
   DEFAULT_DETAIL_CACHE_TTL_MS,
   DEFAULT_MAX_DETAIL_SCRAPES_PER_RUN,
   DETAIL_CACHE_KEY_PREFIX,
-  DIRECT_TICKETING_HOSTS,
   assessDetailFanOutNeed,
   expandVenueActivitiesWithDetailFanOut,
   extractDirectTicketingUrlFromContent,

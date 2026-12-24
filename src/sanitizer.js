@@ -6,6 +6,8 @@
  */
 
 import { encodeGeohash } from './geohash.js';
+import { isOwnOrganizerWebsite } from './organizer-website-policy.js';
+import { slugify } from './slug.js';
 import { isGenericDirectoryFallbackUrl, resolveOrganizerFacebookUrl } from './url-utils.js';
 import {
   DAY_NAME_TO_INT,
@@ -22,7 +24,7 @@ import {
   normalizeCuratedFields
 } from '../public/shared/listing-domain.js';
 
-export { CANONICAL_CATEGORIES, DAY_NAME_TO_INT, computeActivityExpireAt };
+export { CANONICAL_CATEGORIES, DAY_NAME_TO_INT, computeActivityExpireAt, slugify };
 
 function buildOrganizerContact(contactInput = {}, raw = {}, website = null) {
   const rawFacebook = contactInput?.facebook || raw.facebook || raw.organizer?.facebook || null;
@@ -39,20 +41,6 @@ export class SanitizationError extends Error {
     this.name = 'SanitizationError';
     this.details = details;
   }
-}
-
-/**
- * Creates a clean snake_case slug from a string.
- *
- * @param {string} str
- * @returns {string}
- */
-export function slugify(str = '') {
-  return String(str)
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '');
 }
 
 // CANONICAL_CATEGORIES imported and re-exported from ../public/shared/listing-domain.js
@@ -1066,16 +1054,14 @@ export function extractCanonicalEntities(activity, raw = {}) {
   const rawReferralUrl = activity.raw_source_url ?? raw.raw_source_url ?? activity.source_url ?? raw.source_url ?? raw.external_url ?? null;
 
   const explicitWebsite = raw.website || raw.organizer?.website || raw.club_website || null;
-  const fallbackWebsite = verifiedReferralUrl && !isGenericDirectoryFallbackUrl(verifiedReferralUrl)
-    ? verifiedReferralUrl
-    : null;
-  const organizerWebsite = explicitWebsite || fallbackWebsite || null;
+  // The Activity's own link is where it was listed, which says nothing about the Organizer's website.
+  const organizerWebsite = isOwnOrganizerWebsite(explicitWebsite, activity.organizer?.name) ? explicitWebsite : null;
   const organizerVerification = resolveExtractedEntityVerification(
     raw.organizer,
     verifiedReferralUrl,
     rawReferralUrl,
     activityVerified,
-    explicitWebsite
+    organizerWebsite
   );
 
   const venueVerification = resolveExtractedEntityVerification(
@@ -1226,10 +1212,13 @@ function extractGooglePlaceMetadata(raw = {}) {
  */
 export function sanitizeOrganizer(raw = {}, options = {}) {
   const base = sanitizeEntityListingBase(raw, options, 'organizer');
-  const website = typeof raw.website === 'string' && raw.website.trim() ? raw.website.trim() : null;
+  const statedWebsite = typeof raw.website === 'string' ? raw.website.trim() : '';
+  const website = isOwnOrganizerWebsite(statedWebsite, base.name) ? statedWebsite : null;
   const verification = resolveVerificationFields(raw, website || '');
   const fallbackWebsite =
-    verification.verified && verification.source_url && !isGenericDirectoryFallbackUrl(verification.source_url)
+    verification.verified &&
+    !isGenericDirectoryFallbackUrl(verification.source_url) &&
+    isOwnOrganizerWebsite(verification.source_url, base.name)
       ? verification.source_url
       : null;
   const resolvedWebsite = website || fallbackWebsite;

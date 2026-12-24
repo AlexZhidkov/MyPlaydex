@@ -164,6 +164,18 @@ export function normalizeCuratedFields(value) {
 }
 
 /**
+ * Checks whether an Admin has curated a field, or any part of it.
+ *
+ * @param {object} doc
+ * @param {string} field - Such as `organizer`, which `organizer.name` is a part of
+ * @returns {boolean}
+ */
+export function isFieldCurated(doc, field) {
+  return normalizeCuratedFields(doc?.curated_fields)
+    .some(curated => curated === field || curated.startsWith(`${field}.`));
+}
+
+/**
  * Merges existing `curated_fields` with newly edited field names, preserving existing order
  * and deduplicating.
  *

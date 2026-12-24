@@ -20,7 +20,20 @@ To establish a clean, canonical directory of physical locations and clubs withou
   - Google Places records are written with `needs_review: false, review_reason: null`.
   - Crawler-created `/organizers` missing from `/organizers` are upserted with `needs_review: true, review_reason: 'crawler_created'`.
   - Activities whose Venue or Organizer match is uncertain or missing remain published in `/activities` (with `venue.id: null` when the venue is unmatched) and are marked `needs_review: true` with `review_reason` (`'unmatched_venue'`, `'uncertain_venue_match'`, `'unmatched_organizer'`, or `'uncertain_organizer_match'`).
+  - An uncertain Organizer match keeps the name the source gave, with `organizer.id: null`, and writes nothing to `/organizers`. It never takes the candidate's name, ID or location, because similar names often belong to unrelated Organizers from the same place ("City of Swan" and "Swan City Titans") (#143).
+  - A council (`src/councils.js`) matches only a record with its own full name, never a club or one of its own facilities that shares its place name (#143).
+  - Resolving the Venue clears only the Venue's review reason, so an uncertain or missing Organizer match still reaches an `Admin` (#143).
   - Pre-write merge logic in `src/firestore-adapter.js` preserves `needs_review: false` and human-curated fields/links on re-crawl so manual approvals are never overwritten by daily crawler runs.
 - **Outbound Google Maps Navigation via `google_place_id`**:
   - Matched Activity venue snapshots embed `google_place_id` alongside `{ id, name, coordinates, geohash }`.
   - `createOutboundDirectionsUrl()` in `src/discovery-ui.js` appends `&query_place_id=${google_place_id}` when available so outbound links open the exact Google Maps Place profile, falling back to coordinate search when `google_place_id` is absent.
+- **Organizer Website Ownership** (`src/organizer-website-policy.js`, #143):
+  - An Activity's own link is never stored as its Organizer's `website`: it says where the Activity was listed, not who runs it.
+  - A stated `website` is dropped when it is a page about one Activity (on a ticketing site, or in an `/events/`-like section of a site not named after the Organizer), or is on the site of a council or major Venue that the Organizer is not named after. "City of Gosnells - Leisure World" may use the council's site; "Gosnells City Football Club" may not.
+  - The Organizer website and Facebook link syncs skip stored websites that fail this check, because everything found there would be credited to that Organizer. `--organizer=<id>` still overrides it in the website sync.
+- **Repairing Wrong Credits and Websites** (`src/repair-organizer-credits-cli.js`, planned by `src/organizer-credit-repair.js`, #143):
+  - `npm run repair:organizer-credits` previews and writes nothing. After reviewing that, `npm run repair:organizer-credits -- --apply` writes the changes.
+  - A council's Activity credited to a lookalike is credited to the council. A major Venue's own show is credited to nobody, as Venue syncs do. An Activity found by crawling a website that was never the Organizer's is credited to nobody and flagged `unmatched_organizer`, unless its text or its site's name points to that Organizer.
+  - Trade-off: some of the last group were right, but nothing stored shows which, and no credit is better than a wrong one.
+  - Clearing stored websites is specific to this reviewed command. The syncs still never do it, as [ADR 0013](0013-firecrawl-activity-extraction-and-directory-harvesting.md) requires.
+  - Credits are written before websites are cleared, because the wrong websites are the evidence for the credits. `Admin`-curated credits and websites are listed but never changed.

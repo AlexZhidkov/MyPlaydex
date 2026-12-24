@@ -1261,7 +1261,7 @@ test('Seam 4 (Issue #17): runCrawlerHarness reconciles confident, uncertain, unm
   const uncertainOrg = store.activities.get('stirling_uncertain_org_1');
   assert.equal(uncertainOrg.needs_review, true);
   assert.equal(uncertainOrg.review_reason, 'uncertain_organizer_match');
-  assert.equal(uncertainOrg.organizer.id, 'org_city_of_stirling');
+  assert.deepEqual(uncertainOrg.organizer, { id: null, name: 'Stirling' });
 
   // 4. Unmatched venue
   const unmatchedVenue = store.activities.get('stirling_unmatched_venue_1');

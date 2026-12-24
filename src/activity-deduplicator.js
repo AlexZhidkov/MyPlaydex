@@ -1089,8 +1089,10 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
 
   const orgScoreA = getOrganizerCompletenessScore(existingDoc);
   const orgScoreB = getOrganizerCompletenessScore(incomingDoc);
+  // A re-crawl that names an Organizer without linking it withdraws the link of an earlier crawl.
+  const isLinkWithdrawn = Boolean(incomingDoc.organizer?.name) && !incomingDoc.organizer.id;
   const useIncomingOrg = isSingleSameSource
-    ? orgScoreB >= orgScoreA
+    ? (isLinkWithdrawn || orgScoreB >= orgScoreA)
     : (orgScoreB > orgScoreA || (orgScoreB === orgScoreA && nextPriority > prevPriority));
 
   const costScoreA = getCostCompletenessScore(existingDoc);

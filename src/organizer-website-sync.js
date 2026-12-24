@@ -144,6 +144,7 @@ export function isSkippedOrganizerDomain(websiteUrl, skipDomains = DEFAULT_SKIPP
   }
   return false;
 }
+import { isOwnOrganizerWebsite } from './organizer-website-policy.js';
 import { createPlacesVenueLookupFromEnv } from './places-venue-lookup.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 import {
@@ -828,6 +829,7 @@ export async function selectDripOrganizerTargets({
     if (!organizerId && isExcludedFixturePortalHost(websiteUrl)) continue;
     if (!organizerId && isExcludedExternalPlatformHost(websiteUrl)) continue;
     if (!force && !organizerId && isSkippedOrganizerDomain(websiteUrl, skipDomains)) continue;
+    if (!organizerId && !isOwnOrganizerWebsite(websiteUrl, org.name)) continue;
 
     const host = normalizeDomainHost(websiteUrl);
     if (host) seenHosts.add(host);

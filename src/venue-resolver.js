@@ -437,9 +437,8 @@ function resolveCentroidFallback(raw, { suppliedFallback = null, parentOrganizer
   }
 
   const organizerName = raw.organizer?.name || raw.organizer_name || '';
-  const matchedOrg = parentOrganizer || (organizerName
-    ? matchOrganizerCandidate({ name: organizerName }, organizersCatalog).candidate
-    : null);
+  const organizerMatch = matchOrganizerCandidate({ name: organizerName }, organizersCatalog);
+  const matchedOrg = parentOrganizer || (organizerMatch.status === 'matched' ? organizerMatch.candidate : null);
   const orgCoords = matchedOrg?.coordinates || matchedOrg?.venue?.coordinates || null;
   if (orgCoords && isWithinPerthRadius(orgCoords)) {
     return resolvedVenueResult(orgCoords, { fallbackReviewReason: 'unmatched_venue' });
@@ -609,17 +608,10 @@ export function createVenueResolver({
     const reconciled = reconcileListingWithCatalog(
       sanitized,
       { venuesCatalog: reconcileVenuesCatalog, organizersCatalog: reconcileOrganizersCatalog },
-      'activity'
+      'activity',
+      { isVenueConfirmed: Boolean(resolved.venueOverride && !resolved.fallbackReviewReason) }
     );
     applyVenueResolution(reconciled, resolved, sanitized.venue);
-    if (
-      resolved.venueOverride &&
-      !resolved.fallbackReviewReason &&
-      (reconciled.review_reason === 'unmatched_venue' || reconciled.review_reason === 'uncertain_venue_match')
-    ) {
-      reconciled.needs_review = false;
-      reconciled.review_reason = null;
-    }
 
     return { status: 'resolved', activity: reconciled };
   }

@@ -4,7 +4,8 @@
  * catalogs using normalized name/slug similarity and coordinate proximity.
  */
 
-import { slugify } from './sanitizer.js';
+import { findCouncilByName } from './councils.js';
+import { slugify } from './slug.js';
 import { calculateDistanceKm } from '../public/shared/discovery-engine.js';
 import { PERTH_SUBURBS } from '../public/shared/perth-suburbs.js';
 
@@ -453,7 +454,29 @@ export function matchVenueByNameOnly(venueName, venuesCatalog = [], options = {}
 }
 
 /**
+ * Compares two Organizer names, ignoring case, punctuation, legal suffixes, and common words.
+ * `isSimilar` only means the names share most of their words, which unrelated Organizers from
+ * the same place often do ("City of Swan" and "Swan City Titans").
+ *
+ * @param {string} nameA
+ * @param {string} nameB
+ * @returns {{ isSame: boolean, isSimilar: boolean, jaccard: number }}
+ */
+export function compareOrganizerNames(nameA, nameB) {
+  const tokensA = stripOrganizerNoise(tokenizeNormalized(nameA));
+  const tokensB = stripOrganizerNoise(tokenizeNormalized(nameB));
+  const { jaccard, allSmallerContained } = computeTokenSimilarity(tokensA, tokensB);
+  return {
+    isSame: tokensA.length > 0 && tokensA.join('_') === tokensB.join('_'),
+    isSimilar: allSmallerContained || jaccard >= 0.5,
+    jaccard
+  };
+}
+
+/**
  * Matches a scraped Organizer reference against the pre-loaded `/organizers` catalog.
+ * A council is only matched to a record with its own name, because sharing its place name
+ * is no evidence that a club, or one of its own facilities, is the council.
  *
  * @param {{ id?: string, name?: string, coordinates?: { lat: number, lng: number } }} rawOrganizer
  * @param {Array<object>} [organizersCatalog=[]]
@@ -462,8 +485,7 @@ export function matchVenueByNameOnly(venueName, venuesCatalog = [], options = {}
 export function matchOrganizerCandidate(rawOrganizer = {}, organizersCatalog = []) {
   const rawName = String(rawOrganizer?.name || '').trim();
   const rawSlug = slugify(rawName);
-  const rawStrippedTokens = stripOrganizerNoise(tokenizeNormalized(rawName));
-  const rawStrippedSlug = rawStrippedTokens.join('_');
+  const isCouncil = Boolean(findCouncilByName(rawName));
 
   if ((!rawSlug && !rawOrganizer?.id) || !Array.isArray(organizersCatalog) || organizersCatalog.length === 0) {
     return { status: 'unmatched', candidate: null };
@@ -473,23 +495,16 @@ export function matchOrganizerCandidate(rawOrganizer = {}, organizersCatalog = [
 
   for (const candidate of organizersCatalog) {
     if (!candidate || !candidate.id || !candidate.name) continue;
-    const candSlug = slugify(candidate.name);
-    const candStrippedTokens = stripOrganizerNoise(tokenizeNormalized(candidate.name));
-    const candStrippedSlug = candStrippedTokens.join('_');
-
-    const exactIdOrSlug = (rawOrganizer.id && rawOrganizer.id === candidate.id) ||
-      (rawSlug && candSlug && rawSlug === candSlug) ||
-      (rawStrippedSlug && candStrippedSlug && rawStrippedSlug === candStrippedSlug);
-
-    const { jaccard, allSmallerContained } = computeTokenSimilarity(rawStrippedTokens, candStrippedTokens);
+    const { isSame, isSimilar, jaccard } = compareOrganizerNames(rawName, candidate.name);
+    const isSameId = Boolean(rawOrganizer.id) && rawOrganizer.id === candidate.id;
 
     let status = 'unmatched';
     let score = 0;
 
-    if (exactIdOrSlug) {
+    if (isSameId || isSame) {
       status = 'matched';
       score = 100;
-    } else if (allSmallerContained || jaccard >= 0.5) {
+    } else if (isSimilar && !isCouncil) {
       status = 'uncertain';
       score = 50 + jaccard * 20;
     }
@@ -506,14 +521,22 @@ export function matchOrganizerCandidate(rawOrganizer = {}, organizersCatalog = [
 
 /**
  * Reconciles a sanitized Activity or Organizer listing against pre-loaded Firestore catalogs
- * and attaches `needs_review` and `review_reason` metadata.
+ * and attaches `needs_review` and `review_reason` metadata. An uncertain Organizer match keeps the
+ * name the source gave, unlinked, for an Admin to resolve.
  *
  * @param {object} listing
  * @param {{ venuesCatalog?: Array<object>, organizersCatalog?: Array<object> }} [catalog={}]
  * @param {'activity' | 'organizer'} [listingType='activity']
+ * @param {{ isVenueConfirmed?: boolean }} [options={}] - `isVenueConfirmed` when the caller has
+ *   already resolved the Venue, so that only the Organizer can need review
  * @returns {object}
  */
-export function reconcileListingWithCatalog(listing, catalog = {}, listingType = 'activity') {
+export function reconcileListingWithCatalog(
+  listing,
+  catalog = {},
+  listingType = 'activity',
+  { isVenueConfirmed = false } = {}
+) {
   const venuesCatalog = catalog.venuesCatalog || [];
   const organizersCatalog = catalog.organizersCatalog || [];
 
@@ -552,11 +575,13 @@ export function reconcileListingWithCatalog(listing, catalog = {}, listingType =
   }
 
   let nextOrganizer;
-  if ((organizerMatch.status === 'matched' || organizerMatch.status === 'uncertain') && organizerMatch.candidate) {
+  if (organizerMatch.status === 'matched') {
     nextOrganizer = {
       id: organizerMatch.candidate.id,
       name: organizerMatch.candidate.name
     };
+  } else if (organizerMatch.status === 'uncertain') {
+    nextOrganizer = { ...listing.organizer, id: null };
   } else {
     nextOrganizer = { ...listing.organizer };
   }
@@ -564,10 +589,10 @@ export function reconcileListingWithCatalog(listing, catalog = {}, listingType =
   let needsReview = false;
   let reviewReason = null;
 
-  if (venueMatch.status === 'unmatched') {
+  if (!isVenueConfirmed && venueMatch.status === 'unmatched') {
     needsReview = true;
     reviewReason = 'unmatched_venue';
-  } else if (venueMatch.status === 'uncertain') {
+  } else if (!isVenueConfirmed && venueMatch.status === 'uncertain') {
     needsReview = true;
     reviewReason = 'uncertain_venue_match';
   } else if (organizerMatch.status === 'unmatched') {
