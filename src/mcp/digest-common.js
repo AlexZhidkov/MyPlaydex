@@ -62,25 +62,33 @@ export function renderDigestArticleItem(parts) {
 }
 
 /**
+ * Renders pre-rendered list items as an ordered list, or an empty string when there are none.
+ *
+ * @param {Array<string>} itemHtmlList
+ * @returns {string}
+ */
+export function renderDigestList(itemHtmlList) {
+  return itemHtmlList.length > 0
+    ? `\n    <ol>\n${itemHtmlList.join('\n')}\n    </ol>`
+    : '';
+}
+
+/**
  * Renders a clean, indexable semantic HTML digest document.
  *
  * @param {object} params
  * @param {string} params.title
  * @param {string} params.summaryLine
- * @param {Array<string>} params.itemHtmlList
+ * @param {string} params.contentHtml Pre-rendered body of `<main>`.
  * @param {string} [params.siteUrl=PUBLIC_APP_ORIGIN]
  * @returns {string}
  */
 export function renderDigestDocument({
   title,
   summaryLine,
-  itemHtmlList,
+  contentHtml,
   siteUrl = PUBLIC_APP_ORIGIN
 }) {
-  const listHtml = itemHtmlList.length > 0
-    ? `\n    <ol>\n${itemHtmlList.join('\n')}\n    </ol>`
-    : '';
-
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -94,7 +102,7 @@ export function renderDigestDocument({
     <p>Discover local activities on <a href="${escapeHtml(siteUrl)}">${escapeHtml(siteUrl)}</a>.</p>
     <p>${escapeHtml(summaryLine)}</p>
   </header>
-  <main>${listHtml}
+  <main>${contentHtml}
   </main>
 </body>
 </html>

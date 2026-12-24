@@ -6,6 +6,7 @@ import {
   escapeHtml,
   renderDigestArticleItem,
   renderDigestDocument,
+  renderDigestList,
   resolveDigestVenueLabel
 } from './digest-common.js';
 import {
@@ -127,7 +128,7 @@ export function renderDailyDigestHtml(digest, options = {}) {
   return renderDigestDocument({
     title: 'MyPlaydex — New Activities (Last 24 Hours)',
     summaryLine: formatSummaryLine(digest),
-    itemHtmlList: digest.items.map(renderActivityItem),
+    contentHtml: renderDigestList(digest.items.map(renderActivityItem)),
     siteUrl: options.siteUrl || PUBLIC_APP_ORIGIN
   });
 }

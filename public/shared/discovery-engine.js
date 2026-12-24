@@ -311,6 +311,16 @@ export function resolveNextWeeklyOccurrence(schedule = {}, referenceTime = new D
 }
 
 /**
+ * Checks whether an Activity repeats weekly, reading the schedule before the legacy top-level field.
+ *
+ * @param {object} activity
+ * @returns {boolean}
+ */
+export function isWeeklyActivity(activity) {
+  return (activity?.schedule?.recurrence || activity?.recurrence) === 'weekly';
+}
+
+/**
  * Resolves the next occurrence calendar date (YYYY-MM-DD) and normalized start time (HH:mm)
  * for an Activity based on its schedule in Australia/Perth (AWST).
  *
@@ -324,7 +334,6 @@ export function resolveActivityDateTime(activity, referenceDate = new Date()) {
   }
 
   const schedule = activity.schedule || {};
-  const recurrence = schedule.recurrence || activity.recurrence || 'none';
   const ref = parseReferenceTime(referenceDate);
 
   const rawStartTime = schedule.start_time ?? activity.start_time;
@@ -350,7 +359,7 @@ export function resolveActivityDateTime(activity, referenceDate = new Date()) {
 
   let dateStr = null;
 
-  if (recurrence === 'weekly') {
+  if (isWeeklyActivity(activity)) {
     const nextDate = resolveNextWeeklyOccurrence(
       {
         start_date: rawStartDate,
@@ -611,8 +620,7 @@ export function isActivityExpired(activity, referenceTime = new Date()) {
   if (!activity || typeof activity !== 'object') return false;
 
   const schedule = activity.schedule;
-  const recurrence = schedule?.recurrence || activity.recurrence || 'none';
-  if (recurrence === 'weekly') {
+  if (isWeeklyActivity(activity)) {
     return false;
   }
 
@@ -728,9 +736,7 @@ function resolveActivityEndBoundary(activity) {
 export function isActivityUpcoming(activity, referenceTime = new Date()) {
   if (!activity || typeof activity !== 'object') return false;
 
-  const schedule = activity.schedule;
-  const recurrence = schedule?.recurrence || activity.recurrence || 'none';
-  if (recurrence === 'weekly') {
+  if (isWeeklyActivity(activity)) {
     return true;
   }
 
@@ -793,8 +799,7 @@ export function normalizeFromDate(value, referenceTime = new Date()) {
 function isActivityOnOrAfterDate(activity, fromDate) {
   if (!activity || typeof activity !== 'object') return false;
   const schedule = activity.schedule || {};
-  const recurrence = schedule.recurrence || activity.recurrence || 'none';
-  if (recurrence === 'weekly') {
+  if (isWeeklyActivity(activity)) {
     return true;
   }
 
