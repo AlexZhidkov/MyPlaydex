@@ -12,6 +12,7 @@
     "dedupe:activities": "node src/dedupe-activities-cli.js",
     "classify:categories": "node src/classify-categories-cli.js",
     "audit:unmatched-venues": "node src/unmatched-venue-audit.js",
+    "repair:one-offs": "node src/repair-one-offs-cli.js",
     "cleanup:excluded-sources": "node src/cleanup-excluded-sources-cli.js",
     "sync:places": "node src/places-sync.js",
     "sync:facebook": "node src/facebook-sync.js",

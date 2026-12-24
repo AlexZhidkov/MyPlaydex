@@ -18,7 +18,7 @@ import {
   reviewCatalogBorderlineDuplicates,
   reviewIngestionBorderlineDuplicates
 } from './duplicate-activity-reviewer.js';
-import { mergeActivityDocuments, slugify } from './sanitizer.js';
+import { mergeActivityDocuments, restoreCuratedFields, slugify } from './sanitizer.js';
 import { resolveOneOffSchedule, toOneOff } from './schedule-recurrence.js';
 
 const SOURCE_PRIORITY = {
@@ -1252,7 +1252,14 @@ function findBestCandidateMatch(incoming, catalog, index = null) {
   return { bestMergeIndex, bestMergeMatch, bestBorderlineIndex, bestBorderlineMatch };
 }
 
-function toTimestampMillis(value) {
+/**
+ * Converts any stored timestamp shape (Firestore Timestamp, Date, ISO string) to epoch
+ * milliseconds, or Infinity when it is missing or invalid.
+ *
+ * @param {unknown} value
+ * @returns {number}
+ */
+export function toTimestampMillis(value) {
   if (value === undefined || value === null) return Infinity;
   if (typeof value?.toMillis === 'function') {
     const ms = value.toMillis();
@@ -1390,6 +1397,29 @@ function flagBorderlineDoc(doc, candidate, dirtyIds, borderlinePairs) {
   return updatedDoc;
 }
 
+/**
+ * Checks whether two records are the same Activity by the high-confidence rule (ADR 0010).
+ *
+ * @param {object} a
+ * @param {object} b
+ * @returns {boolean}
+ */
+export function isSameActivity(a, b) {
+  return evaluateCandidateMatch(a, b).action === 'merge';
+}
+
+/**
+ * Merges two records of the same Activity into the first-seen one (ADR 0010).
+ *
+ * @param {object} a
+ * @param {object} b
+ * @returns {{ survivor: object, redundantId: string }}
+ */
+export function mergeDuplicatePair(a, b) {
+  const [first, second] = [a, b].sort(compareActivitySurvivorOrder);
+  return { survivor: mergeClusterPair(first, second), redundantId: second.id };
+}
+
 function mergeClusterPair(survivor, doc) {
   const survivorCuratedCount = Array.isArray(survivor.curated_fields) ? survivor.curated_fields.length : 0;
   const docCuratedCount = Array.isArray(doc.curated_fields) ? doc.curated_fields.length : 0;
@@ -1412,9 +1442,15 @@ function mergeClusterPair(survivor, doc) {
       source_keys: Array.from(new Set(combinedRefs.map(r => r.source_key))).sort(),
       created_at: survivor.created_at
     };
-    return mergeMatchedActivities(curatedAnchor, survivor);
+    return mergeKeepingCuration(curatedAnchor, survivor);
   }
-  return mergeMatchedActivities(survivor, doc);
+  return mergeKeepingCuration(survivor, doc);
+}
+
+/** Keeps the Admin-curated fields of both records; where both curated a field, the anchor's wins. */
+function mergeKeepingCuration(anchor, other) {
+  const merged = mergeMatchedActivities(anchor, other);
+  return restoreCuratedFields(anchor, restoreCuratedFields(other, merged));
 }
 
 /**

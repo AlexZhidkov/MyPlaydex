@@ -64,6 +64,7 @@ export const REVIEW_REASON_LABELS = Object.freeze({
   crawler_created: 'Crawler created',
   possible_duplicate: 'Possible duplicate',
   missing_start_time: 'Missing start time',
+  missing_date: 'Missing date',
   low_confidence: 'Low confidence'
 });
 

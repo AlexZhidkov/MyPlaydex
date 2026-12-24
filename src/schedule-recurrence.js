@@ -219,6 +219,7 @@ function parseMention(match, referenceDate) {
 function extractDateGroups(text, referenceDate) {
   const groups = [];
   let previousEnd = null;
+  let groupStart = 0;
 
   for (const match of text.matchAll(DATE_MENTION_REGEX)) {
     const mention = parseMention(match, referenceDate);
@@ -230,11 +231,14 @@ function extractDateGroups(text, referenceDate) {
     if (continuesRange) {
       groups.at(-1).dates.push(...dates);
       groups.at(-1).weekdays.push(weekday);
+      groups.at(-1).text = text.slice(groupStart, previousEnd);
       continue;
     }
 
+    groupStart = match.index;
     const prefix = text.slice(Math.max(0, match.index - PREFIX_LENGTH), match.index);
     groups.push({
+      text: match[0],
       dates,
       weekdays: [weekday],
       isBoundary: BOUNDARY_PREFIX_REGEX.test(prefix)
@@ -299,22 +303,29 @@ export function isWeeklyScheduleText(text = '') {
 /**
  * Finds the day or short run of days a one-off happens on. Dates on other weekdays, such as a
  * ticket sale date, are set aside when the named dates do not form one run together.
+ *
+ * @returns {OneOffDetection | null}
  */
-function findOccurrenceSpan(groups, weekday) {
+function findDatedOccurrence(groups, weekday) {
   const occurrences = selectOccurrences(groups);
   const onWeekday = occurrences.filter(group => spanIncludesWeekday(toDateSpan(group.dates), weekday));
   if (onWeekday.length === 0) return null;
   return [occurrences, onWeekday]
-    .map(candidates => toDateSpan(candidates.flatMap(group => group.dates)))
-    .find(span => span.isShort) ?? null;
+    .map(candidates => ({
+      span: toDateSpan(candidates.flatMap(group => group.dates)),
+      evidence: [...new Set(candidates.map(group => group.text))].join(', ')
+    }))
+    .find(({ span }) => span.isShort) ?? null;
 }
 
-function findTitleOccasionSpan(title, referenceDate) {
+/** @returns {OneOffDetection | null} An occasion on another weekday than scheduled has no span. */
+function findTitleOccasion(title, weekday, referenceDate) {
   for (const { pattern, day, month } of TITLE_OCCASIONS) {
     const match = pattern.exec(title);
     if (!match || NEGATED_PREFIX_REGEX.test(title.slice(0, match.index))) continue;
     const date = resolveYearlessDate({ day, month }, referenceDate);
-    return { start: date, end: date };
+    const span = { start: date, end: date };
+    return { span: spanIncludesWeekday(span, weekday) ? span : null, evidence: match[0] };
   }
   return null;
 }
@@ -337,10 +348,15 @@ export function toOneOff(schedule, span = null) {
 }
 
 /**
- * Corrects a schedule labelled weekly when the Activity's own words show it is a one-off.
- * Returns the schedule unchanged when it is not an undated weekly one, or when the text
- * describes a genuine series. A one-off whose date cannot be established comes back with
- * `recurrence: 'none'` and no `start_date`.
+ * @typedef {object} OneOffDetection
+ * @property {{ start: string, end: string } | null} span - Its dates, or null when unknown
+ * @property {string} evidence - The Activity's own words that show it is a one-off
+ */
+
+/**
+ * Finds the words showing that an Activity labelled weekly is a one-off, and the dates they name.
+ * Returns null when the schedule is not an undated weekly one, or when the text describes a
+ * genuine series.
  *
  * A date only counts when it falls on the schedule's weekday, so an unrelated date in a
  * weekly Activity's description does not convert it.
@@ -350,24 +366,34 @@ export function toOneOff(schedule, span = null) {
  * @param {string} [params.title]
  * @param {string} [params.description]
  * @param {Date | string | number} [params.referenceDate] - When the source was read
- * @returns {object} Canonical schedule
+ * @returns {OneOffDetection | null}
  */
-export function resolveOneOffSchedule({ schedule, title = '', description = '', referenceDate = new Date() }) {
-  if (schedule?.recurrence !== 'weekly' || schedule.start_date) return schedule;
+export function detectOneOff({ schedule, title = '', description = '', referenceDate = new Date() }) {
+  if (schedule?.recurrence !== 'weekly' || schedule.start_date) return null;
 
   const text = `${title}\n${description}`;
-  if (PROSE_RECURRENCE_REGEX.test(text)) return schedule;
+  if (PROSE_RECURRENCE_REGEX.test(text)) return null;
 
   const groups = extractDateGroups(text, referenceDate);
-  if (groups.some(group => !toDateSpan(group.dates).isShort)) return schedule;
+  if (groups.some(group => !toDateSpan(group.dates).isShort)) return null;
 
-  const span = findOccurrenceSpan(groups, schedule.day_of_week);
-  if (span) return toOneOff(schedule, span);
+  const dated = findDatedOccurrence(groups, schedule.day_of_week)
+    ?? findTitleOccasion(title, schedule.day_of_week, referenceDate);
+  if (dated) return dated;
 
-  const occasion = findTitleOccasionSpan(title, referenceDate);
-  if (occasion) {
-    return toOneOff(schedule, spanIncludesWeekday(occasion, schedule.day_of_week) ? occasion : null);
-  }
+  const wording = TITLE_ONE_OFF_REGEX.exec(title) ?? PROSE_ONE_OFF_REGEX.exec(text);
+  return wording ? { span: null, evidence: wording[0] } : null;
+}
 
-  return TITLE_ONE_OFF_REGEX.test(title) || PROSE_ONE_OFF_REGEX.test(text) ? toOneOff(schedule) : schedule;
+/**
+ * Corrects a schedule labelled weekly when the Activity's own words show it is a one-off
+ * (see `detectOneOff`); any other schedule comes back unchanged. A one-off whose date cannot
+ * be established comes back with `recurrence: 'none'` and no `start_date`.
+ *
+ * @param {object} params - As for `detectOneOff`
+ * @returns {object} Canonical schedule
+ */
+export function resolveOneOffSchedule(params) {
+  const oneOff = detectOneOff(params);
+  return oneOff ? toOneOff(params.schedule, oneOff.span) : params.schedule;
 }

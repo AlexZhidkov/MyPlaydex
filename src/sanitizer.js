@@ -868,28 +868,41 @@ function applyCuratedFieldsPreservation(prevDoc, nextDoc, merged) {
     preserved.review_reason = null;
   }
 
-  for (const fieldPath of prevCurated) {
+  return restoreCuratedFields(prevDoc, preserved);
+}
+
+/**
+ * Copies every Admin-curated value of `curatedDoc`, with its coupled derived fields, onto `doc`.
+ *
+ * @param {object} curatedDoc
+ * @param {object} doc
+ * @returns {object}
+ */
+export function restoreCuratedFields(curatedDoc, doc) {
+  const restored = { ...doc };
+
+  for (const fieldPath of normalizeCuratedFields(curatedDoc?.curated_fields)) {
     const segments = fieldPath.split('.').map(s => s.trim()).filter(Boolean);
     if (segments.length === 0 || segments.some(s => BLOCKED_CURATED_PATH_SEGMENTS.has(s))) {
       continue;
     }
 
-    const prevValue = getNestedFieldValue(prevDoc, segments);
-    if (prevValue !== undefined) {
-      setNestedFieldValue(preserved, segments, prevValue);
+    const curatedValue = getNestedFieldValue(curatedDoc, segments);
+    if (curatedValue !== undefined) {
+      setNestedFieldValue(restored, segments, curatedValue);
     }
 
     if (segments.length === 1) {
       const derivedFields = COUPLED_DERIVED_CURATED_FIELDS[segments[0]] || [];
       for (const derivedField of derivedFields) {
-        if (Object.prototype.hasOwnProperty.call(prevDoc, derivedField) && prevDoc[derivedField] !== undefined) {
-          preserved[derivedField] = prevDoc[derivedField];
+        if (Object.prototype.hasOwnProperty.call(curatedDoc, derivedField) && curatedDoc[derivedField] !== undefined) {
+          restored[derivedField] = curatedDoc[derivedField];
         }
       }
     }
   }
 
-  return preserved;
+  return restored;
 }
 
 /**
