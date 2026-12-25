@@ -18,7 +18,7 @@ import {
   reviewCatalogBorderlineDuplicates,
   reviewIngestionBorderlineDuplicates
 } from './duplicate-activity-reviewer.js';
-import { mergeActivityDocuments, restoreCuratedFields, slugify } from './sanitizer.js';
+import { getStatedOrganizer, mergeActivityDocuments, restoreCuratedFields, slugify } from './sanitizer.js';
 import { resolveOneOffSchedule, toOneOff } from './schedule-recurrence.js';
 
 const SOURCE_PRIORITY = {
@@ -229,6 +229,15 @@ function hasSharedNormalizedSourceUrls(urlsA, urlsB) {
   return false;
 }
 
+/** Whether one Listing names the other's page as the place to book. */
+function isLinkedByBooking(featA, featB) {
+  const isBookedAt = (from, to) => {
+    const bookingUrl = from.getNormalizedBookingUrl();
+    return bookingUrl !== '' && to.getNormalizedSourceUrls().has(bookingUrl);
+  };
+  return isBookedAt(featA, featB) || isBookedAt(featB, featA);
+}
+
 function hasSharedNormalizedSourceUrl(a, b) {
   const urlsA = collectNormalizedSourceUrls(a);
   if (urlsA.size === 0) return false;
@@ -275,6 +284,7 @@ function buildActivityMatchFeatures(activity = {}) {
   let venueNameSlug;
   let isVirtualVenue;
   let normalizedSourceUrls;
+  let normalizedBookingUrl;
 
   return {
     activity,
@@ -322,6 +332,12 @@ function buildActivityMatchFeatures(activity = {}) {
         isVirtualVenue = isVirtualOrOnlineVenueName(activity?.venue?.name);
       }
       return isVirtualVenue;
+    },
+    getNormalizedBookingUrl() {
+      if (normalizedBookingUrl === undefined) {
+        normalizedBookingUrl = normalizeUrlForDuplicateComparison(activity?.booking_url);
+      }
+      return normalizedBookingUrl;
     },
     getNormalizedSourceUrls() {
       if (normalizedSourceUrls === undefined) {
@@ -805,6 +821,7 @@ export function computePairComparisonSignals(incoming = {}, candidate = {}) {
     rawJaccard: jaccard,
     allSmallerContained,
     sameOrg,
+    isOrganizerUnknown: !getStatedOrganizer(incoming) || !getStatedOrganizer(candidate),
     sharedUrl
   };
 }
@@ -851,6 +868,17 @@ function evaluateCandidateMatch(
     return { action: 'keep', reason: 'different_time', score: 0 };
   }
 
+  const timesWithin30 = timeDiff !== null && timeDiff <= 30;
+  const compareTitles = () => computeTokenSimilarity(featA.getTitleTokens(), featB.getTitleTokens());
+
+  // A stored Venue can be wrong, so the link outranks where the two are said to be.
+  if (timesWithin30 && isLinkedByBooking(featA, featB)) {
+    const similarity = compareTitles();
+    if (isStrongTitleMatch(similarity)) {
+      return { action: 'merge', reason: 'booking_link', score: 490 + similarity.jaccard * 100 };
+    }
+  }
+
   const fallbackA = featA.getFallback();
   const fallbackB = featB.getFallback();
   const sameCanonicalVenue = Boolean(
@@ -891,10 +919,9 @@ function evaluateCandidateMatch(
   const within500m = sameCanonicalVenue || nonFallbackDistanceMeters <= 500;
   const within2km = sameCanonicalVenue || nonFallbackDistanceMeters <= 2000;
 
-  const { jaccard, allSmallerContained } = computeTokenSimilarity(
-    featA.getTitleTokens(),
-    featB.getTitleTokens()
-  );
+  const titleSimilarity = compareTitles();
+  const { jaccard } = titleSimilarity;
+  const strongTitle = isStrongTitleMatch(titleSimilarity);
   const sameOrg = Boolean(
     featA.canonicalOrgId &&
     featB.canonicalOrgId &&
@@ -902,12 +929,10 @@ function evaluateCandidateMatch(
   );
   const titleSlugA = featA.getTitleSlug();
   const exactNormalizedTitle = titleSlugA !== '' && titleSlugA === featB.getTitleSlug();
-  const strongTitle = jaccard >= 0.65 || allSmallerContained;
   const moderateTitle = jaccard >= 0.35;
   const weakTitle = jaccard >= 0.25;
 
   const bothMissingStartTime = minA === null && minB === null;
-  const timesWithin30 = timeDiff !== null && timeDiff <= 30;
   const timesCompatibleForExactMerge = timesWithin30 || bothMissingStartTime;
   const venueNameA = featA.getVenueNameSlug();
   const sameNormalizedVenueName = venueNameA !== '' && venueNameA === featB.getVenueNameSlug();
@@ -939,7 +964,7 @@ function evaluateCandidateMatch(
   if (
     (within500m && (weakTitle || sameOrg)) ||
     ((fallbackA || fallbackB) && exactNormalizedTitle && (sameOrg || sameNormalizedVenueName)) ||
-    (((fallbackA || fallbackB) || within2km) && (jaccard >= 0.45 || allSmallerContained))
+    (((fallbackA || fallbackB) || within2km) && (jaccard >= 0.45 || titleSimilarity.allSmallerContained))
   ) {
     return {
       action: 'flag_borderline',
@@ -974,12 +999,19 @@ function getVenueCompletenessScore(doc) {
   return score;
 }
 
+function hasLinkedOrganizer(doc) {
+  return Boolean(doc.organizer?.id) && !INVALID_ORGANIZER_REVIEW_REASONS.has(doc.review_reason);
+}
+
+function isStrongTitleMatch({ jaccard, allSmallerContained }) {
+  return jaccard >= 0.65 || allSmallerContained;
+}
+
 function getOrganizerCompletenessScore(doc) {
-  if (!doc?.organizer?.id) return 0;
-  if (INVALID_ORGANIZER_REVIEW_REASONS.has(doc.review_reason)) return 0;
-  let score = 2;
-  if (doc.organizer.google_place_id) score += 1;
-  return score;
+  if (!doc?.organizer?.name) return 0;
+  if (!getStatedOrganizer(doc)) return 1;
+  if (!hasLinkedOrganizer(doc)) return 2;
+  return doc.organizer.google_place_id ? 4 : 3;
 }
 
 function getCostCompletenessScore(doc) {
@@ -1092,8 +1124,10 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
 
   const orgScoreA = getOrganizerCompletenessScore(existingDoc);
   const orgScoreB = getOrganizerCompletenessScore(incomingDoc);
-  // A re-crawl that names an Organizer without linking it withdraws the link of an earlier crawl.
-  const isLinkWithdrawn = Boolean(incomingDoc.organizer?.name) && !incomingDoc.organizer.id;
+  // A re-crawl that names an Organizer without linking it withdraws the link of an earlier crawl,
+  // and one that names none withdraws a title that was stored in its place.
+  const isLinkWithdrawn = !incomingDoc.organizer?.id &&
+    Boolean(incomingDoc.organizer?.name || !getStatedOrganizer(existingDoc));
   const useIncomingOrg = isSingleSameSource
     ? (isLinkWithdrawn || orgScoreB >= orgScoreA)
     : (orgScoreB > orgScoreA || (orgScoreB === orgScoreA && nextPriority > prevPriority));
@@ -1169,6 +1203,13 @@ export function mergeMatchedActivities(existingDoc, incomingDoc) {
   } else {
     needsReview = Boolean(existingDoc.needs_review);
     reviewReason = existingDoc.review_reason || null;
+  }
+
+  const organizerDoc = useIncomingOrg ? incomingDoc : existingDoc;
+  if (INVALID_ORGANIZER_REVIEW_REASONS.has(reviewReason) && hasLinkedOrganizer(organizerDoc) && getStatedOrganizer(organizerDoc)) {
+    // The other record supplied the Organizer that this review was about.
+    reviewReason = deriveRemainingReviewReason(null);
+    needsReview = Boolean(reviewReason);
   }
 
   const hadDuplicateMetadata = Boolean(

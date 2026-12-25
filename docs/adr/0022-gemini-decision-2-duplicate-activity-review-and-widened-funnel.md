@@ -21,3 +21,5 @@ Supersedes [ADR 0017](0017-llm-duplicate-activity-review.md)'s `gemini-3.1-flash
   - **Escalate to `/admin` (`Unreviewed Listing`)**: `0.20 < P(is_duplicate) < 0.75` (applied to both classic and widened pairs).
 - **Structured Rationale Replacing Free-Text `reason`**:
   - Because `gemini-decision-2` generates 0 output tokens, `duplicate_review.reason` stores a deterministic signal summary (e.g., `76% duplicate · same Venue · 0m apart · different Organizer`) alongside `confidence` (`high`/`medium`/`low` or numeric probability) for `/admin` and CLI logs.
+- **Unknown Organizers**:
+  - Ticketing sources often name no `Organizer`. Such a Listing is stored with `organizer: null`, and the review is told the `Organizer` is `unknown` rather than different. A stored `Organizer` whose name is the Activity's own title counts as unknown too, because the title used to stand in for a missing one.

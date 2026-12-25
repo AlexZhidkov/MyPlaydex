@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  computePairComparisonSignals,
   deduplicateAndReviewIngestion,
   deduplicateCatalog,
   reviewStagedActivities
 } from '../src/activity-deduplicator.js';
 import {
   buildDuplicateDecisionInput,
+  formatDuplicateSignalReason,
   summarizeActivityForDuplicateReview
 } from '../src/duplicate-activity-reviewer.js';
 import { createActivityIngestionCommitter } from '../src/activity-ingestion-committer.js';
@@ -978,6 +980,30 @@ describe('createActivityIngestionCommitter inline Decision 2 review integration'
       }
     );
     assert.match(noOverlapInput, /Venue Name\/Address Overlap: no/);
+  });
+
+  it('tells the reviewer an Organizer is unknown, not different, when a Listing names none', () => {
+    const named = makeActivity({ id: 'victoria_park_2012', title: 'nom! Families', organizer: { id: 'org_vic_park', name: 'Town of Victoria Park' } });
+    const review = (candidate) => {
+      const signals = computePairComparisonSignals(named, candidate);
+      return {
+        input: buildDuplicateDecisionInput({ activity: named, candidate }, signals),
+        reason: formatDuplicateSignalReason(0.35, signals)
+      };
+    };
+
+    const unnamed = review(makeActivity({ id: 'humanitix_1', title: 'nom! Families', organizer: null }));
+    assert.match(unnamed.input, /Same Canonical Organizer: unknown/);
+    assert.match(unnamed.reason, /unknown Organizer/);
+
+    // Records stored before Organizers could be absent carry the title in their place.
+    const legacy = review(makeActivity({ id: 'humanitix_1', title: 'nom! Families', organizer: { id: 'org_nom_families', name: 'nom! Families' } }));
+    assert.match(legacy.input, /Same Canonical Organizer: unknown/);
+    assert.doesNotMatch(legacy.input, /"organizer":\{"name":"nom! Families"\}/);
+
+    const different = review(makeActivity({ id: 'humanitix_1', title: 'nom! Families', organizer: { id: 'org_foodbank', name: 'Foodbank' } }));
+    assert.match(different.input, /Same Canonical Organizer: no/);
+    assert.match(different.reason, /different Organizer/);
   });
 
   it('derives schedule.weekday from day_of_week or start_date and preserves legacy weekday fallback', () => {

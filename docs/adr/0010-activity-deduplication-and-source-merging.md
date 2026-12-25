@@ -14,6 +14,12 @@ To prevent duplicate Activities across Eventbrite, Meetup, Facebook, and Greater
   - High-confidence auto-merge requires: (1) matching date (or matching weekday when comparing a weekly recurring Activity with a dated occurrence) and both records having `start_time` within ±30 minutes, (2) matching canonical `venue.id` or non-fallback coordinates within ≤250 m, and (3) strong title similarity (normalized token Jaccard ≥ 0.65, or all tokens of the shorter title contained in the longer with ≥ 2 tokens) or matching canonical `organizer.id` with moderate title similarity (Jaccard ≥ 0.35).
   - Suburb-centroid and `unmatched_venue` fallback coordinates are strictly excluded from proximity matching so unrelated Activities sharing a suburb fallback pin never collide.
   - Distinct dates of a multi-date series remain separate occurrences; same title at different Venues or different start times on the same date remain distinct Activities.
+- **Booking Links**:
+  - Council detail pages usually link to the page that takes bookings, which is the ticketing copy of the same Activity. The OpenCities adapter stores that link as `booking_url` when the page has exactly one (`toBookingUrl` in `src/ticketing-hosts.js`). It is not a `Source Reference`, because nothing was crawled from it.
+  - Two Listings auto-merge when the `booking_url` of one is a source URL of the other, their dates match, both `start_time` values are within ±30 minutes, and their titles are strongly similar. No Venue or location check applies, because a stored Venue can be wrong. `not_duplicate_of` still does.
+  - Of 10 council and ticketing pairs flagged on 2026-12-25, 9 were linked this way, although the review scored them 34–79%.
+- **Organizer of a Merged Activity**:
+  - A linked Organizer outranks one that is named but not matched, which outranks none, whatever the source priority. A name that is only the Activity's title ranks below any other name, even on an approved Listing, because the title used to stand in for a missing Organizer. An `Admin`-curated Organizer always wins.
 - **Borderline Match Handling**:
   - Candidates on the same date with `start_time` within ±60 minutes (or missing `start_time` on one side) and matching Venue or ≤500 m non-fallback proximity with weaker title similarity (Jaccard ≥ 0.25) or same Organizer—or same date, exact normalized title, and same Organizer when one side uses a fallback Venue—are kept separate and flagged as `Unreviewed Listing` (`needs_review: true`, `review_reason: 'possible_duplicate'`, storing `duplicate_candidate_id`).
 - **Source Precedence & Metadata Merging**:
@@ -34,3 +40,7 @@ To prevent duplicate Activities across Eventbrite, Meetup, Facebook, and Greater
   - Removal is deliberately immediate, without the 24-hour grace window of [ADR 0005](0005-firestore-native-ttl-retention-and-timestamp-migration.md): these records were never correct, and #142 asks for past ones to go.
   - A one-off that states no date takes one only from a current record with the same title, and is never removed on a date it does not state itself.
   - A year-less date is read as of the record's `created_at` and `updated_at`; if those give different years, the date counts as unknown. An `Admin`-curated `schedule` is listed but never changed.
+- **Repairing Activities Stored at the Wrong Venue** (`src/repair-venues-cli.js`, planned by `src/stored-venue-repair.js`):
+  - `npm run repair:venues -- --venue=<id>` previews and writes nothing; adding `--apply` writes the changes. It re-reads the source page of every Activity at that Venue and moves those whose JSON-LD states another one.
+  - A crawl cannot correct these, because an Activity with `needs_review: false` keeps its stored Venue. The repair overrides that, but never an `Admin`-curated `venue`.
+  - Only a confident match moves an Activity. One whose page states no Venue, several, or one that cannot be matched is listed and left alone.

@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   deduplicateActivities,
@@ -1979,3 +1979,111 @@ test('Performance regression: planActivityDeduplication completes 4,000 activiti
 
 
 
+
+describe('Booking links between a council Listing and its ticketing copy', () => {
+  const BOOKING_URL = 'https://events.humanitix.com/nom-families-g75hh47f';
+  const schedule = { recurrence: 'none', start_date: '2027-01-29', start_time: '10:30', end_time: '12:30' };
+  const ticketing = overrides => makeActivity({
+    id: 'humanitix_6b079e07',
+    source: 'humanitix',
+    source_id: '6b079e07',
+    source_url: BOOKING_URL,
+    raw_source_url: BOOKING_URL,
+    title: 'nom! Families',
+    organizer: null,
+    venue: { id: 'venue_jetts', name: 'Jetts Victoria Park', coordinates: { lat: -31.98414, lng: 115.90333 } },
+    schedule,
+    ...overrides
+  });
+  const council = overrides => makeActivity({
+    id: 'victoria_park_2012',
+    source: 'victoria_park',
+    source_id: '2012',
+    source_url: 'https://www.victoriapark.wa.gov.au/events/nom!-families/2012',
+    raw_source_url: 'https://www.victoriapark.wa.gov.au/events/nom!-families/2012',
+    booking_url: BOOKING_URL,
+    title: 'nom! Families',
+    organizer: { id: 'org_town_of_victoria_park', name: 'Town of Victoria Park' },
+    venue: { id: 'venue_vpcc', name: 'Victoria Park Community Centre', coordinates: { lat: -31.98364, lng: 115.89895 } },
+    schedule,
+    ...overrides
+  });
+
+  it('merges the pair whichever arrives first, although their Venues are 420m apart', () => {
+    for (const [incoming, existing] of [[council(), ticketing()], [ticketing(), council()]]) {
+      const { stats, activitiesToUpsert } = deduplicateActivities([incoming], [existing]);
+      assert.equal(stats.merged, 1);
+      assert.deepEqual(activitiesToUpsert[0].source_keys, ['humanitix_6b079e07', 'victoria_park_2012']);
+      assert.equal(activitiesToUpsert[0].organizer.name, 'Town of Victoria Park');
+      assert.equal(activitiesToUpsert[0].booking_url, BOOKING_URL);
+    }
+  });
+
+  it('merges a pair already stored and flagged', () => {
+    const flagged = council({ needs_review: true, review_reason: 'possible_duplicate', duplicate_candidate_id: 'humanitix_6b079e07' });
+    assert.equal(planActivityDeduplication([ticketing(), flagged]).stats.clusters, 1);
+  });
+
+  it('merges when one title extends the other', () => {
+    const short = council({ title: 'How to Start a Side Hustle' });
+    const long = ticketing({ title: 'Life Skills for Young People: How to Start a Side Hustle (Ages 16-25)' });
+    assert.equal(deduplicateActivities([short], [long]).stats.merged, 1);
+  });
+
+  it('merges even when a wrong Venue puts them in different suburbs', () => {
+    const elsewhere = ticketing({ venue: { id: 'venue_far', name: 'Joondalup Library', coordinates: { lat: -31.7447, lng: 115.7661 } } });
+    assert.equal(deduplicateActivities([council()], [elsewhere]).stats.merged, 1);
+  });
+
+  describe('Organizer of the merged Activity', () => {
+    const titleAsOrganizer = { id: 'org_nom_families', name: 'nom! Families' };
+    const merge = (incoming, existing) => deduplicateActivities([incoming], [existing]).activitiesToUpsert[0];
+
+    it('is the one the council names, not a title stored as an Organizer, even on an approved record', () => {
+      for (const organizer of [titleAsOrganizer, null]) {
+        for (const review of [{ needs_review: false, review_reason: null }, { needs_review: true, review_reason: 'unmatched_organizer' }]) {
+          const stored = ticketing({ organizer, ...review });
+          assert.equal(merge(council(), stored).organizer.name, 'Town of Victoria Park');
+          assert.equal(merge(stored, council()).organizer.name, 'Town of Victoria Park');
+        }
+      }
+    });
+
+    it('is kept when only one side names it, although it is not matched yet', () => {
+      const unmatched = council({ organizer: { id: null, name: 'Foodbank WA' }, needs_review: true, review_reason: 'uncertain_organizer_match' });
+      assert.equal(merge(ticketing(), unmatched).organizer.name, 'Foodbank WA');
+      assert.equal(merge(unmatched, ticketing()).organizer.name, 'Foodbank WA');
+    });
+
+    it('settles a review that was only about the missing Organizer', () => {
+      const merged = merge(council(), ticketing({ needs_review: true, review_reason: 'unmatched_organizer' }));
+      assert.equal(merged.needs_review, false);
+      assert.equal(merged.review_reason, null);
+    });
+
+    it('is dropped by a re-crawl when it was only the title, but not when it is a real one', () => {
+      const approved = { needs_review: false, review_reason: null };
+      const recrawl = ticketing({ needs_review: true, review_reason: 'unmatched_organizer' });
+      assert.equal(merge(recrawl, ticketing({ organizer: titleAsOrganizer, ...approved })).organizer, null);
+      const real = { id: 'org_foodbank', name: 'Foodbank' };
+      assert.deepEqual(merge(recrawl, ticketing({ organizer: real, ...approved })).organizer, real);
+      const curated = ticketing({ organizer: titleAsOrganizer, ...approved, curated_fields: ['organizer.name'] });
+      assert.equal(merge(council(), curated).organizer.name, 'nom! Families', 'an Admin chose it');
+    });
+  });
+
+  it('does not merge on the link alone', () => {
+    const unlike = {
+      'another date': council({ schedule: { ...schedule, start_date: '2027-02-05' } }),
+      'another time': council({ schedule: { ...schedule, start_time: '11:15', end_time: '13:00' } }),
+      'no start time': council({ schedule: { ...schedule, start_time: null } }),
+      'another title': council({ title: 'Seniors Morning Tea' }),
+      'another booking page': council({ booking_url: 'https://events.humanitix.com/other' }),
+      'no booking page': council({ booking_url: undefined }),
+      'dismissed by an Admin': council({ not_duplicate_of: ['humanitix_6b079e07'] })
+    };
+    for (const [reason, listing] of Object.entries(unlike)) {
+      assert.equal(deduplicateActivities([listing], [ticketing()]).stats.merged, 0, reason);
+    }
+  });
+});

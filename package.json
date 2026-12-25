@@ -14,6 +14,7 @@
     "audit:unmatched-venues": "node src/unmatched-venue-audit.js",
     "repair:one-offs": "node src/repair-one-offs-cli.js",
     "repair:organizer-credits": "node src/repair-organizer-credits-cli.js",
+    "repair:venues": "node src/repair-venues-cli.js",
     "cleanup:excluded-sources": "node src/cleanup-excluded-sources-cli.js",
     "cleanup:business-hours": "node src/cleanup-business-hours-cli.js",
     "sync:places": "node src/places-sync.js",

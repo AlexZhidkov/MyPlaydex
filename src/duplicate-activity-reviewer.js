@@ -8,6 +8,7 @@
 
 import { DAY_NAMES, computeScheduleDayOfWeek, mergeNotDuplicateIds } from '../public/shared/listing-domain.js';
 import { tokenizeNormalized } from './entity-matcher.js';
+import { getStatedOrganizer } from './sanitizer.js';
 import { DECISION_CIRCUIT_OPEN_CODE } from './gemini-decision-client.js';
 import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 
@@ -90,11 +91,7 @@ export function summarizeActivityForDuplicateReview(activity = {}) {
           address: activity.venue.address
         }
       : undefined,
-    organizer: activity.organizer
-      ? {
-          name: activity.organizer.name
-        }
-      : undefined,
+    organizer: { name: getStatedOrganizer(activity)?.name },
     demographics: activity.demographics
   }) || {};
 }
@@ -116,6 +113,17 @@ function hasVenueNameLocationOverlap(venueA = {}, venueB = {}) {
   return isCovered(venueA, venueB) || isCovered(venueB, venueA);
 }
 
+const ORGANIZER_MATCH_ANSWERS = {
+  same: 'yes',
+  different: 'no',
+  unknown: 'unknown (one or both Listings name no Organizer)'
+};
+
+function getOrganizerMatch({ isOrganizerUnknown, sameOrg }) {
+  if (isOrganizerUnknown) return 'unknown';
+  return sameOrg ? 'same' : 'different';
+}
+
 export function buildDuplicateDecisionInput(pair, signals) {
   const sumA = summarizeActivityForDuplicateReview(pair.activity);
   const sumB = summarizeActivityForDuplicateReview(pair.candidate);
@@ -130,7 +138,7 @@ export function buildDuplicateDecisionInput(pair, signals) {
     ...(!signals.sameCanonicalVenue && signals.distanceMeters === null
       ? [`Venue Name/Address Overlap: ${venueOverlap ? 'yes (one venue name tokens are covered by the other venue name/suburb/address)' : 'no'}`]
       : []),
-    `Same Canonical Organizer: ${signals.sameOrg ? 'yes' : 'no'}`,
+    `Same Canonical Organizer: ${ORGANIZER_MATCH_ANSWERS[getOrganizerMatch(signals)]}`,
     `Title Token Jaccard: ${signals.jaccard}${signals.allSmallerContained ? ' (smaller title contained in larger)' : ''}`
   ];
 
@@ -164,7 +172,7 @@ export function formatDuplicateSignalReason(pDuplicate, signals) {
     parts.push('missing time');
   }
 
-  parts.push(signals.sameOrg ? 'same Organizer' : 'different Organizer');
+  parts.push(`${getOrganizerMatch(signals)} Organizer`);
   parts.push(`Jaccard ${signals.jaccard.toFixed(2)}`);
   return parts.join(' · ');
 }

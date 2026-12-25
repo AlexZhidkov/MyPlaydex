@@ -129,8 +129,7 @@ test('Seam 1: sanitizeActivity infers free status and defaults missing optional 
   assert.equal(activity.cost.is_free, false);
   assert.equal(activity.cost.display_price, '$10 per player');
   assert.deepEqual(activity.demographics, { gender: 'all', age: 'all' });
-  assert.equal(activity.organizer.name, 'North Perth Social Futsal');
-  assert.equal(activity.organizer.id, 'org_north_perth_social_futsal');
+  assert.equal(activity.organizer, null);
   assert.ok(activity.venue.geohash.startsWith('qd66'));
   assert.ok(activity.venue.id.startsWith('venue_north_perth_bowling_rec_club_'));
 });
@@ -192,6 +191,7 @@ test('Seam 1: sanitizeActivity and extractCanonicalEntities handle Unverified Li
     source_id: 'broken-99',
     title: 'Subiaco Social Basketball',
     sport: 'basketball',
+    organizer: { name: 'Perth Hoops' },
     venue_name: 'Lords Recreation Centre',
     coordinates: { lat: -31.9445, lng: 115.8241 },
     external_url: 'https://www.meetup.com/perth-hoops/events/broken-99/',
@@ -973,4 +973,36 @@ test('sanitizeActivity does not copy title into venue.name when venue_name is mi
     external_url: 'https://competitiveboxing.com.au/timetable'
   });
   assert.equal(entities.organizer.address, '');
+});
+
+test('sanitizeActivity names no Organizer when the source names none, rather than using the title', () => {
+  const raw = {
+    source: 'humanitix',
+    source_id: '6b079e07682b4ab1add75caf',
+    title: 'nom! Families',
+    venue_name: 'Victoria Park Community Centre',
+    coordinates: { lat: -31.9836, lng: 115.8989 },
+    start_date: '2027-01-29',
+    start_time: '10:30'
+  };
+  const activity = sanitizeActivity(raw);
+  assert.equal(activity.organizer, null);
+  assert.equal(sanitizeActivity({ ...raw, organizer: { name: '  ' } }).organizer, null);
+  assert.deepEqual(sanitizeActivity({ ...raw, club: 'Foodbank' }).organizer, { id: 'org_foodbank', name: 'Foodbank' });
+  assert.equal(sanitizeActivity({ ...raw, organizer: { id: 'org_foodbank' } }).organizer.id, 'org_foodbank');
+
+  assert.equal(extractCanonicalEntities(activity).organizer, null, 'a stored Activity without an Organizer yields none');
+  assert.equal(extractCanonicalEntities(activity, raw).organizer, null);
+});
+
+test('sanitizeActivity keeps a booking link only when the source has one', () => {
+  const raw = {
+    source: 'victoria_park',
+    source_id: '2012',
+    title: 'nom! Families',
+    coordinates: { lat: -31.9836, lng: 115.8989 }
+  };
+  const bookingUrl = 'https://events.humanitix.com/nom-families-g75hh47f';
+  assert.equal(sanitizeActivity({ ...raw, booking_url: bookingUrl }).booking_url, bookingUrl);
+  assert.equal('booking_url' in sanitizeActivity(raw), false);
 });

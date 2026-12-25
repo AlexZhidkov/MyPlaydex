@@ -1555,8 +1555,10 @@ test('Seam 4 (Issue #31): runCrawlerHarness suppresses standalone Organizer crea
   assert.equal(act1.subcategory, 'music');
   assert.equal(act1.needs_review, true);
   assert.equal(act1.review_reason, 'unmatched_organizer');
+  assert.equal(act1.organizer, null, 'Must not present the title as the Organizer');
 
   const act2 = store.activities.get('eventbrite_no-org-unmatched-venue');
+  assert.equal(act2.organizer, null);
   assert.equal(act2.category, 'hobbies');
   assert.equal(act2.subcategory, 'hobbies');
   assert.equal(act2.needs_review, true);

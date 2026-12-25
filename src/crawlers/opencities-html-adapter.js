@@ -5,6 +5,7 @@
  */
 
 import { determineIsFree, slugify } from '../sanitizer.js';
+import { toBookingUrl } from '../ticketing-hosts.js';
 import {
   DEFAULT_HORIZON_DAYS,
   DEFAULT_MAX_ACTIVITIES,
@@ -264,7 +265,8 @@ function mergeCardData(primary, fallback) {
     tags: primary.tags?.length ? primary.tags : (fallback.tags || []),
     cost: primary.cost || fallback.cost || '',
     organizer: primary.organizer || fallback.organizer || null,
-    coordinates: primary.coordinates || fallback.coordinates
+    coordinates: primary.coordinates || fallback.coordinates,
+    bookingUrl: primary.bookingUrl || fallback.bookingUrl || null
   };
 }
 
@@ -486,6 +488,16 @@ function extractContactInfoOrganizer(cleanHtml, config) {
   return null;
 }
 
+/** The page's booking link, or null when it links to several and so does not say which is its own. */
+function extractBookingUrl(cleanHtml, config) {
+  const bookingUrls = new Set();
+  for (const [, attrs] of cleanHtml.matchAll(/<a\b([^>]*)>/gi)) {
+    const bookingUrl = toBookingUrl(resolveUrl(config.baseUrl, extractAttr(attrs, 'href'), config.currentUrl));
+    if (bookingUrl) bookingUrls.add(bookingUrl);
+  }
+  return bookingUrls.size === 1 ? [...bookingUrls][0] : null;
+}
+
 /**
  * Parses an OpenCities / council Activity detail page into supplemental fields.
  *
@@ -538,8 +550,11 @@ export function parseOpenCitiesDetailPage(html = '', config = {}) {
   ]);
   const tags = parseTagList(rawTagText);
 
-  const organizer = extractClassedOrganizer(cleanHtml) || extractContactInfoOrganizer(cleanHtml, config);
+  const organizer = config.creditDetailOrganizer === false
+    ? null
+    : extractClassedOrganizer(cleanHtml) || extractContactInfoOrganizer(cleanHtml, config);
   const coordinates = jsonLdCoords || extractDataCoordinates(cleanHtml);
+  const bookingUrl = extractBookingUrl(cleanHtml, config);
 
   return {
     ...(title ? { title } : {}),
@@ -554,7 +569,8 @@ export function parseOpenCitiesDetailPage(html = '', config = {}) {
     ...(cost ? { cost } : {}),
     ...(tags.length > 0 ? { tags } : {}),
     ...(organizer ? { organizer } : {}),
-    ...(coordinates ? { coordinates } : {})
+    ...(coordinates ? { coordinates } : {}),
+    ...(bookingUrl ? { bookingUrl } : {})
   };
 }
 
@@ -628,6 +644,7 @@ function mapCardToRawActivity(card, config, scheduleTimes = null) {
     source_id: card.sourceId,
     source_url: url,
     external_url: url,
+    ...(card.bookingUrl ? { booking_url: card.bookingUrl } : {}),
     region_id: config.regionId || 'perth',
     title: card.title,
     description: card.description || '',

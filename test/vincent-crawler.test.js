@@ -187,6 +187,9 @@ test('City of Vincent crawler parses featured + RadListViewGrid cards, paginates
       if (DETAIL_PAGES[url]) {
         return { ok: true, async text() { return DETAIL_PAGES[url]; } };
       }
+      if (/\/(?:3865|3774)$/.test(url)) {
+        return { ok: true, async text() { return '<html><body></body></html>'; } };
+      }
       throw new Error(`Unexpected fetch: ${init.method} ${url}`);
     }
   });
@@ -199,10 +202,12 @@ test('City of Vincent crawler parses featured + RadListViewGrid cards, paginates
 
   const items = await crawler.fetchListings();
 
-  // Featured cards (3865, 3774) had date+location so detail pages were NOT fetched for them,
+  // Every card's detail page is fetched once, for its booking link, even when the card is complete (3865, 3774),
   // and duplicates in RadListViewGrid (3774 on page 1, 3865 on page 2) were deduplicated.
   assert.deepEqual(fetchedUrls, [
     'GET:https://www.vincent.wa.gov.au/events/',
+    'GET:https://www.vincent.wa.gov.au/events/perth-battle-and-jam-open-style-7-to-smoke/3865',
+    'GET:https://www.vincent.wa.gov.au/events/november-is-pride-month/3774',
     'GET:https://www.vincent.wa.gov.au/events/chatty-cafe/3419',
     'GET:https://www.vincent.wa.gov.au/events/mahjong/3709',
     'POST:https://www.vincent.wa.gov.au/events/',

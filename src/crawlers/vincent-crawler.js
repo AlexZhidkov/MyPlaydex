@@ -21,6 +21,8 @@ export const VINCENT_CONFIG = {
   fallbackCentroid: VINCENT_LGA_CENTROID,
   minExpectedListings: 0,
   cardUrlPattern: /\/events\/[^/?#]+/i,
+  // Only the detail page links to the booking page, which identifies the ticketing copy.
+  hydrateDetail: 'always',
   defaultOrganizer: {
     id: 'org_city_of_vincent',
     name: 'City of Vincent',

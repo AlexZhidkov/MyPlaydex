@@ -19,6 +19,8 @@ export const NEDLANDS_CONFIG = {
   fallbackCentroid: NEDLANDS_LGA_CENTROID,
   minExpectedListings: 1,
   cardUrlPattern: /\/events\/[^/?#]+/i,
+  // Only the detail page links to the booking page, which identifies the ticketing copy.
+  hydrateDetail: 'always',
   defaultOrganizer: {
     id: 'org_city_of_nedlands',
     name: 'City of Nedlands',

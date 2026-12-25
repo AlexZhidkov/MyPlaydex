@@ -73,6 +73,53 @@ test('Victoria Park crawler parses RadListView list-text cards, maps Type tags, 
   assert.equal(sanitized.organizer.id, 'org_town_of_victoria_park');
 });
 
+function detailPage(links) {
+  return `<html><body><nav><a href="https://www.victoriapark.wa.gov.au/events/">Events</a></nav><article>
+    <p>Bookings essential.</p>
+    ${links.map(href => `<p><a class="btn" href="${href}">Register here</a></p>`).join('')}
+    <div class="contact-info"><p>Organisation: Foodbank</p></div>
+  </article></body></html>`;
+}
+
+async function crawlWithDetail(detailHtml) {
+  const crawler = createVictoriaParkCrawler({
+    fetchFn: async url => ({ ok: true, text: async () => (url.endsWith('/101') ? detailHtml : VICTORIA_PARK_FIXTURE_HTML) }),
+    pageDelayMs: 0,
+    detailDelayMs: 0,
+    now: TEST_NOW
+  });
+  const [listing] = await crawler.fetchListings();
+  return listing;
+}
+
+test('Victoria Park crawler records the booking link of a complete listing card from its detail page', async () => {
+  const listing = await crawlWithDetail(detailPage(['https://events.humanitix.com/crafternoon-byylgb2u?h=tBZpt21g&amp;t=1791798062249']));
+  assert.equal(listing.booking_url, 'https://events.humanitix.com/crafternoon-byylgb2u', 'per-visit query parameters are dropped');
+  assert.equal(listing.source_url, 'https://www.victoriapark.wa.gov.au/events/purple-road-community-artwork-display/101');
+  assert.equal(listing.organizer.name, 'Town of Victoria Park', 'the council keeps the credit');
+
+  const checkout = await crawlWithDetail(detailPage(['https://events.humanitix.com/story-play/tickets?dateId=1']));
+  assert.equal(checkout.booking_url, 'https://events.humanitix.com/story-play', 'the checkout step is part of the same page');
+  const eventbrite = await crawlWithDetail(detailPage(['https://www.eventbrite.com.au/e/purple-road-tickets-123?aff=council']));
+  assert.equal(eventbrite.booking_url, 'https://www.eventbrite.com.au/e/purple-road-tickets-123');
+  const trybooking = await crawlWithDetail(detailPage(['https://www.trybooking.com/events/landing?eid=99']));
+  assert.equal(trybooking.booking_url, 'https://www.trybooking.com/events/landing?eid=99', 'an identifying query is kept');
+});
+
+test('Victoria Park crawler records no booking link unless the page has exactly one', async () => {
+  const none = [
+    [],
+    ['https://example.org/register'],
+    ['https://events.humanitix.com/host/town-of-victoria-park'],
+    ['https://events.humanitix.com/a', 'https://events.humanitix.com/b']
+  ];
+  for (const links of none) {
+    assert.equal('booking_url' in await crawlWithDetail(detailPage(links)), false, links.join(' '));
+  }
+  const repeated = await crawlWithDetail(detailPage(['https://events.humanitix.com/a', 'https://events.humanitix.com/a?t=1']));
+  assert.equal(repeated.booking_url, 'https://events.humanitix.com/a');
+});
+
 test('getDefaultCrawlers registers victoria_park under councils group', () => {
   const defaults = getDefaultCrawlers();
   const vp = defaults.find(c => c.name === 'victoria_park');

@@ -15,11 +15,12 @@ rules_version = '2';
 //   - source_id: string (required, immutable) - Source-specific identifier
 //   - source_url: string | null (optional) - Verified outbound referral URL
 //   - raw_source_url: string | null (optional) - Original candidate referral URL
+//   - booking_url: string (optional) - Ticketing page the source links to; identifies its ticketing copy
 //   - title: string (required) - Activity title
 //   - description: string (optional) - Activity description
 //   - category: string (required) - Top-level category ("sports")
 //   - subcategory: string (required) - Normalized sport slug
-//   - organizer: map (required) - Embedded public organizer summary { id, name }
+//   - organizer: map | null (required) - Embedded public organizer summary { id, name }; null when the source names none
 //   - venue: map (required) - Embedded venue summary { id, name, coordinates: { lat, lng }, geohash }
 //   - schedule: map (required) - AWST schedule { start_date, end_date, start_time, end_time, recurrence, day_of_week }
 //   - cost: map (required) - Cost metadata { is_free, display_price }

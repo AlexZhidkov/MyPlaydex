@@ -583,7 +583,7 @@ export function reconcileListingWithCatalog(
   } else if (organizerMatch.status === 'uncertain') {
     nextOrganizer = { ...listing.organizer, id: null };
   } else {
-    nextOrganizer = { ...listing.organizer };
+    nextOrganizer = listing.organizer ? { ...listing.organizer } : null;
   }
 
   let needsReview = false;

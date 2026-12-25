@@ -83,6 +83,12 @@ function extractRawSubcategoryInput(raw = {}) {
   return raw.subcategory || raw.sport || (matchCanonicalCategory(raw.category) ? '' : raw.category) || '';
 }
 
+/** The Organizer name a raw listing states, under any of the field names sources use, or ''. */
+function readOrganizerName(raw) {
+  const name = raw?.organizer?.name || raw?.organizer_name || raw?.club_name || raw?.club?.name || raw?.club;
+  return typeof name === 'string' ? name.trim() : '';
+}
+
 /**
  * Checks whether a raw Activity payload contains an explicit Organizer name.
  *
@@ -90,13 +96,31 @@ function extractRawSubcategoryInput(raw = {}) {
  * @returns {boolean}
  */
 export function hasExplicitOrganizerName(raw = {}) {
-  const candidate =
-    raw?.organizer?.name ||
-    raw?.organizer_name ||
-    raw?.club_name ||
-    raw?.club?.name ||
-    (typeof raw?.club === 'string' ? raw.club : '');
-  return typeof candidate === 'string' && candidate.trim().length > 0;
+  return readOrganizerName(raw) !== '';
+}
+
+/**
+ * The Organizer a stored Activity names, or null. Records stored while the title stood in for a
+ * missing Organizer still carry it, and it says nothing about who organizes the Activity.
+ *
+ * @param {object} [activity={}]
+ * @returns {object | null}
+ */
+export function getStatedOrganizer({ organizer, title } = {}) {
+  const name = slugify(organizer?.name || '');
+  return name && name !== slugify(title || '') ? organizer : null;
+}
+
+/**
+ * Extracts the Organizer a source names, or null: an Activity's title is not its Organizer.
+ *
+ * @param {object} raw
+ * @returns {{ id: string, name: string } | null}
+ */
+function extractOrganizer(raw) {
+  const name = readOrganizerName(raw);
+  const id = raw.organizer?.id || (name && `org_${slugify(name) || 'unknown'}`);
+  return id ? { id, name } : null;
 }
 
 /**
@@ -764,6 +788,8 @@ function applyApprovedCurationPreservation(prevDoc, nextDoc, merged) {
   };
 
   for (const field of CURATED_PRESERVED_FIELDS) {
+    // Approving a Listing that names no Organizer does not rule out learning it later.
+    if (field === 'organizer' && !getStatedOrganizer(prevDoc)) continue;
     if (prevDoc[field] !== undefined) {
       preserved[field] = prevDoc[field];
     }
@@ -1057,7 +1083,7 @@ export function extractCanonicalEntities(activity, raw = {}) {
   // The Activity's own link is where it was listed, which says nothing about the Organizer's website.
   const organizerWebsite = isOwnOrganizerWebsite(explicitWebsite, activity.organizer?.name) ? explicitWebsite : null;
   const organizerVerification = resolveExtractedEntityVerification(
-    raw.organizer,
+    raw.organizer ?? {},
     verifiedReferralUrl,
     rawReferralUrl,
     activityVerified,
@@ -1097,10 +1123,10 @@ export function extractCanonicalEntities(activity, raw = {}) {
     updated_at: updatedAt
   };
 
-  const organizer = {
-    id: activity.organizer?.id,
+  const organizer = activity.organizer && {
+    id: activity.organizer.id,
     region_id: regionId,
-    name: activity.organizer?.name || '',
+    name: activity.organizer.name || '',
     description: typeof (raw.organizer?.description ?? raw.description ?? activity.description) === 'string'
       ? String(raw.organizer?.description ?? raw.description ?? activity.description).trim()
       : '',
@@ -1305,11 +1331,6 @@ export function sanitizeActivity(raw = {}, options = {}) {
   const venueSlug = slugify(venueName) || 'venue';
   const venueId = raw.venue?.id || (venueName ? `venue_${venueSlug}_${geohash6}` : null);
 
-  // Organizer extraction
-  const organizerName = raw.organizer?.name || raw.organizer_name || raw.club_name || raw.club?.name || raw.club || title;
-  const organizerSlug = slugify(organizerName) || 'unknown';
-  const organizerId = raw.organizer?.id || `org_${organizerSlug}`;
-
   // Cost extraction
   const costDescription = raw.cost_description || raw.display_price || raw.cost?.display_price || (raw.is_free ? 'Free' : '');
   const isFree = determineIsFree(costDescription, raw.is_free ?? raw.cost?.is_free);
@@ -1342,10 +1363,8 @@ export function sanitizeActivity(raw = {}, options = {}) {
     description,
     category,
     subcategory,
-    organizer: {
-      id: organizerId,
-      name: organizerName
-    },
+    organizer: extractOrganizer(raw),
+    ...(raw.booking_url ? { booking_url: raw.booking_url } : {}),
     venue: {
       id: venueId,
       name: venueName,

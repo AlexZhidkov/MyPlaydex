@@ -19,6 +19,10 @@ export const VICTORIA_PARK_CONFIG = {
   fallbackCentroid: VICTORIA_PARK_LGA_CENTROID,
   minExpectedListings: 1,
   cardUrlPattern: /\/events\/[^/?#]+/i,
+  // Only the detail page links to the booking page, which identifies the ticketing copy.
+  hydrateDetail: 'always',
+  // Its detail pages mostly name a council team or library, which is not a separate Organizer.
+  creditDetailOrganizer: false,
   defaultOrganizer: {
     id: 'org_town_of_victoria_park',
     name: 'Town of Victoria Park',
