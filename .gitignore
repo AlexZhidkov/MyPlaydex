@@ -9,11 +9,14 @@ firebase-adminsdk-*.json
 .firebase/
 firebase-debug.log
 firestore-debug.log
+.cache/
+.scratch/*-cache.json* 
 .scratch/places-sync-cache.json
 .scratch/facebook-sync-cache.json
 .scratch/facebook-sync-cache.json.d/
 .scratch/organizer-enrich-cache.json
 .scratch/organizer-enrich-cache.json.d/
+.scratch/timetabled-classes-cache.json
 .scratch/logs/
 
 marketing/

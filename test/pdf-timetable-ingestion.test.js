@@ -46,7 +46,8 @@ describe('Leisure-Centre & Council PDF Timetable Ingestion (Issue #56)', () => {
     ];
 
     const selected = filterCandidateUrls(mapLinks, baseUrl, { maxUrls: 5 });
-    assert.equal(selected.length, 5);
+    assert.equal(selected.length, 4);
+    assert.ok(!selected.includes('https://www.bayswaterwaves.wa.gov.au/classes'));
     assert.ok(selected.includes('https://www.bayswaterwaves.wa.gov.au/wp-content/uploads/2026/11/group-fitness-timetable.pdf'));
     assert.ok(selected.includes('https://www.bayswaterwaves.wa.gov.au/wp-content/uploads/2026/11/aquatic-classes-schedule.pdf'));
     assert.ok(!selected.some(u => u.includes('privacy-policy.pdf') || u.includes('annual-report-2026.pdf') || u.includes('membership-form.pdf')));

@@ -289,7 +289,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
           links: [
             'https://club.org.au/about',
             'https://club.org.au/events',
-            'https://club.org.au/timetable'
+            'https://club.org.au/programs'
           ],
           fromCache: false
         };
@@ -341,7 +341,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     assert.equal(drySummary.upsertedCount, 0);
     assert.equal(dryAdapter.upsertedBatches.length, 0);
     assert.ok(mapCalls[0].opts.cacheTtlMs >= 14 * 24 * 60 * 60 * 1000);
-    assert.deepEqual(scrapeCalls, ['https://club.org.au/events', 'https://club.org.au/timetable']);
+    assert.deepEqual(scrapeCalls, ['https://club.org.au/events', 'https://club.org.au/programs']);
 
     const applyAdapter = createMemoryAdapter({ organizers, venues });
     const applySummary = await runOrganizerWebsiteSync({
@@ -429,7 +429,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       async map(url) {
         return {
           url,
-          links: [new URL('/events', url).href, new URL('/timetable', url).href],
+          links: [new URL('/events', url).href, new URL('/programs', url).href],
           fromCache: false
         };
       },
@@ -566,9 +566,9 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       logger: { log() {}, warn() {}, error() {} }
     });
 
-    // Only /timetable (0 JSON-LD) should invoke Gemini; /events (1 JSON-LD) must NOT invoke Gemini
+    // Only /programs (0 JSON-LD) should invoke Gemini; /events (1 JSON-LD) must NOT invoke Gemini
     assert.equal(geminiCalls.length, 1);
-    assert.equal(geminiCalls[0].contextLabel, 'https://badminton.org.au/timetable');
+    assert.equal(geminiCalls[0].contextLabel, 'https://badminton.org.au/programs');
     assert.equal(summary.llmFallbackCalls, 1);
     assert.equal(summary.upsertedCount, 6);
 
@@ -3171,7 +3171,7 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
       const partialCache = createFileCacheStore(path.join(tmpDir, 'partial-cache.json'));
       const partialFirecrawl = {
         async map(url) {
-          return { url, links: ['https://partialclub.org.au/timetable', 'https://partialclub.org.au/programs'], fromCache: false };
+          return { url, links: ['https://partialclub.org.au/social', 'https://partialclub.org.au/programs'], fromCache: false };
         },
         async scrape(url) {
           return { url, html: '<html><body>Schedule</body></html>', markdown: `# ${url}`, links: [] };
@@ -3278,13 +3278,13 @@ describe('Organizer Website Drip Sync (Issue #53)', () => {
     // Multi-tenant /v2/map scoping: sites.google.com/view/perthclub must only keep /view/perthclub/*
     const gsitesLinks = filterCandidateUrls(
       [
-        'https://sites.google.com/view/perthclub/classes',
+        'https://sites.google.com/view/perthclub/programs',
         'https://sites.google.com/view/otherclub/events'
       ],
       'https://sites.google.com/view/perthclub/',
       { maxUrls: 5 }
     );
-    assert.deepEqual(gsitesLinks, ['https://sites.google.com/view/perthclub/classes']);
+    assert.deepEqual(gsitesLinks, ['https://sites.google.com/view/perthclub/programs']);
 
     // Multi-tenant host with root URL (no tenant path) falls back to baseUrl without pulling arbitrary tenant pages
     const rootRevLinks = filterCandidateUrls(

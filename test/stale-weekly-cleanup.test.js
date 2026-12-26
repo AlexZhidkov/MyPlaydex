@@ -179,7 +179,7 @@ describe('Stale Weekly Activity Auto-Delete (Issue #57)', () => {
 
   it('Seam 2 (Slice 3): runOrganizerWebsiteSync deletes absent weekly Activities on clean re-scrape, preserves multi-source records, and reports wouldDeleteIds in --dry-run', async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'myplaydex-stale-weekly-'));
-    const timetableUrl = 'https://club.org.au/timetable';
+    const timetableUrl = 'https://club.org.au/programs';
     const keepSourceId = buildDeterministicSourceId(timetableUrl, 'Tuesday Social Badminton', 'weekly-2-18:30');
     const now = new Date('2026-11-25T10:00:00+08:00');
 

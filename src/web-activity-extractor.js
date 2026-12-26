@@ -18,10 +18,18 @@ import { GEMINI_CIRCUIT_OPEN_CODE } from './gemini-flash-client.js';
 import { isExcludedFixtureUrl } from './excluded-sources.js';
 import { CANONICAL_CATEGORIES, normalizeSport, parseSchedule } from './sanitizer.js';
 import { resolveOneOffSchedule } from './schedule-recurrence.js';
+import {
+  SESSION_TYPES,
+  SESSION_TYPE_CRITERIA,
+  SESSION_TYPE_RULE_VERSION,
+  isCoveredByTimetableRule,
+  isExcludedSessionType
+} from './timetabled-classes.js';
 
 export const MAX_HORIZON_MS = 183 * 24 * 60 * 60 * 1000;
 export const DEFAULT_WEBSITE_SOURCE = 'organizer_website';
-export const MARKDOWN_CACHE_KEY_PREFIX = 'markdown_extraction|';
+// Versioned so that pages cached before a rule change are extracted again.
+export const MARKDOWN_CACHE_KEY_PREFIX = `markdown_extraction_sessions${SESSION_TYPE_RULE_VERSION}|`;
 export const DEFAULT_MAX_MARKDOWN_CHARS = 16000;
 
 export const ACTIVITY_EXTRACTION_RESPONSE_SCHEMA = {
@@ -50,11 +58,12 @@ export const ACTIVITY_EXTRACTION_RESPONSE_SCHEMA = {
           is_free: { type: 'BOOLEAN', nullable: true },
           ticket_url: { type: 'STRING', nullable: true },
           detail_url: { type: 'STRING', nullable: true },
+          session_type: { type: 'STRING', enum: [...SESSION_TYPES] },
           is_noise: { type: 'BOOLEAN' },
           noise_reason: { type: 'STRING', nullable: true },
           confidence: { type: 'STRING', enum: ['high', 'medium', 'low'] }
         },
-        required: ['title', 'is_noise', 'confidence']
+        required: ['title', 'session_type', 'is_noise', 'confidence']
       }
     }
   },
@@ -78,6 +87,9 @@ export const ACTIVITY_EXTRACTION_SYSTEM_INSTRUCTION = [
   '- When an index listing links to a show detail page without a direct ticketing URL, set detail_url to that show detail URL; otherwise set detail_url to null.',
   '- Mark is_noise: true (or omit) for AGMs, committee notices, job ads, volunteer recruitment, generic "contact us for private lessons" enquiries, or news articles without a scheduled session.',
   '- Mark is_noise: true (or omit) for entries that only say when an office, shop, bar or facility is open, such as office hours, opening hours or trading hours. Still extract real Activities whose description mentions opening hours, and gatherings such as a season opening or an open day.',
+  '- Never take a weekday or time from opening hours. When a page describes classes or gym access without giving their own days and times, omit them.',
+  '- Set session_type to the best match, judging by how a newcomer would attend and not by the title alone:',
+  ...Object.entries(SESSION_TYPE_CRITERIA).map(([type, criteria]) => `  - "${type}": ${criteria}`),
   '- Mark is_noise: true (or omit) for league match fixtures, division draws, ladders, standings, results, and team-vs-team round schedules (e.g. "Monday Mixed 6-A-Side Summer 2027 Div A", "Round 4: Team A vs Team B"), while still extracting high-level recurring social or competition sessions (e.g. "Mixed 6-A-Side Volleyball" on Mondays at 18:00).',
   '- Set confidence to "high", "medium", or "low" based on how clearly the schedule and venue are stated.'
 ].join('\n');
@@ -498,6 +510,7 @@ export function filterAndNormalizeGeminiActivities(
 
     // Must have either an explicit calendar date OR a genuinely recurring weekday
     if (!startDate && !isWeekly) continue;
+    if (isExcludedSessionType(item.session_type) && isCoveredByTimetableRule({ isWeekly, sourceUrls: [scrapedUrl] })) continue;
 
     let schedule;
     let scheduleKey;
