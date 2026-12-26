@@ -6,11 +6,8 @@
 
 import { pathToFileURL } from 'node:url';
 import { isFieldCurated } from '../public/shared/listing-domain.js';
-import {
-  WEBSITE_SOURCES,
-  extractSourceReferences,
-  reconcileDanglingDuplicateReferences
-} from './activity-deduplicator.js';
+import { WEBSITE_SOURCES, extractSourceReferences } from './activity-deduplicator.js';
+import { applyActivityRemoval, assertRemovalApplied, planActivityRemoval } from './activity-removal.js';
 import { isBusinessHoursTitle } from './business-hours.js';
 import { withCliRuntime } from './cli-runtime.js';
 import { resolveCliLogger } from './crawler-reporter.js';
@@ -48,11 +45,8 @@ function toListing(activity) {
  */
 function planBusinessHoursCleanup(activities) {
   const listings = activities.filter(isPublishedBusinessHours).map(toListing);
-  const deletedIds = new Set(listings.filter(listing => !listing.isCurated).map(({ id }) => id));
-  // Flags left dangling by anything else are not this command's to repair.
-  const flagged = activities.filter(({ duplicate_candidate_id: candidateId }) => deletedIds.has(candidateId));
-  const { updatedActivities } = reconcileDanglingDuplicateReferences({ catalog: flagged, deletedIds });
-  return { scanned: activities.length, listings, deleteIds: [...deletedIds], updates: updatedActivities };
+  const removableIds = listings.filter(listing => !listing.isCurated).map(({ id }) => id);
+  return { scanned: activities.length, listings, ...planActivityRemoval(activities, removableIds) };
 }
 
 function formatCleanupReport({ dryRun, scanned, listings, deleteIds, updates, applied }) {
@@ -76,10 +70,7 @@ function formatCleanupReport({ dryRun, scanned, listings, deleteIds, updates, ap
 
 async function runBusinessHoursCleanup({ adapter, dryRun = true }) {
   const plan = planBusinessHoursCleanup(await adapter.scanActivities());
-  const { deleteIds, updates } = plan;
-  const applied = dryRun || deleteIds.length === 0
-    ? null
-    : await adapter.batchApplyActivityDeduplication({ updates, deleteIds });
+  const applied = dryRun ? null : await applyActivityRemoval(adapter, plan);
   return { ...plan, dryRun, applied };
 }
 
@@ -98,14 +89,7 @@ export async function main(argv = process.argv.slice(2), env = process.env, opti
       }
       const summary = await runBusinessHoursCleanup({ adapter, dryRun: effectiveDryRun });
       logger.log(formatCleanupReport(summary));
-
-      if (summary.applied?.failed > 0) {
-        const cause = summary.applied.errors?.[0];
-        throw new Error(
-          `Business hours cleanup failed with ${summary.applied.failed} failed Firestore writes${cause ? `: ${cause.message}` : ''}`,
-          { cause }
-        );
-      }
+      assertRemovalApplied('Business hours cleanup', summary.applied);
       return summary;
     }
   );

@@ -2,6 +2,8 @@
 
 Extending [ADR 0011](0011-firecrawl-local-sidecar-and-js-fallback.md) Phase 2, MyPlaydex ingests `Activity` records from existing `Organizer` websites (prioritizing those missing Eventbrite, Meetup, or Facebook `Source Reference` links), leisure-centre and council PDF timetables, and newly discovered club websites harvested from outbound links on council and state-association directories. Extraction runs as a capped, prioritized `HPt640` drip CLI using `/v2/map` and `/v2/scrape` with a hybrid pipeline: deterministic Schema.org `Event` JSON-LD extraction first, falling back to a zero-dependency Node `fetch` Gemini Flash structured-JSON extraction pass on scraped Markdown.
 
+> Weekly class timetables are no longer ingested, except leisure-centre group fitness PDFs: see [ADR 0024](0024-open-sessions-not-class-timetables.md).
+
 ## Considered Options
 
 1. **Deterministic-Only / Regex Parsing**: Rejected because unstructured `Organizer` pages and PDF timetables vary too widely across formats and layouts.

@@ -184,9 +184,7 @@ const HIGH_SIGNAL_KEYWORDS = [
   '/calendar',
   '/whats-on',
   '/whatson',
-  '/timetable',
   '/schedule',
-  '/classes',
   '/sessions',
   '/training',
   '/programs',
@@ -210,7 +208,13 @@ const EXCLUDED_NON_ACTIVITY_PATH_SEGMENTS = new Set([
   'tag',
   'category',
   'author',
-  'feed'
+  'feed',
+  // Class timetables are for people who have already joined (ADR 0024)
+  'classes',
+  'timetable',
+  'timetables',
+  'class-timetable',
+  'class-schedule'
 ]);
 
 const EXTERNAL_PLATFORM_SOURCES = new Set(['eventbrite', 'meetup', 'facebook']);

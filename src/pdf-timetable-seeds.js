@@ -67,6 +67,9 @@ export const DEFAULT_PDF_TIMETABLE_SEEDS = Object.freeze([
   }
 ]);
 
+const LEISURE_CENTRE_HOSTS = new Set(DEFAULT_PDF_TIMETABLE_SEEDS.map(({ url }) => new URL(url).hostname));
+const GROUP_FITNESS_PDF_REGEX = /group(?:[-_ ]|%20)?fitness/;
+
 const TIMETABLE_PDF_KEYWORD_REGEX = /(?:timetable|schedule|classes|sessions|program|programme|fitness|aquatic|pool|swim|events|calendar|whats-on|whatson|activities)/i;
 const NOISE_PDF_KEYWORD_REGEX = /(?:privacy|policy|terms|conditions|annual[-_ ]report|agm|minutes|constitution|bylaw|code[-_ ]of[-_ ]conduct|waiver|membership[-_ ]form|application[-_ ]form|invoice|receipt|floor[-_ ]?plan|parking[-_ ]?map|site[-_ ]?map|fixtures?|ladders?|draws?|standings|results|match[-_ ]?centre|scores)/i;
 
@@ -120,6 +123,19 @@ export function isTimetablePdfUrl(rawUrl) {
     return false;
   }
   return TIMETABLE_PDF_KEYWORD_REGEX.test(lowerPath);
+}
+
+/**
+ * Checks whether a URL is a group fitness timetable PDF from one of the seeded leisure centres.
+ * Their file paths change with each edition, so any such PDF on a seeded host counts.
+ *
+ * @param {unknown} rawUrl
+ * @returns {boolean}
+ */
+export function isLeisureCentreTimetableUrl(rawUrl) {
+  if (!isPdfUrl(rawUrl) || !URL.canParse(rawUrl)) return false;
+  const { hostname, pathname } = new URL(rawUrl);
+  return LEISURE_CENTRE_HOSTS.has(hostname) && GROUP_FITNESS_PDF_REGEX.test(pathname.toLowerCase());
 }
 
 /**

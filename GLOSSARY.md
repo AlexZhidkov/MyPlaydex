@@ -8,6 +8,14 @@ A global discovery platform for social sports, cultural performances, family act
 Any scheduled, in-person social, recreational, cultural, or sporting gathering that people can attend.
 _Avoid_: Event, Gig, Happening
 
+**Open Session**:
+A weekly Activity that a newcomer can join for a single visit without enrolling, such as social tennis, a running group, or a drop-in or come-and-try session.
+_Avoid_: Casual Class, Public Session
+
+**Timetabled Class**:
+A weekly class, lesson, course, or squad training for people who have already enrolled or joined. Not an Activity, except on a leisure-centre group fitness timetable.
+_Avoid_: Program, Recurring Class
+
 **Organizer**:
 The club, association, promoter, business, or group that hosts and organizes activities.
 _Avoid_: Club, Organization, Host, Vendor, Provider
