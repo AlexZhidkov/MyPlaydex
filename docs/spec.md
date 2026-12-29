@@ -163,6 +163,20 @@ The crawler harness is organized as a modular, decoupled pipeline:
 - **Pre-execution Verification:** Runs `npm test` before executing any crawler scripts.
 - **Authentication:** Service account credentials stored in secret `FIREBASE_SERVICE_ACCOUNT_KEY` (injected via environment variable `FIREBASE_SERVICE_ACCOUNT_KEY`).
 
+### 4.5 Gemini call budget
+
+Set `GEMINI_MAX_CALLS_PER_RUN=100` to allow at most 100 Gemini requests per CLI invocation.
+Flash extraction and Decisions share this limit across Organizer websites, Venue calendars,
+detail pages and duplicate Activity review within a run. Retries and Flex-to-Standard
+fallbacks each consume a call. Requests already in flight can finish. Once the budget
+is exhausted, deterministic ingestion, including JSON-LD, continues.
+
+Leave the variable unset or blank for unlimited calls. Zero disables Gemini requests.
+An invalid value logs a warning and allows zero calls. Each run with Gemini enabled
+logs a `[Gemini usage]` summary with the attempt count and reported prompt, candidate,
+thinking and cached token counts. Missing counts contribute zero. Cached tokens
+are part of the prompt count.
+
 ---
 
 ## 5. Domain Schema & Firestore Document Model
