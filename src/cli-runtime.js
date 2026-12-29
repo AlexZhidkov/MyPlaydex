@@ -11,6 +11,7 @@ import { resolveCliLogger } from './crawler-reporter.js';
 import { createFirestoreAdapter, initFirestoreFromEnv } from './firestore-adapter.js';
 import { GEMINI_SERVICE_TIERS, createGeminiFlashClientFromEnv } from './gemini-flash-client.js';
 import { createGeminiDecisionClientFromEnv } from './gemini-decision-client.js';
+import { createGeminiRunBudget } from './gemini-run-budget.js';
 
 /**
  * Loads environment variables from a `.env` file into `targetEnv` without overwriting
@@ -158,7 +159,8 @@ export function createGeminiClientForCli({
   options = {},
   logger = console,
   defaultModel,
-  sharedFlags
+  sharedFlags,
+  runBudget
 } = {}) {
   if (options.geminiClient !== undefined) {
     return options.geminiClient;
@@ -173,6 +175,7 @@ export function createGeminiClientForCli({
   return createGeminiFlashClientFromEnv(env, {
     ...shared.gemini,
     ...(resolvedModel ? { model: resolvedModel } : {}),
+    runBudget,
     ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
     ...(options.sleepFn !== undefined ? { sleepFn: options.sleepFn } : {}),
     logger
@@ -190,7 +193,8 @@ export function createGeminiDecisionClientForCli({
   env = process.env,
   options = {},
   logger = console,
-  sharedFlags
+  sharedFlags,
+  runBudget
 } = {}) {
   if (options.decisionClient !== undefined) {
     return options.decisionClient;
@@ -202,6 +206,7 @@ export function createGeminiDecisionClientForCli({
   }
 
   return createGeminiDecisionClientFromEnv(env, {
+    runBudget,
     ...(options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {}),
     ...(options.sleepFn !== undefined ? { sleepFn: options.sleepFn } : {}),
     logger
@@ -270,6 +275,10 @@ export async function withCliRuntime(
     });
   }
 
+  const needsDecisions = needsGemini || needsDecisionClassifier || options.needsDecisionClassifier;
+  const runBudget = needsDecisions && !flags.noLlm && typeof env?.GEMINI_API_KEY === 'string' && env.GEMINI_API_KEY.trim()
+    ? createGeminiRunBudget(env.GEMINI_MAX_CALLS_PER_RUN, logger)
+    : undefined;
   const geminiClient = needsGemini
     ? createGeminiClientForCli({
         argv,
@@ -277,16 +286,18 @@ export async function withCliRuntime(
         options,
         logger,
         defaultModel: defaultGeminiModel,
+        runBudget,
         sharedFlags: flags
       })
     : null;
 
-  const decisionClient = (needsGemini || needsDecisionClassifier || options.needsDecisionClassifier)
+  const decisionClient = needsDecisions
     ? createGeminiDecisionClientForCli({
         argv,
         env,
         options,
         logger,
+        runBudget,
         sharedFlags: flags
       })
     : null;
@@ -307,5 +318,6 @@ export async function withCliRuntime(
     } else if (terminateInjectedFirestore) {
       await (firestoreEnv || options.firestoreEnv)?.db?.terminate?.();
     }
+    if (runBudget) logger?.log?.(`[Gemini usage] ${JSON.stringify(runBudget.snapshot())}`);
   }
 }

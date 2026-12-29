@@ -4,6 +4,8 @@
  * with an injectable `fetchFn` for unit testing (ADR 0013) and a per-run circuit breaker.
  */
 
+import { createGeminiRunBudget } from './gemini-run-budget.js';
+
 export const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-3.1-flash-lite';
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const GEMINI_SERVICE_TIER_FLEX = 'flex';
@@ -68,6 +70,7 @@ export function createGeminiFlashClient({
   serviceTier = DEFAULT_GEMINI_SERVICE_TIER,
   fallbackToStandard = true,
   fetchFn = globalThis.fetch,
+  runBudget = createGeminiRunBudget(),
   timeoutMs,
   maxRetries = DEFAULT_GEMINI_MAX_RETRIES,
   retryBaseDelayMs = DEFAULT_GEMINI_RETRY_BASE_DELAY_MS,
@@ -147,6 +150,7 @@ export function createGeminiFlashClient({
         : null;
 
       try {
+        runBudget.reserve(GEMINI_CIRCUIT_OPEN_CODE);
         response = await fetchFn(endpoint, {
           method: 'POST',
           headers: {
@@ -178,7 +182,7 @@ export function createGeminiFlashClient({
       err.status = response.status;
       err.retryable = RETRYABLE_GEMINI_HTTP_STATUSES.has(response.status);
 
-      if (err.retryable && attempt < maxRetryAttempts) {
+      if (err.retryable && attempt < maxRetryAttempts && !runBudget.exhausted) {
         const delayMs = effectiveRetryBaseDelayMs * (2 ** attempt);
         logger?.warn?.(
           `[Gemini Flash] Transient HTTP ${response.status} for ${contextLabel}; retrying in ${delayMs}ms (attempt ${attempt + 1}/${maxRetryAttempts})`
@@ -191,6 +195,7 @@ export function createGeminiFlashClient({
     }
 
     const payload = await response.json();
+    runBudget.record(payload?.usageMetadata);
     const rawText = payload?.candidates?.[0]?.content?.parts
       ?.map(part => (typeof part?.text === 'string' ? part.text : ''))
       .join('')
@@ -233,7 +238,8 @@ export function createGeminiFlashClient({
     } catch (err) {
       const isFlexFallbackEligible = (err?.status === 503 || err?.isTimeout === true)
         && effectiveServiceTier === GEMINI_SERVICE_TIER_FLEX
-        && effectiveFallbackToStandard;
+        && effectiveFallbackToStandard
+        && !runBudget.exhausted;
       if (isFlexFallbackEligible) {
         stats.standardFallbacks += 1;
         logger?.warn?.(
@@ -286,11 +292,12 @@ export function createGeminiFlashClient({
     timeoutMs: effectiveTimeoutMs,
     fallbackToStandard: effectiveFallbackToStandard,
     generateStructuredJson,
+    getUsage: runBudget.snapshot,
     getStats() {
       return { ...stats };
     },
     getCircuitBreakerState() {
-      return { ...circuitBreakerState };
+      return runBudget.circuitState(circuitBreakerState);
     }
   };
 }

@@ -4,6 +4,8 @@
  * for unit testing, retry/backoff on transient 429/503, and a per-run circuit breaker.
  */
 
+import { createGeminiRunBudget } from './gemini-run-budget.js';
+
 export const DEFAULT_GEMINI_DECISION_MODEL = 'gemini-decision-2';
 export const DEFAULT_GEMINI_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_DECISION_TIMEOUT_MS = 15000;
@@ -47,6 +49,7 @@ export function createGeminiDecisionClient({
   model = DEFAULT_GEMINI_DECISION_MODEL,
   baseUrl = DEFAULT_GEMINI_DECISION_BASE_URL,
   fetchFn = globalThis.fetch,
+  runBudget = createGeminiRunBudget(),
   timeoutMs = DEFAULT_DECISION_TIMEOUT_MS,
   maxRetries = DEFAULT_DECISION_MAX_RETRIES,
   retryBaseDelayMs = DEFAULT_DECISION_RETRY_BASE_DELAY_MS,
@@ -100,6 +103,7 @@ export function createGeminiDecisionClient({
       : null;
 
     try {
+      runBudget.reserve(DECISION_CIRCUIT_OPEN_CODE);
       const response = await fetchFn(endpoint, {
         method: 'POST',
         headers: {
@@ -118,6 +122,7 @@ export function createGeminiDecisionClient({
       }
 
       const data = await response.json();
+      runBudget.record(data?.usageMetadata);
       if (!data || typeof data !== 'object' || !data.answers) {
         throw new Error('Gemini Decisions returned malformed response missing answers');
       }
@@ -159,7 +164,7 @@ export function createGeminiDecisionClient({
         }
 
         const isRetryable = classified.status !== null && RETRYABLE_STATUSES.has(classified.status);
-        if (isRetryable && attempt < effectiveMaxRetries) {
+        if (isRetryable && attempt < effectiveMaxRetries && !runBudget.exhausted) {
           const delayMs = effectiveRetryBaseDelayMs * Math.pow(2, attempt);
           if (delayMs > 0) {
             await effectiveSleep(delayMs);
@@ -180,8 +185,9 @@ export function createGeminiDecisionClient({
   return {
     model: cleanModel,
     createDecision,
-    isCircuitOpen: () => circuitBreakerState.tripped,
-    getCircuitBreakerState: () => ({ ...circuitBreakerState })
+    getUsage: runBudget.snapshot,
+    isCircuitOpen: () => runBudget.circuitState(circuitBreakerState).tripped,
+    getCircuitBreakerState: () => runBudget.circuitState(circuitBreakerState)
   };
 }
 
